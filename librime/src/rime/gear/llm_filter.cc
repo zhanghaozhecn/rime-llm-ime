@@ -17,6 +17,7 @@
 #include <rime/gear/llm_filter.h>
 #include <rime/gear/prefix_gate_model.h>   // 2026-11-25 前缀确认门模型（生成）
 #include <rime/gear/llm_ngram.h>
+#include <rime/gear/translator_commons.h>  // 组句候选音节化：Phrase/Spans/Projection（2026-11-28）
 #include <rime/dict/reverse_lookup_dictionary.h>  // A5 反查表（2026-11-27）
 #include <rime/candidate.h>
 #include <rime/config.h>
@@ -3297,6 +3298,192 @@ static double cand_cred_penalty(const an<Candidate> &c,
   return cred_align_penalty(span_code, reading);
 }
 
+// ══ 组句候选音节化（2026-11-28）═══
+// 症状（开 ngram_group 才有）：显示首选的组合区没有音节分隔（jin tian 变成
+// jintian）；Tab 不能在音节间跳转（Tab 在 key_bindings:/move_by_word_with_tab
+// 里重派发成 Shift+Right，navigator 以 ShiftAsControl 落到 RightBySyllable）。
+// 根因两处同源：
+//   ① 组句注入用裸 SimpleCandidate → preedit 恒空 → Composition::GetPreedit
+//      回落成无分隔的原码切片；
+//   ② navigator 的音节停靠点只来自**选中候选** As<Phrase> 的 spans()
+//      （Navigator::BeginMove）——SimpleCandidate 不是 Phrase → 只剩
+//      AddSpan(seg.start, seg.end) 一个整段停靠点 → JumpRight 算出
+//      new_pos == caret_pos 返回 false → Tab 直通应用程序。
+// 修法：注入 Phrase 派生类，预置 preedit + 音节顶点（Syllabify 直接返回）。
+// 顶点 = 组句词边界（words[].code_end，权威）+ 词内音节 DP（音节集合 =
+// syll_chars 表，即引擎 syllabary；约束「音节数 == 词字数」消解 xian/xi'an
+// 这类歧义；表缺失 → 退化为仅词边界，Tab 按词跳，仍好于整段）。
+// language 传 nullptr：Language::intelligible 恒 false → 引擎 userdb 学习
+// 行为与裸 SimpleCandidate 完全一致（组句不入 userdb；整句词频归因仍走
+// LlmFilter::OnCommit 的 g_ng_paths）。A/B：RIME_LLM_NGRAM_SYLL=0 关回裸
+// SimpleCandidate（便于对拍）。
+class NgramSyllabifier : public PhraseSyllabifier {
+ public:
+  explicit NgramSyllabifier(std::vector<size_t> vertices)
+      : vertices_(std::move(vertices)) {}
+  Spans Syllabify(const Phrase *) override {
+    Spans s;
+    if (vertices_.size() >= 2)
+      s.set_vertices(std::vector<size_t>(vertices_));
+    return s;
+  }
+
+ private:
+  std::vector<size_t> vertices_;
+};
+
+class NgramGroupPhrase : public Phrase {
+ public:
+  // vertices = 段内相对字节偏移（含 0 与 code.size()）；内部转原串坐标
+  // （navigator 的停靠点与 ctx->input() 同一坐标系）
+  NgramGroupPhrase(size_t start, size_t end, const std::string &text,
+                   const std::string &preedit, std::vector<size_t> vertices)
+      : Phrase(nullptr, "ngram_group", start, end, New<DictEntry>()) {
+    entry_->text = text;
+    entry_->preedit = preedit;
+    for (auto &v : vertices)
+      v += start;
+    if (vertices.size() >= 2)
+      set_syllabifier(New<NgramSyllabifier>(std::move(vertices)));
+  }
+};
+
+// 组句候选音节化开关（A/B，读一次静态缓存）
+static bool ngram_syll_on() {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = std::getenv("RIME_LLM_NGRAM_SYLL");
+    on = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+  }
+  return on != 0;
+}
+
+// 单段码的音节切分：exact_n > 0 = 期望音节数（消歧），0 = 不限定。
+// 输出各音节字节长度；false = 切不开。
+static bool ngram_syll_dp(const std::string &code,
+                          const std::map<std::string, std::string> &syl,
+                          int exact_n, std::vector<size_t> *lens) {
+  const size_t m = code.size();
+  if (m == 0)
+    return false;
+  const size_t kmax = exact_n > 0 ? (size_t)exact_n : m;
+  // ok[i][k] = code[i..m) 可切成 k 个音节
+  std::vector<std::vector<char>> ok(m + 1, std::vector<char>(kmax + 1, 0));
+  ok[m][0] = 1;
+  for (size_t i = m; i-- > 0;) {
+    for (size_t j = i + 1; j <= m; j++) {
+      if (syl.find(code.substr(i, j - i)) == syl.end())
+        continue;
+      for (size_t k = 1; k <= kmax; k++)
+        if (ok[j][k - 1])
+          ok[i][k] = 1;
+    }
+  }
+  size_t want = 0;
+  if (exact_n > 0) {
+    if (ok[0][(size_t)exact_n])
+      want = (size_t)exact_n;
+  } else {
+    for (size_t k = 1; k <= kmax; k++)
+      if (ok[0][k]) {
+        want = k;
+        break;
+      }
+  }
+  if (want == 0)
+    return false;
+  // 回溯：同一音节数下取最长可行音节（常见读法优先；歧义已由 exact_n 消解）
+  lens->clear();
+  size_t i = 0;
+  for (size_t k = want; k > 0; k--) {
+    size_t pick = 0;
+    for (size_t j = m; j > i; j--) {
+      if (!ok[j][k - 1] || syl.find(code.substr(i, j - i)) == syl.end())
+        continue;
+      pick = j;
+      break;
+    }
+    if (pick == 0)
+      return false;
+    lens->push_back(pick - i);
+    i = pick;
+  }
+  return i == m;
+}
+
+// 段内音节顶点（含 0 与 code.size()）：组句词边界权威 + 词内 DP。
+static void ngram_syll_vertices(
+    const std::string &code,
+    const std::vector<rime_llm_ngram::Sentence::Word> &words,
+    std::vector<size_t> *verts) {
+  verts->clear();
+  verts->push_back(0);
+  const std::map<std::string, std::string> *syl = nullptr;
+  if (!syll_chars_table(&syl))
+    syl = nullptr;
+  size_t prev = 0;
+  for (const auto &w : words) {
+    const size_t e = (size_t)w.code_end;
+    if (e <= prev || e > code.size())
+      continue;
+    if (syl) {
+      std::vector<size_t> lens;
+      const int n_ch = (int)utf8_len(w.word);
+      if (n_ch > 0 &&
+          ngram_syll_dp(code.substr(prev, e - prev), *syl, n_ch, &lens)) {
+        size_t p = prev;
+        for (size_t l : lens) {
+          p += l;
+          if (p > prev && p < e && verts->back() < p)
+            verts->push_back(p);
+        }
+      }
+    }
+    if (verts->back() != e)
+      verts->push_back(e);
+    prev = e;
+  }
+  if (prev < code.size() && verts->back() != code.size())
+    verts->push_back(code.size());
+}
+
+// preedit = 顶点切片按分隔符连接 + 方案 preedit_format（与引擎
+// ScriptSyllabifier::GetPreeditString 同构：分隔符取 translator|speller/
+// delimiter 首字符）。Projection 按方案缓存（xform 编译一次）。
+static std::string ngram_preedit(Engine *engine, const std::string &code,
+                                 const std::vector<size_t> &verts) {
+  if (!engine || !engine->schema() || verts.size() < 2)
+    return std::string();
+  Config *config = engine->schema()->config();
+  std::string delim;
+  if (!config->GetString("translator/delimiter", &delim))
+    config->GetString("speller/delimiter", &delim);
+  const char dc = delim.empty() ? 0 : delim[0];
+  std::string out;
+  for (size_t i = 0; i + 1 < verts.size(); i++) {
+    if (i && dc && !out.empty() && out.back() != dc)
+      out.push_back(dc);
+    out.append(code, verts[i], verts[i + 1] - verts[i]);
+  }
+  static std::mutex mu;
+  static std::map<std::string, an<Projection>> cache;
+  const std::string sid = llm_schema_dir_name();
+  an<Projection> proj;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(sid);
+    if (it == cache.end()) {
+      an<Projection> p = New<Projection>();
+      p->Load(config->GetList("translator/preedit_format"));
+      it = cache.emplace(sid, p).first;
+    }
+    proj = it->second;
+  }
+  if (proj)
+    proj->Apply(&out);
+  return out;
+}
+
 // 候选自身 span 切片码（2026-11-27 两级回退第一步）：查询键与账本存储键
 // (词, 词自己的段码) 同构——整句模式用整段码查询命中仅 0.2–1.4%（词级键
 // 7–12%）。字词模式段=单词 → 与旧行为等价；组句候选 span=整段 → no-op。
@@ -4696,8 +4883,21 @@ void LlmRerankTranslation::Collect() {
         // seen_t/去重表，与组句同名的引擎候选被整条丢弃且无替代。
         if (gen_texts.empty()) {
           seen_t[s.text] = 1;
-          merged.push_back(an<Candidate>(new SimpleCandidate(
-              "ngram_group", seg_start_, seg_end_, s.text)));
+          // 组句候选音节化（2026-11-28）：Phrase + 预置 preedit/音节顶点
+          //——修「组合区无音节分隔」与「Tab（音节跳）失效」；关回
+          // RIME_LLM_NGRAM_SYLL=0 即旧裸 SimpleCandidate（对拍用）。
+          if (ngram_syll_on()) {
+            std::vector<size_t> vts;
+            ngram_syll_vertices(code_g, s.words, &vts);
+            std::string pre = ngram_preedit(engine_, code_g, vts);
+            log_msg("ngram: syll verts=%zu pre='%s'", vts.size(),
+                    pre.c_str());
+            merged.push_back(New<NgramGroupPhrase>(
+                seg_start_, seg_end_, s.text, pre, std::move(vts)));
+          } else {
+            merged.push_back(an<Candidate>(new SimpleCandidate(
+                "ngram_group", seg_start_, seg_end_, s.text)));
+          }
           // [整句词频归因]（2026-11-26）：显示句词路径登记（cap 16 FIFO；
           // 同窗重复查询会重复登记——OnCommit 从尾向头匹配即得最新）
           NgPathRec rec;
