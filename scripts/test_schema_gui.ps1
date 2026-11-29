@@ -598,7 +598,7 @@ model_path: d:/gguf_models/legacy.gguf
   Reload-Params $hw
   $modelCtl = [W]::GetDlgItem($hw, 1002)
   $cur = Read-Ctl $hw 1002
-  $expectDefault = Join-Path (Join-Path $sandbox "Rime") "Qwen3-0.6B-Base-Q4_K_M.gguf"
+  $expectDefault = Join-Path (Join-Path $sandbox "Rime") "MNN-Pocket-0.3B-Base-Q8_0.gguf"
   Write-Host ("  模型路径框 = " + $cur + "（方案节已无 model_path + 无旧全局 yaml）")
   Assert ("默认模型路径 = 用户目录下的默认名（实测 '$cur'）") ($cur -eq $expectDefault)
   # ① 指向一个明显偏小的 .gguf → 状态行报"可疑"（不再谎报已就绪）
@@ -680,10 +680,10 @@ model_path: d:/gguf_models/legacy.gguf
   # （修复前：框保持空、状态区还显示"文件不存在"，与"下载完成"状态行自相矛盾）。
   # download_finish 真转正分支另行一次性手验（预置 .download 分片让 curl 秒收尾）。
   Write-Host "== phase12b: 下载完成自动回填默认路径 =="
-  $fakeFull = Join-Path (Join-Path $sandbox "Rime") "Qwen3-0.6B-Base-Q4_K_M.gguf"
-  # 种子用精确字节 396,704,640（A4 起 2026-11-21 默认名 < 精确字节 = suspect，
+  $fakeFull = Join-Path (Join-Path $sandbox "Rime") "MNN-Pocket-0.3B-Base-Q8_0.gguf"
+  # 种子用精确字节 386,751,840（A4 起 2026-11-21 默认名 < 精确字节 = suspect，
   # 会弹"体量不符重下?"确认框打断本相位——同插件套件 G14 的修法；稀疏文件不占盘）
-  $fs12b = [IO.File]::Create($fakeFull); [void]$fs12b.SetLength(396704640); $fs12b.Close()
+  $fs12b = [IO.File]::Create($fakeFull); [void]$fs12b.SetLength(386751840); $fs12b.Close()
   [void][W]::SendMessageStr($modelCtl, 0x000C, [IntPtr]::Zero, "")   # 清空框 = 用户场景
   Start-Sleep -Milliseconds 300
   [void][W]::PostMessage([W]::GetDlgItem($hw, 1007), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)

@@ -108,20 +108,20 @@ static std::atomic<bool> g_loading{false};
 // 自定义位置用 llm_rerank model_path 显式指向。
 // 注意 Service.deployer().user_data_dir 在引擎启动后才就绪，故不能在
 // 静态初始化求值——g_model_path 留空，加载时懒取默认。
-// 默认模型 = Qwen3-0.6B-Base-Q4_K_M（2026-11-19 用户定案 0.6B base；
-// 2026-11-22 补齐此处内置默认——定案当时只改了真机方案节的显式
-// model_path，C++ 默认仍指 qwen2.5-0.5b-instruct，无 model_path 的方案
-// （如 GUI 接入的朙月拼音，模板注释该行）会加载不存在的文件 → failed
-// to load model 死循环，每键 skip=model_loading 无推理，真机排查发现）。
-// 前身 2026-11-16 的 qwen2.5-0.5b-instruct；更旧 2026-11-14 Qwen2.5-0.5B
-// （base）、Qwen3.5-0.8B）
+// 默认模型 = MNN-Pocket-0.3B-Base Q8_0（2026-11-30 用户定案换装；生产
+// 2026-11-29 起已切 MNN-Pocket-0.3B，此处内置默认同步——wiki 60k 同窗
+// 96.635% vs 0.6B 96.817%（−0.18pp），延迟 60.2 vs 83.3ms、体积 387 vs 397MB）。
+// 该 GGUF 由本机自建（上游无官方量化），下载源 = 自建 ModelScope 仓。
+// 历史：2026-11-22 补齐内置默认（此前 C++ 默认仍指 0.5B instruct，无
+// model_path 的方案会加载不存在的文件 → failed to load model 死循环）；
+// 2026-11-19 前为 Qwen3-0.6B-Base-Q4_K_M，更早 Qwen2.5-0.5B / Qwen3.5-0.8B。
 static std::string default_model_path() {
   try {
     return (Service::instance().deployer().user_data_dir /
-            "Qwen3-0.6B-Base-Q4_K_M.gguf")
+            "MNN-Pocket-0.3B-Base-Q8_0.gguf")
         .string();
   } catch (...) {
-    return "Qwen3-0.6B-Base-Q4_K_M.gguf";
+    return "MNN-Pocket-0.3B-Base-Q8_0.gguf";
   }
 }
 static std::string g_model_path;  // 空 = 未配置，load_model 时按默认兜底
@@ -4855,14 +4855,14 @@ void LlmRerankTranslation::Collect() {
       std::vector<an<Candidate>> merged;
       std::map<std::string, char> seen_t;   // 只装"注入/去重"的显示那 1 条
       std::map<std::string, char> gen_seen; // 组句内部去重（概率表用）
+      bool display_done = false;
       for (const auto &s : gen) {
         if (s.text.empty() || gen_seen.count(s.text))
           continue;
         gen_seen[s.text] = 1;
-        // 2026-11-24 修（真机报障"部分候选不正常"）：组句必须**从码位 0 起
-        // 连续覆盖到码末**才允许注入——多段组合/切片异常时，生成器可能给出
-        // 只覆盖尾部的句子（如 code='ozhengchang' → 哦正常），这些句子被
-        // 强行标成全段满覆盖后会冒充首选。覆盖校验取 words[].code_end 序列。
+        // 覆盖校验（2026-11-24 + 2026-11-29 裁剪）：裁剪后的句只覆盖完整
+        // 音节前缀，**不进显示**（partial 冒充满覆盖会顶掉引擎候选）；但
+        // 必须进概率表——前缀确认的 lead / 句末音节数靠它。
         bool covers = !s.words.empty();
         int prev_end = 0;
         for (const auto &w : s.words) {
@@ -4872,16 +4872,25 @@ void LlmRerankTranslation::Collect() {
           }
           prev_end = w.code_end;
         }
-        if (!covers || prev_end != (int)code_g.size()) {
-          log_msg("ngram: drop partial '%s' cover=%d/%d", s.text.c_str(),
-                  prev_end, (int)code_g.size());
+        const bool full = covers && prev_end == (int)code_g.size();
+        NgramGenInfo gi;
+        if (!s.words.empty()) {
+          gi.lead = s.words[0].word;
+          gi.lead_end = s.words[0].code_end;
+        }
+        gi.score = s.score;
+        gen_info[s.text] = gi;
+        gen_texts.push_back(s.text);
+        if (!full) {
+          log_msg("ngram: drop display partial '%s' cover=%d/%d",
+                  s.text.c_str(), prev_end, (int)code_g.size());
           continue;
         }
         // 2026-11-24 用户报障「象/向/想 等整字从候选里消失」：只把**显示
-        // 置顶的那 1 条**（ngram 序第 1，phrase-only 显示）注入并登记去重；
-        // 其余 19 条只进 gen_info 供前缀概率。旧实现把 top-20 全部文本都塞进
-        // seen_t/去重表，与组句同名的引擎候选被整条丢弃且无替代。
-        if (gen_texts.empty()) {
+        // 置顶的那 1 条**（ngram 序第 1 条满覆盖）注入并登记去重；其余只进
+        // gen_info 供前缀概率。
+        if (!display_done) {
+          display_done = true;
           seen_t[s.text] = 1;
           // 组句候选音节化（2026-11-28）：Phrase + 预置 preedit/音节顶点
           //——修「组合区无音节分隔」与「Tab（音节跳）失效」；关回
@@ -4910,14 +4919,6 @@ void LlmRerankTranslation::Collect() {
           if (g_ng_paths.size() > 16)
             g_ng_paths.erase(g_ng_paths.begin());
         }
-        NgramGenInfo gi;
-        if (!s.words.empty()) {
-          gi.lead = s.words[0].word;
-          gi.lead_end = s.words[0].code_end;
-        }
-        gi.score = s.score;
-        gen_info[s.text] = gi;
-        gen_texts.push_back(s.text);
       }
       for (const auto &c : allc)
         if (!seen_t.count(c->text()))

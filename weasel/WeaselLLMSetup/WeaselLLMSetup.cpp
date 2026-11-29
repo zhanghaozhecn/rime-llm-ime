@@ -143,8 +143,8 @@ static std::wstring default_model_path() {
   // 2026-10-01：改用 rime_user_dir()（注册表 RimeUserDir 优先），与运行期
   // 默认（deployer().user_data_dir）在便携部署下保持一致
   std::wstring dir = rime_user_dir();
-  if (!dir.empty()) return dir + L"\\Qwen3-0.6B-Base-Q4_K_M.gguf";
-  return L"Qwen3-0.6B-Base-Q4_K_M.gguf";
+  if (!dir.empty()) return dir + L"\\MNN-Pocket-0.3B-Base-Q8_0.gguf";
+  return L"MNN-Pocket-0.3B-Base-Q8_0.gguf";
 }
 
 static std::wstring shown_model() {
@@ -337,7 +337,7 @@ static std::vector<std::string> build_llm_section() {
   } else {
     sec.push_back("  # model_path: <绝对路径；默认 = " +
                   wide_to_utf8(rime_user_dir()) +
-                  "\\Qwen3-0.6B-Base-Q4_K_M.gguf>");
+                  "\\MNN-Pocket-0.3B-Base-Q8_0.gguf>");
   }
   return sec;
 }
@@ -537,10 +537,10 @@ static void scan_models(HWND combo) {
 // （2026-10-01：小于完整体量的文件不再显示成"已就绪"——半截模型会让重排
 //   静默失效且用户找不到原因）
 static const unsigned long long kModelMinBytes = 100ULL * 1024 * 1024;
-// A4（2026-11-21）：默认模型**精确体量** 396,704,640 B（实测）——下载转正与
-// "已存在跳过"判据从 ≥100MB 收紧为精确值，100~396MB 的半截下载不再溜进生产；
+// A4（2026-11-21）：默认模型**精确体量** 386,751,840 B（实测）——下载转正与
+// "已存在跳过"判据从 ≥100MB 收紧为精确值，半截下载不再溜进生产；
 // 精确判据只约束默认模型名（自定义模型仍走 100MB 下限）
-static const unsigned long long kModelExpectedBytes = 396704640ULL;
+static const unsigned long long kModelExpectedBytes = 386751840ULL;
 // MB 显示口径统一为十进制（与插件版 [Math]::Round(len/1e6) 同值；README"约 397 MB"
 // 也是十进制——旧的 sz>>20 是 MiB，同一文件两版会显示 378/397 两个数）
 static unsigned long long mb_of(unsigned long long bytes) {
@@ -549,7 +549,7 @@ static unsigned long long mb_of(unsigned long long bytes) {
 static bool is_default_model_name(const std::wstring& path) {
   size_t p = path.find_last_of(L"\\/");
   std::wstring name = (p == std::wstring::npos) ? path : path.substr(p + 1);
-  return _wcsicmp(name.c_str(), L"Qwen3-0.6B-Base-Q4_K_M.gguf") == 0;
+  return _wcsicmp(name.c_str(), L"MNN-Pocket-0.3B-Base-Q8_0.gguf") == 0;
 }
 // 模型完整性判定：0=missing / 1=suspect / 2=ok（GUI 状态行 / 保存拦截 / 下载确认
 // / 下载动作共用这一个口径；与插件版 Get-ModelState 同语义）
@@ -1457,7 +1457,7 @@ static const wchar_t* const TIP_MODEL =
 static const wchar_t* const TIP_BROWSE = L"浏览…：选择 .gguf 模型文件。";
 static const wchar_t* const TIP_DOWNLOAD =
     L"下载模型：ModelScope 直连断点续传（curl -C -），落点 = 左边的模型路径框\n"
-    L"（留空 = 用户文件夹里的默认名 Qwen3-0.6B-Base-Q4_K_M.gguf）。\n"
+    L"（留空 = 用户文件夹里的默认名 MNN-Pocket-0.3B-Base-Q8_0.gguf）。\n"
     L"失败会保留 .download 分片，再点一次即续传。";
 static const wchar_t* const TIP_SCHEMA =
     L"配置就写在选中的方案文件里。下拉列出**用户文件夹** %APPDATA%\\Rime 与\n"
@@ -1949,7 +1949,7 @@ static void draw_button(const DRAWITEMSTRUCT* d) {
 // 与插件版逐字同源：curl.exe（Win10 1803+ 自带）断点续传 -L -C - -o <目标>.download，
 // 轮询分片大小打进度；完成后剥掉 .download 后缀转正；失败保留分片可重试续传。
 static const wchar_t* const kModelUrl =
-    L"https://www.modelscope.cn/models/zhanghaozhecn/Qwen3-0.6B-Base-GGUF/resolve/master/Qwen3-0.6B-Base-Q4_K_M.gguf";
+    L"https://www.modelscope.cn/models/zhanghaozhecn/MNN-Pocket-0.3B-GGUF/resolve/master/MNN-Pocket-0.3B-Base-Q8_0.gguf";
 // 万象 N-gram 组句资产（2026-11-24 用户定案：开关里确认后直接下载安装）：
 // 官方 release —— LTS 语法模型 + nightly 词库包。env 覆盖镜像/测试：
 // RIME_LLM_NGRAM_URL / RIME_LLM_NGRAM_DICTS_URL。
@@ -2214,7 +2214,7 @@ static void on_download_model() {
       log_error(L"[下载] APPDATA 缺失，无法定默认落点");
       return;
     }
-    target = dir + L"\\Qwen3-0.6B-Base-Q4_K_M.gguf";
+    target = dir + L"\\MNN-Pocket-0.3B-Base-Q8_0.gguf";
   }
   for (wchar_t* c = &target[0]; *c; ++c)
     if (*c == L'/') *c = L'\\';
@@ -2231,7 +2231,7 @@ static void on_download_model() {
       return;
     }
     // ① 不完整文件不再被当成"已存在"跳过（A4 2026-11-21：默认名体量不符同样拦，
-    //    100~396MB 的半截此前 ≥100MB 就跳过）：确认后删除重下
+    //    半截此前 ≥100MB 就跳过）：确认后删除重下
     wchar_t q[768];
     if (is_default_model_name(target))
       swprintf_s(q, L"目标路径已有模型文件但体量不符（%llu MB，完整模型应为 397 MB）：\n%s\n\n"
