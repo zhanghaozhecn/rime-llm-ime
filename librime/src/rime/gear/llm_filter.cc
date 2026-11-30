@@ -41,7 +41,9 @@
 #include <ctime>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <thread>
@@ -3082,6 +3084,38 @@ static bool syll_chars_table(const std::map<std::string, std::string> **out) {
   return true;
 }
 
+// ── 引擎音节集合（2026-11-30；组句候选词内切分用）──
+// script_translator 在翻译期把本方案 dict 的 Syllabary 发过来（Table::
+// GetSyllabary，与引擎 syllabifier 同一套拼写），词内音节 DP **优先用它**——
+// 不再依赖本机派生的 syll_chars.tsv（该表由研究工具按引擎词库生成、安装包
+// 不带；其它设备/其它方案缺表时只剩词边界 → 组合区只有词间空格、Tab 也只能
+// 按词跳）。表仍保留为兜底，同时继续供整读分层/字-音节偏置（那两项需要
+// 「音节→字」反查，syllabary 给不了）。
+// 发布按主 table 指针去重（换方案/换 dict 才重发）；读侧拿 shared_ptr 快照，
+// 切方案瞬间不会与重发竞争。
+static std::mutex g_live_syl_mu;
+static std::shared_ptr<const std::set<std::string>> g_live_syl;
+static const void *g_live_syl_src = nullptr;
+
+// 由 script_translator.cc 调用；src = 主 table 指针。
+void g_llm_publish_syllabary(const void *src,
+                             const std::set<std::string> &syl) {
+  if (!src || syl.empty())
+    return;
+  std::lock_guard<std::mutex> lk(g_live_syl_mu);
+  if (src == g_live_syl_src && g_live_syl)
+    return;
+  g_live_syl = std::make_shared<const std::set<std::string>>(syl);
+  g_live_syl_src = src;
+}
+
+// 读侧快照（空 = 尚未发布）。
+static std::shared_ptr<const std::set<std::string>> live_syllabary() {
+  std::lock_guard<std::mutex> lk(g_live_syl_mu);
+  return g_live_syl;
+}
+
+
 // 单字整读判定 + 偏置键解析。返回 exact（span 本身即整读）；key 空 = 前缀
 // 简拼 / 纠错（不叠偏置，显示序沉到整读之后）。
 static bool syll_judge(const std::map<std::string, std::string> &syl,
@@ -3328,8 +3362,9 @@ static double cand_cred_penalty(const an<Candidate> &c,
 //      new_pos == caret_pos 返回 false → Tab 直通应用程序。
 // 修法：注入 Phrase 派生类，预置 preedit + 音节顶点（Syllabify 直接返回）。
 // 顶点 = 组句词边界（words[].code_end，权威）+ 词内音节 DP（音节集合 =
-// syll_chars 表，即引擎 syllabary；约束「音节数 == 词字数」消解 xian/xi'an
-// 这类歧义；表缺失 → 退化为仅词边界，Tab 按词跳，仍好于整段）。
+// **引擎 syllabary**〔script_translator 发布，2026-11-30〕，缺省回
+// syll_chars.tsv；约束「音节数 == 词字数」消解 xian/xi'an 这类歧义；两者
+// 都缺 → 退化为仅词边界，Tab 按词跳，仍好于整段）。
 // language 传 nullptr：Language::intelligible 恒 false → 引擎 userdb 学习
 // 行为与裸 SimpleCandidate 完全一致（组句不入 userdb；整句词频归因仍走
 // LlmFilter::OnCommit 的 g_ng_paths）。A/B：RIME_LLM_NGRAM_SYLL=0 关回裸
@@ -3375,10 +3410,21 @@ static bool ngram_syll_on() {
   return on != 0;
 }
 
+// 音节成员判定：引擎 syllabary（set，权威、跨设备可用）优先；缺省时用
+// syll_chars.tsv（map）兜底。两者都无 → ok() false（只切词边界）。
+struct SyllLookup {
+  const std::set<std::string> *set = nullptr;
+  const std::map<std::string, std::string> *map = nullptr;
+  bool ok() const { return set || map; }
+  bool has(const std::string &k) const {
+    return set ? set->find(k) != set->end()
+               : (map && map->find(k) != map->end());
+  }
+};
+
 // 单段码的音节切分：exact_n > 0 = 期望音节数（消歧），0 = 不限定。
 // 输出各音节字节长度；false = 切不开。
-static bool ngram_syll_dp(const std::string &code,
-                          const std::map<std::string, std::string> &syl,
+static bool ngram_syll_dp(const std::string &code, const SyllLookup &syl,
                           int exact_n, std::vector<size_t> *lens) {
   const size_t m = code.size();
   if (m == 0)
@@ -3389,7 +3435,7 @@ static bool ngram_syll_dp(const std::string &code,
   ok[m][0] = 1;
   for (size_t i = m; i-- > 0;) {
     for (size_t j = i + 1; j <= m; j++) {
-      if (syl.find(code.substr(i, j - i)) == syl.end())
+      if (!syl.has(code.substr(i, j - i)))
         continue;
       for (size_t k = 1; k <= kmax; k++)
         if (ok[j][k - 1])
@@ -3415,7 +3461,7 @@ static bool ngram_syll_dp(const std::string &code,
   for (size_t k = want; k > 0; k--) {
     size_t pick = 0;
     for (size_t j = m; j > i; j--) {
-      if (!ok[j][k - 1] || syl.find(code.substr(i, j - i)) == syl.end())
+      if (!ok[j][k - 1] || !syl.has(code.substr(i, j - i)))
         continue;
       pick = j;
       break;
@@ -3429,25 +3475,33 @@ static bool ngram_syll_dp(const std::string &code,
 }
 
 // 段内音节顶点（含 0 与 code.size()）：组句词边界权威 + 词内 DP。
+// 音节集合优先级：引擎 syllabary（2026-11-30，跨设备可用）→ syll_chars.tsv
+//（本机派生资产，兼供分层/偏置）→ 仅词边界。
 static void ngram_syll_vertices(
     const std::string &code,
     const std::vector<rime_llm_ngram::Sentence::Word> &words,
     std::vector<size_t> *verts) {
   verts->clear();
   verts->push_back(0);
-  const std::map<std::string, std::string> *syl = nullptr;
-  if (!syll_chars_table(&syl))
-    syl = nullptr;
+  SyllLookup syl;
+  auto live = live_syllabary();
+  if (live) {
+    syl.set = live.get();
+  } else {
+    const std::map<std::string, std::string> *tbl = nullptr;
+    if (syll_chars_table(&tbl))
+      syl.map = tbl;
+  }
   size_t prev = 0;
   for (const auto &w : words) {
     const size_t e = (size_t)w.code_end;
     if (e <= prev || e > code.size())
       continue;
-    if (syl) {
+    if (syl.ok()) {
       std::vector<size_t> lens;
       const int n_ch = (int)utf8_len(w.word);
       if (n_ch > 0 &&
-          ngram_syll_dp(code.substr(prev, e - prev), *syl, n_ch, &lens)) {
+          ngram_syll_dp(code.substr(prev, e - prev), syl, n_ch, &lens)) {
         size_t p = prev;
         for (size_t l : lens) {
           p += l;

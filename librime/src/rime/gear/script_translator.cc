@@ -47,6 +47,9 @@ struct LedgerSrcEntry {
 };
 size_t g_llm_user_source_gen();
 void g_llm_user_source_entries(vector<LedgerSrcEntry>* out);
+// 组句音节化（2026-11-30）：把本方案的音节集合发布给 llm_filter——组句候选
+// 的词内音节切分与引擎 syllabifier 同源，不再依赖本机派生的 syll_chars.tsv。
+void g_llm_publish_syllabary(const void* src, const Syllabary& syl);
 
 static bool user_source_on() {
   static const bool off = [] {
@@ -698,6 +701,19 @@ static an<UserDictEntryCollector> BuildLedgerSource(
 bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
   const bool tm = probe_timing_on();
   const double t0 = tm ? probe_now_ms() : 0.0;
+  // 组句音节化（2026-11-30）：把本方案音节集合发布给 llm_filter（按主 table
+  // 指针去重，换方案/换 dict 才重发）。组句候选的词内切分因此与引擎
+  // syllabifier 同源，不再依赖本机派生的 syll_chars.tsv。
+  if (dict) {
+    static const void* published = nullptr;
+    an<Table> table = dict->primary_table();
+    if (table && table.get() != published) {
+      Syllabary syllabary;
+      if (table->GetSyllabary(&syllabary))
+        g_llm_publish_syllabary(table.get(), syllabary);
+      published = table.get();
+    }
+  }
   size_t consumed = syllabifier_->BuildSyllableGraph(*dict->prism());
   const auto& syllable_graph = syllabifier_->syllable_graph();
   const double t1 = tm ? probe_now_ms() : 0.0;
