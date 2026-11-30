@@ -161,6 +161,9 @@ static bool g_sentence_mode = false;  // 整句模式：满覆盖候选进评分
 // θ 与单字倍数已退役（位次门不需要 θ）；组句返回空的窗不再自动确认
 //（研究库：该档窗口路径 A 精度仅 56.8%）。
 static bool g_prefix_confirm = false;      // 生效值（llm_apply_params 计算）
+// 句子 CE（2026-11-30）：隐含在「LLM 重排组句」档（组句 ∧ 无前缀确认）；
+// 模式 4（前缀自动选择）不计算。显式覆盖 RIME_LLM_SENT_CE=1|0。
+static bool g_sent_ce_on = false;
 static bool g_prefix_confirm_env = []() {
   const char *e = getenv("RIME_LLM_PREFIX_CONFIRM");
   return e && std::string(e) == "1";
@@ -400,6 +403,16 @@ static void llm_apply_params() {
   g_prefix_confirm = g_prefix_confirm_env ||
                      (g_ngram_group &&
                       (s.has_prefix_confirm ? s.prefix_confirm : true));
+  // 句子 CE（2026-11-30 用户定案）：唯一的用途是重排组句，故只在「组句 ∧
+  // 无前缀确认」档（模式 3）计算；模式 4（前缀自动选择）不算。合并验证
+  // 通过前两档保持分开。RIME_LLM_SENT_CE=1|0 显式覆盖。
+  {
+    const char *e = getenv("RIME_LLM_SENT_CE");
+    if (e && *e)
+      g_sent_ce_on = atoi(e) != 0;
+    else
+      g_sent_ce_on = g_ngram_group && !g_prefix_confirm;
+  }
   // 触发条件：code_pattern。空串 = 不限制（总是匹配）。
   // 整句模式锁定编码匹配（2026-11-22 用户定案）：sentence_mode on 时
   // 恒 '.{2,}'（2 码起参与重排）——方案节该行读取端忽略（手改 yaml 也
@@ -4898,9 +4911,10 @@ void LlmRerankTranslation::Collect() {
   std::map<std::string, NgramGenInfo> gen_info;
   std::vector<std::string> gen_texts;   // ngram 序（显示置顶/全句 CE 投递用）
   // 句子 CE（2026-11-30，分支 B，只做显示）：满覆盖句列表 + 实际置顶文本。
-  // RIME_LLM_SENT_CE=0 关闭（关闭时显示口径与 2026-11-29 版一致）。
-  const bool sent_ce_on =
-      !(getenv("RIME_LLM_SENT_CE") && getenv("RIME_LLM_SENT_CE")[0] == '0');
+  // 句子 CE（2026-11-30 用户定案）：开关隐含在「LLM 重排组句」档——模式 3
+  // （组句 ∧ prefix_confirm=false）计算并选优；模式 4（前缀自动选择）不算。
+  // 合并验证通过前两档保持分开。RIME_LLM_SENT_CE=1|0 显式覆盖。
+  const bool sent_ce_on = g_sent_ce_on;
   std::vector<rime_llm_ngram::Sentence> gen_fulls;
   std::string gen_disp_text;
   if (g_sentence_mode && g_ngram_group && simp_on &&

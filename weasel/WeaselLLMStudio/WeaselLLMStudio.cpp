@@ -1561,8 +1561,9 @@ static const wchar_t* const TIP_MODE =
     L"· 整句（ngram+LLM重排组句）：启用万象 N-gram 组句，组句候选按整句\n"
     L"  CE 选优置顶（句子模式每键多一次批 forward，p50 约 +25~50ms）；\n"
     L"  不做前缀自动确认。\n"
-    L"· 整句（ngram+前缀自动选择）：在上一档基础上启用前缀自动确认\n"
-    L"  （组句前导词高置信且为窗口融合序首页 → 下一键自动选入组合区）。\n"
+    L"· 整句（ngram+前缀自动选择）：启用万象 N-gram 组句 + 前缀自动确认\n"
+    L"  （组句前导词高置信且为窗口融合序首页 → 下一键自动选入组合区）；\n"
+    L"  本档**不计算句子 CE**（显示仍 ngram 序首选）。两档在合并验证前分开。\n"
     L"N-gram 两档需要万象资产（用户文件夹\\llm_ngram\\，约 421 MB）。";
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后每次重排都往用户文件夹的 llm_rerank\\<方案> 子目录写\n"
