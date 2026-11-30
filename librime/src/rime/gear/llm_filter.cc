@@ -371,6 +371,9 @@ struct LlmParamSet {
   bool has_code_pattern = false; std::string code_pattern;  // 2026-09-30 新键
   bool has_sentence = false;     bool sentence_mode = false;
   bool has_ngram_group = false;   bool ngram_group = false;     // 2026-11-23 第②段
+  // 前缀自动确认（2026-11-30 恢复独立键）：缺省 = 跟随 ngram_group（旧方案
+  // 不写该键 → 行为不变）；GUI 四种模式靠它区分「组句」与「组句+前缀确认」。
+  bool has_prefix_confirm = false; bool prefix_confirm = true;
   // freq_beta 字段已删（2026-11-05 退出用户配置面）→ g_freq_beta 内置常数
   bool has_min_tokens = false;   int min_tokens = 1;
   bool has_max_tokens = false;   int max_tokens = 20;  // 2026-11-19: 0.6B ctx*=20
@@ -391,11 +394,12 @@ static void llm_apply_params() {
   //（组句词表 = 万象简体；繁体方案不启用，避免吐简体候选）。
   g_ngram_group = g_sentence_mode && g_simplified_scheme &&
                   (s.has_ngram_group ? s.ngram_group : false);
-  // 前缀自动确认（2026-11-24 用户定案：并入 ngram_group 单开关）：确认信号
-  // 只有组句 lead 一条来源，要前缀确认就必须有万象资产，故不再有独立配置键
-  //（旧键 `llm_rerank/prefix_confirm` 读取端忽略、GUI 保存/重建节时剥除）。
+  // 前缀自动确认（2026-11-30 恢复独立键）：默认跟随 ngram_group（缺键 =
+  // 旧方案行为）；显式 false 时只做组句/句子 CE，不做前缀自动确认。
   // 环境变量保留为真机实验强制覆盖。
-  g_prefix_confirm = g_prefix_confirm_env || g_ngram_group;
+  g_prefix_confirm = g_prefix_confirm_env ||
+                     (g_ngram_group &&
+                      (s.has_prefix_confirm ? s.prefix_confirm : true));
   // 触发条件：code_pattern。空串 = 不限制（总是匹配）。
   // 整句模式锁定编码匹配（2026-11-22 用户定案）：sentence_mode on 时
   // 恒 '.{2,}'（2 码起参与重排）——方案节该行读取端忽略（手改 yaml 也
@@ -4355,6 +4359,9 @@ struct AsyncTask {
   std::vector<std::string> cand_texts;
   // 子词（PM，部分覆盖候选）清单：保留字段（统一准入后恒空）
   std::vector<std::string> pm_texts;
+  // 句子 CE（2026-11-30，分支 B）：满覆盖组句文本（≤5 条，ngram 序）——
+  // 与词级评分同任务、共用 ctx prep；仅显示重排用。
+  std::vector<std::string> sent_texts;
   std::chrono::steady_clock::time_point enq_at;
 };
 static AsyncTask g_async_task;
@@ -4371,6 +4378,10 @@ struct AsyncRes {
   std::vector<std::string> segs;  // token 边界段显（协议 v7，对齐提交序）
   // 子词复用分：保留字段（统一准入后恒空）
   std::vector<double> pm_scores;
+  // 句子 CE（2026-11-30）：与 sent_texts 对齐的整句 sum_ce / ntok
+  std::vector<std::string> sent_texts;
+  std::vector<double> sent_sums;
+  std::vector<int> sent_ntok;
   std::string ctx_used;           // 推理用上文尾部（协议 v4，调试灰显）
   bool prep_hit = false;
   bool ctx_anchored = false;      // 本窗评分垫了「。」锚（W flags=anchor）
@@ -4410,7 +4421,8 @@ bool g_llm_pending_confirm_query() {
 // async_fingerprint 同构；字词模式 pm 为空 → 指纹格式保持不变）。
 static std::string async_fingerprint(const std::string &ctx_norm,
                                      const std::vector<std::string> &cands,
-                                     const std::vector<std::string> &pm) {
+                                     const std::vector<std::string> &pm,
+                                     const std::vector<std::string> &sent = {}) {
   // 2026-11-24：候选/子词按**文本排序**后再拼指纹（顺序无关）——此前顺序
   // 参与指纹，刷新重排一次指纹即变 → 重新投递 → 新结果再换序 → 自持循环
   //（真机表现为服务满 CPU 空转、所有 TSF 应用在管线上等死）。
@@ -4433,6 +4445,18 @@ static std::string async_fingerprint(const std::string &ctx_norm,
       if (i)
         fp.push_back('\x1e');
       fp += ps[i];
+    }
+  }
+  // 句子 CE 清单（2026-11-30）：组句满覆盖 top-5 文本参与 sum_ce，与候选集
+  // 同快照（排序后拼，指纹顺序无关）
+  if (!sent.empty()) {
+    fp.push_back('\x1a');
+    std::vector<std::string> ss = sent;
+    std::sort(ss.begin(), ss.end());
+    for (size_t i = 0; i < ss.size(); i++) {
+      if (i)
+        fp.push_back('\x1e');
+      fp += ss[i];
     }
   }
   // 评分口径标记（保留一个尾标记：历史快照/插件版同构；整句 CE 已于
@@ -4632,6 +4656,46 @@ static void async_worker_loop() {
     if (done) {
       // 子词复用分通道已于 2026-11-24 退役（子词进窗拿真分，不再需要
       // FM 前缀复用）；task.pm_texts 现恒空。
+      // 句子 CE（2026-11-30，分支 B）：与词级共用 ctx prep，一次批 forward；
+      // 行数预算 90，超过降级 top-3（ngram 序）。
+      if (!task.sent_texts.empty()) {
+        auto ts0 = std::chrono::high_resolution_clock::now();
+        std::vector<std::vector<llama_token>> sids;
+        sids.reserve(task.sent_texts.size());
+        int rows = 0;
+        for (const auto &s : task.sent_texts) {
+          auto ids = tokenize(s.c_str());
+          if (ids.empty())
+            ids.push_back(0);
+          rows += (int)ids.size();
+          sids.push_back(std::move(ids));
+        }
+        constexpr int kSentRowBudget = 90;
+        if (rows > kSentRowBudget && sids.size() > 3) {
+          sids.resize(3);
+          rows = 0;
+          for (auto &v : sids)
+            rows += (int)v.size();
+        }
+        std::vector<double> sums;
+        std::vector<int> nt;
+        bool sok = false;
+        try {
+          sok = score_full_batch(ctx_ids, sids, sums, nt, nullptr, 48);
+        } catch (...) {
+          log_error("exception in async score_full_batch");
+        }
+        if (sok) {
+          for (size_t i = 0; i < sids.size(); i++) {
+            res.sent_texts.push_back(task.sent_texts[i]);
+            res.sent_sums.push_back(sums[i]);
+            res.sent_ntok.push_back(nt[i]);
+          }
+        }
+        auto ts1 = std::chrono::high_resolution_clock::now();
+        res.ev_ms += std::chrono::duration<double, std::milli>(ts1 - ts0)
+                         .count();
+      }
       res.valid = true;
       res.cand_texts = task.cand_texts;  // 快照按文本映射（2026-11-24）
       std::lock_guard<std::mutex> lk(g_async_mu);
@@ -4656,11 +4720,13 @@ static void async_ensure_thread() {
 static std::string async_submit(const std::string &ctx_norm,
                                 const std::vector<std::string> &cand_texts,
                                 const std::vector<std::string> &pm_texts,
-                                bool immediate) {
+                                bool immediate,
+                                const std::vector<std::string> &sent_texts = {}) {
   if (cand_texts.size() < 2 || ctx_norm.empty())
     return "";
   async_ensure_thread();
-  std::string fp = async_fingerprint(ctx_norm, cand_texts, pm_texts);
+  std::string fp = async_fingerprint(ctx_norm, cand_texts, pm_texts,
+                                     sent_texts);
   {
     std::lock_guard<std::mutex> lk(g_async_mu);
     long gen = g_async_gen.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -4672,6 +4738,7 @@ static std::string async_submit(const std::string &ctx_norm,
     g_async_task.ctx_norm = ctx_norm;
     g_async_task.cand_texts = cand_texts;
     g_async_task.pm_texts = pm_texts;
+    g_async_task.sent_texts = sent_texts;
     g_async_task.enq_at = std::chrono::steady_clock::now();
   }
   g_async_cv.notify_all();
@@ -4830,6 +4897,12 @@ void LlmRerankTranslation::Collect() {
        engine_->context()->get_option(g_simplifier_option));
   std::map<std::string, NgramGenInfo> gen_info;
   std::vector<std::string> gen_texts;   // ngram 序（显示置顶/全句 CE 投递用）
+  // 句子 CE（2026-11-30，分支 B，只做显示）：满覆盖句列表 + 实际置顶文本。
+  // RIME_LLM_SENT_CE=0 关闭（关闭时显示口径与 2026-11-29 版一致）。
+  const bool sent_ce_on =
+      !(getenv("RIME_LLM_SENT_CE") && getenv("RIME_LLM_SENT_CE")[0] == '0');
+  std::vector<rime_llm_ngram::Sentence> gen_fulls;
+  std::string gen_disp_text;
   if (g_sentence_mode && g_ngram_group && simp_on &&
       (seg_end_ - seg_start_) >= 4) {
     // 2026-11-24 修（真机报障"确认第一个词后候选变乱/不再确认"）：
@@ -4886,11 +4959,14 @@ void LlmRerankTranslation::Collect() {
                   s.text.c_str(), prev_end, (int)code_g.size());
           continue;
         }
+        if (gen_fulls.size() < 5)
+          gen_fulls.push_back(s);   // 句子 CE 候选（满覆盖，ngram 序）
         // 2026-11-24 用户报障「象/向/想 等整字从候选里消失」：只把**显示
         // 置顶的那 1 条**（ngram 序第 1 条满覆盖）注入并登记去重；其余只进
         // gen_info 供前缀概率。
         if (!display_done) {
           display_done = true;
+          gen_disp_text = s.text;
           seen_t[s.text] = 1;
           // 组句候选音节化（2026-11-28）：Phrase + 预置 preedit/音节顶点
           //——修「组合区无音节分隔」与「Tab（音节跳）失效」；关回
@@ -5123,7 +5199,16 @@ void LlmRerankTranslation::Collect() {
         // 窗口评分口径 = 3-token（2026-11-24 统一窗口后恒为 3-token：
         // 等长词与子词同池比较，必须同口径；组句不再参与评分——phrase-only
         // 定案，组句只提供文本与"自信前缀"概率）。
-        std::string fp = async_fingerprint(ctx, cand_texts, {});
+        // 句子 CE（2026-11-30，分支 B）：满覆盖组句 top-5 与词级同任务评。
+        std::vector<std::string> sent_src;
+        if (sent_ce_on) {
+          // 长码降级 top-3（2026-11-30 用户定案：16+ 码 5 句 p50 ≈82ms，
+          // top-3 ≈52ms、整键 ≈110ms，守住句子模式 150ms 等待预算）。
+          const size_t cap = (input_.size() >= 16) ? 3 : 5;
+          for (size_t gi = 0; gi < gen_fulls.size() && gi < cap; gi++)
+            sent_src.push_back(gen_fulls[gi].text);
+        }
+        std::string fp = async_fingerprint(ctx, cand_texts, {}, sent_src);
 
         AsyncRes snap;
         bool have_snap = false;
@@ -5138,7 +5223,7 @@ void LlmRerankTranslation::Collect() {
         const bool inflight = !have_snap && g_async_pending.count(fp) > 0;
         if (!have_snap && !inflight) {
           // immediate：窗口 3-token 在键预算内（150ms）完成即上屏
-          std::string sfp = async_submit(ctx, cand_texts, {}, true);
+          std::string sfp = async_submit(ctx, cand_texts, {}, true, sent_src);
           if (sfp.empty()) {
             wstatus = "skip";
             wskip = "async_failed";  // 任务不成立（理论上文/窗已过守卫）
@@ -5213,6 +5298,52 @@ void LlmRerankTranslation::Collect() {
           prep_hit = snap.prep_hit;
           ctx_used = snap.ctx_used;
           w_ctx_anchored = snap.ctx_anchored;
+          // ═══ 句子 CE 显示重排（2026-11-30，分支 B）═══
+          // 只在满覆盖组句里取 sum_ce 最小的一条置顶；前缀确认链不动。
+          // 无 sent（超时/关开关/旧路径）→ 保持 ngram 序第 1。
+          if (sent_ce_on && gen_fulls.size() >= 2 && !snap.sent_sums.empty()) {
+            const rime_llm_ngram::Sentence *best = nullptr;
+            double bv = 0;
+            for (const auto &f : gen_fulls) {
+              for (size_t k = 0; k < snap.sent_texts.size() &&
+                                 k < snap.sent_sums.size(); k++) {
+                if (snap.sent_texts[k] != f.text)
+                  continue;
+                double v = snap.sent_sums[k];
+                if (v > 0 && (!best || v < bv)) {
+                  best = &f;
+                  bv = v;
+                }
+              }
+            }
+            if (best && best->text != gen_disp_text) {
+              for (auto &c : allc) {
+                if (c->text() != gen_disp_text)
+                  continue;
+                if (ngram_syll_on()) {
+                  std::vector<size_t> vts;
+                  ngram_syll_vertices(input_, best->words, &vts);
+                  std::string pre = ngram_preedit(engine_, input_, vts);
+                  c = New<NgramGroupPhrase>(seg_start_, seg_end_, best->text,
+                                            pre, std::move(vts));
+                } else {
+                  c = an<Candidate>(new SimpleCandidate(
+                      "ngram_group", seg_start_, seg_end_, best->text));
+                }
+                break;
+              }
+              gen_disp_text = best->text;
+              if (!g_ng_paths.empty()) {
+                NgPathRec rec;
+                rec.text = best->text;
+                rec.code = input_;
+                for (const auto &w : best->words)
+                  rec.words.emplace_back(w.word, w.code_end);
+                g_ng_paths.back() = std::move(rec);
+              }
+              log_msg("sent_ce: pick '%s' sum=%.3f", best->text.c_str(), bv);
+            }
+          }
           // 2026-11-24：按**文本**映射（指纹顺序无关，候选序会随融合变化）
           std::map<std::string, size_t> sidx;
           for (size_t k = 0; k < snap.cand_texts.size(); k++)
@@ -6009,11 +6140,16 @@ void LlmRerankTranslation::Collect() {
   std::string wcomp;   // v9 联想类标（窗内;最终序），W 行尾字段
   {
     an<Candidate> best_gen;
-    if (g_sentence_mode && !gen_texts.empty()) {
-      // phrase-only（2026-11-24 定案）：显示首选 = ngram 序第 1，句子不再
-      // 参与 CE 重排（全句 CE/full 槽已退役）。
+    // 2026-11-30：sent_ce 开启时置顶 = CE 选优后的满覆盖句（gen_disp_text）；
+    // 关闭时保持旧口径（gen_texts[0] → 组句 ngram 序第 1）。
+    const std::string disp_text =
+        sent_ce_on
+            ? gen_disp_text
+            : (gen_texts.empty() ? std::string() : gen_texts[0]);
+    if (g_sentence_mode && !disp_text.empty()) {
+      // phrase-only（2026-11-24 定案）：显示首选 = 满覆盖组句第 1 条。
       for (const auto &c : allc)
-        if (c->text() == gen_texts[0]) {
+        if (c->text() == disp_text) {
           best_gen = c;
           break;
         }
@@ -6181,9 +6317,11 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
     } else if (config->GetBool("llm_rerank/two_code_sentence", &b)) {
       p.has_sentence = true; p.sentence_mode = b;
     }
-    // 前缀自动确认已并入 ngram_group（2026-11-24 用户定案）：旧键
-    // `llm_rerank/prefix_confirm` 读取端忽略（真机方案里的残留行在 GUI
-    // 保存/重建节时剥除）；生效判定见 llm_apply_params。
+    // 前缀自动确认（2026-11-30 恢复独立键）：缺键 = 跟随 ngram_group
+    //（旧方案行为不变）；GUI 四模式写显式 true/false。
+    if (config->GetBool("llm_rerank/prefix_confirm", &b)) {
+      p.has_prefix_confirm = true; p.prefix_confirm = b;
+    }
     // N-gram 组句候选（2026-11-23 第②段）：开关 + 输出字形门
     if (config->GetBool("llm_rerank/ngram_group", &b)) {
       p.has_ngram_group = true; p.ngram_group = b;

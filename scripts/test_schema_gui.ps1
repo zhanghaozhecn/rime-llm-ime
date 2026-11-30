@@ -358,9 +358,9 @@ engine:
   Assert "cpu_cores: 4" (($y | Where-Object { $_ -match '^  cpu_cores: 4$' }).Count -eq 1)
   Assert "无 freq_beta（标定产物退出配置面 2026-11-05）" (($y | Where-Object { $_ -match 'freq_beta' }).Count -eq 0)
   Assert "sentence_mode: false（默认关闭，2026-11-22 取代 two_code_sentence）" (($y | Where-Object { $_ -match '^  sentence_mode: false$' }).Count -eq 1)
-  Assert "无 prefix_confirm 行（2026-11-24 并入 ngram_group）" (($y | Where-Object { $_ -match 'prefix_confirm' }).Count -eq 0)
-  # N-gram 单开关（含前缀自动确认）：整句模式关 → 隐藏
-  Assert "「N-gram 组句候选」隐藏（整句模式关）" (-not (Visible-Ctl $hw 1025))
+  Assert "prefix_confirm: false（模式 0/1 显式写）" (($y | Where-Object { $_ -match '^  prefix_confirm: false$' }).Count -eq 1)
+  # 四模式单选（2026-11-30）：4 个单选按钮常显
+  Assert "四模式单选常显" ((Visible-Ctl $hw 1032) -and (Visible-Ctl $hw 1033) -and (Visible-Ctl $hw 1036) -and (Visible-Ctl $hw 1037))
   Assert "无 expected_length_weight（elw 退役 2026-11-07）" (($y | Where-Object { $_ -match 'expected_length_weight' }).Count -eq 0)
   Assert "debug_fusion: false" (($y | Where-Object { $_ -match '^  debug_fusion: false$' }).Count -eq 1)
   Assert "model_path 未配置 → 注释占位（与插件版同款）" (($y | Where-Object { $_ -match '^  # model_path:' }).Count -eq 1)
@@ -373,32 +373,38 @@ engine:
   $expect = @('  enabled: true', "  code_pattern: '[abcde]{4}'", '  max_tokens: 20',
               '  ce_budget: 12', '  cpu_cores: 4',
               '  sentence_mode: false',
-              '  ngram_group: false', '  debug_fusion: false')
+              '  ngram_group: false', '  prefix_confirm: false',
+              '  debug_fusion: false')
   $i0 = 0; for ($i = 0; $i -lt $y.Count; $i++) { if ($y[$i] -match '^llm_rerank:') { $i0 = $i } }
-  $got = @($y[($i0 + 1)..($i0 + 8)])
+  $got = @($y[($i0 + 1)..($i0 + 9)])
   Assert "节内键序与插件版一致" (($got -join '|') -eq ($expect -join '|'))
   Assert "不再产出全局 llm_rerank.yaml" (-not (Test-Path (Join-Path $sandbox "Rime\llm_rerank.yaml")))
   Write-Host "  --- 方案 llm_rerank 节 ---"
   $y[($i0)..([Math]::Min($i0 + 10, $y.Count - 1))] | ForEach-Object { Write-Host ("    " + $_) }
 
-  # phase7b: N-gram 单开关（2026-11-24 用户定案：前缀自动确认并入）
-  # ——只在整句模式勾选时显示；值只在整句模式开启时落盘；旧键不再出现。
-  Write-Host "== phase7b: N-gram 单开关（含前缀自动确认）显隐 + 落盘 =="
+  # phase7b: 四模式单选（2026-11-30）——三键落盘、互斥。
+  Write-Host "== phase7b: 四模式单选（字词/整句/整句+组句/整句+组句+前缀）=="
   Set-Content -LiteralPath $env:LLM_INSTALLER_FAKE_NGRAM_FILE -Value "ok" -Encoding ascii
-  Click-Ctl $hw 1021   # IDC_TCS 勾选
-  Assert "整句模式 on → 「N-gram 组句候选」显示" (Visible-Ctl $hw 1025)
-  Click-Ctl $hw 1025   # IDC_NGRAM 勾选（含前缀自动确认）
+  Click-Ctl $hw 1033   # 整句（基础）
   Save-Raw $hw
   $f = Get-Content $test -Encoding UTF8
-  Assert "sentence_mode: true（点击勾选）" (($f | Where-Object { $_ -match '^  sentence_mode: true$' }).Count -eq 1)
-  Assert "ngram_group: true（勾选后落盘，含前缀自动确认）" (($f | Where-Object { $_ -match '^  ngram_group: true$' }).Count -eq 1)
-  Assert "无 prefix_confirm 行（旧键退役，不写）" (($f | Where-Object { $_ -match 'prefix_confirm' }).Count -eq 0)
-  Click-Ctl $hw 1021   # 关整句模式
-  Assert "整句模式 off → 「N-gram 组句候选」隐藏" (-not (Visible-Ctl $hw 1025))
+  Assert "sentence_mode: true（整句基础）" (($f | Where-Object { $_ -match '^  sentence_mode: true$' }).Count -eq 1)
+  Assert "ngram_group: false（整句基础）" (($f | Where-Object { $_ -match '^  ngram_group: false$' }).Count -eq 1)
+  Click-Ctl $hw 1037   # 整句（ngram+前缀自动选择）
   Save-Raw $hw
   $f = Get-Content $test -Encoding UTF8
-  Assert "sentence_mode: false（点击取消）" (($f | Where-Object { $_ -match '^  sentence_mode: false$' }).Count -eq 1)
-  Assert "ngram_group: false（整句模式关 → 恒落 false）" (($f | Where-Object { $_ -match '^  ngram_group: false$' }).Count -eq 1)
+  Assert "ngram_group: true（组句档）" (($f | Where-Object { $_ -match '^  ngram_group: true$' }).Count -eq 1)
+  Assert "prefix_confirm: true（前缀档）" (($f | Where-Object { $_ -match '^  prefix_confirm: true$' }).Count -eq 1)
+  Click-Ctl $hw 1036   # 整句（ngram+LLM重排组句，不自动确认）
+  Save-Raw $hw
+  $f = Get-Content $test -Encoding UTF8
+  Assert "ngram_group: true（组句档，模式2）" (($f | Where-Object { $_ -match '^  ngram_group: true$' }).Count -eq 1)
+  Assert "prefix_confirm: false（模式2 不自动确认）" (($f | Where-Object { $_ -match '^  prefix_confirm: false$' }).Count -eq 1)
+  Click-Ctl $hw 1032   # 字词
+  Save-Raw $hw
+  $f = Get-Content $test -Encoding UTF8
+  Assert "sentence_mode: false（字词档）" (($f | Where-Object { $_ -match '^  sentence_mode: false$' }).Count -eq 1)
+  Assert "ngram_group: false（字词档）" (($f | Where-Object { $_ -match '^  ngram_group: false$' }).Count -eq 1)
 
   # phase7c: N-gram 组句资产检测（2026-11-24 用户定案）——勾选时缺资产会询问
   # 是否现在下载安装；选"否" → 开关回关、不产生资产。
@@ -411,21 +417,21 @@ engine:
   Set-Content -LiteralPath $env:LLM_INSTALLER_FAKE_NGRAM_FILE `
                -Value "MISSING: C:\fake\llm_ngram\wanxiang-lts-zh-hans.gram" `
                -Encoding ascii
-  Click-Ctl $hw 1021   # 整句模式 on
-  Click-Ctl $hw 1025 "否"   # 勾选 N-gram → 询问下载 → 选"否"
-  Assert "选『否』→ 开关回关" (-not (Get-Check $hw 1025))
+  Click-Ctl $hw 1033   # 整句（基础）
+  Click-Ctl $hw 1036 "否"   # 选 ngram 档 → 询问下载 → 选"否" → 退回整句基础
+  Assert "选『否』→ 退回整句基础" ((Get-Check $hw 1033) -and -not (Get-Check $hw 1036))
   Assert "选『否』→ 未产生资产" (-not (Test-Path -LiteralPath $env:RIME_LLM_NGRAM_PATH))
 
   # phase7d: 选"是" → 真下载安装（file:// 源，见顶部 env 段）→ 解压 + 校验
-  # 全成功后才把开关显示为开；保存落 ngram_group: true。
-  Write-Host "== phase7d: 开关里下载安装 → 成功后开关才开 =="
-  Click-Ctl $hw 1025 "是"
+  # 全成功后才把模式回填为 ngram 档；保存落 ngram_group: true。
+  Write-Host "== phase7d: 模式里下载安装 → 成功后模式才回填 =="
+  Click-Ctl $hw 1036 "是"
   $ngOk = $false
   for ($i = 0; $i -lt 80; $i++) {
     Start-Sleep -Milliseconds 500
-    if (Get-Check $hw 1025) { $ngOk = $true; break }
+    if (Get-Check $hw 1036) { $ngOk = $true; break }
   }
-  Assert "下载完成后开关自动显示为开" $ngOk
+  Assert "下载完成后模式自动回填为 ngram 档" $ngOk
   Assert "语法模型落位（沙箱）" (Test-Path -LiteralPath $env:RIME_LLM_NGRAM_PATH)
   $nmiss2 = @(@("zi", "jichu", "duoyin", "diming", "mingren", "yiren") |
               Where-Object { -not (Test-Path (Join-Path $env:RIME_LLM_NGRAM_DICT "$_.dict.yaml")) })
@@ -443,11 +449,11 @@ engine:
   Start-Sleep -Milliseconds 900
   Assert "缺资产保存选『否』→ 文件未改动" ((Get-FileHash $test -Algorithm MD5).Hash -eq $hSnap)
   Set-Content -LiteralPath $env:LLM_INSTALLER_FAKE_NGRAM_FILE -Value "ok" -Encoding ascii
-  Click-Ctl $hw 1025        # 取消勾选
+  Click-Ctl $hw 1033        # 取消 ngram（退回整句基础）
   Save-Raw $hw
   $f = Get-Content $test -Encoding UTF8
-  Assert "ngram_group: false（取消勾选后落盘）" (($f | Where-Object { $_ -match '^  ngram_group: false$' }).Count -eq 1)
-  Click-Ctl $hw 1021        # 整句模式 off（后续相位起点与旧版一致）
+  Assert "ngram_group: false（退回整句基础后落盘）" (($f | Where-Object { $_ -match '^  ngram_group: false$' }).Count -eq 1)
+  Click-Ctl $hw 1032        # 字词（后续相位起点与旧版一致）
 
   # phase8: 旧全局 llm_rerank.yaml 的一次性迁移
   # （2026-09-30 起运行期不再读它；只有"方案节不存在"时 GUI 用它带出界面值）

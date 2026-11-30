@@ -70,8 +70,12 @@ static int g_cfg_y = 0;   // 左列 y 起点（ts(8)，顶对齐）
 #define IDC_CORES        1015
 #define IDC_CODE_PAT     1016   // 编码匹配正则（2026-09-30 取代 min/max_code_len）
 #define IDC_BENCH        1017   // 实测线程数（2026-10-01 用户定案：与插件版同位置）
-#define IDC_TCS          1021   // 整句模式（2026-11-22 泛化自两码整句 two_code_sentence）
-#define IDC_NGRAM        1025   // N-gram 组句候选（含前缀自动确认；2026-11-24 单开关）
+// 模式（2026-11-30 用户定案：4 个互斥单选，取代 整句模式 复选 + N-gram 复选）：
+//   0 字词 / 1 整句（基础） / 2 整句（ngram+LLM重排组句） / 3 整句（ngram+前缀自动选择）
+#define IDC_MODE_WORD    1032
+#define IDC_MODE_SENT    1033
+#define IDC_MODE_NGRAM   1036
+#define IDC_MODE_PREFIX  1037
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 // 方案接入（2026-09-29 GUI 化，语义同 installer\schema_add.ps1）
@@ -100,6 +104,10 @@ struct Params {
   // 生效；2026-11-24 起有复选框（勾选/保存时检测万象资产并给安装提示）。
   bool ngram_group = false;
   bool has_ngram_group = false;
+  // 前缀自动确认（2026-11-30 恢复独立键）：缺省 true（旧方案不写该键 =
+  // 跟随 ngram_group，行为不变）；模式 2 显式 false（只组句/句子 CE）。
+  bool prefix_confirm = true;
+  bool has_prefix_confirm = false;
   // freq_beta 已删（2026-11-05 标定产物退出用户配置面 → β=12 内置常数，两版统一；
 // v3 2026-11-06 六维联合标定：β12/τ400；用户 bigram 项 2026-11-08 退役，
 // 融合项只剩累计 Unigram log(0.5·p1)）
@@ -113,8 +121,7 @@ static Params g_p;
 static std::wstring g_loaded_name;   // 当前已读入界面的方案文件名（切换取消时按名拨回）
 static bool g_sel_guard = false;
 static HWND g_hwnd;
-static HWND g_ngram_cb = NULL;     // N-gram 组句候选复选框（2026-11-24；同上）
-static HWND g_ngram_help = NULL;
+static HWND g_ngram_help = NULL;   // （保留占位；2026-11-30 四模式后不再使用）
 static HFONT g_font;
 static HFONT g_font_hint;  // 灰色小字（状态副行 / 底部动态注）
 static HFONT g_font_help;  // 「?」徽标里的问号（小号加粗）
@@ -323,6 +330,11 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.ngram_group = (val == "true");
       g_p.has_ngram_group = true;
     }
+    // 前缀自动确认（2026-11-30 恢复独立键）：缺键 = 跟随 ngram_group
+    else if (key == "prefix_confirm") {
+      g_p.prefix_confirm = (val == "true");
+      g_p.has_prefix_confirm = true;
+    }
     else if (key == "max_tokens") g_p.max_tokens = atoi(val.c_str());
     else if (key == "ce_budget") g_p.max_candidates = atoi(val.c_str());
     else if (key == "max_candidates") g_p.max_candidates = 2 * atoi(val.c_str());
@@ -349,6 +361,11 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back((g_p.sentence_mode && g_p.ngram_group)
                     ? "  ngram_group: true"
                     : "  ngram_group: false");
+  // 前缀自动确认（2026-11-30 恢复独立键）：模式 3 显式 true，其余 false；
+  // 显式写出便于老方案在保存后行为确定（缺键 = 跟随 ngram_group）。
+  sec.push_back((g_p.sentence_mode && g_p.ngram_group && g_p.prefix_confirm)
+                    ? "  prefix_confirm: true"
+                    : "  prefix_confirm: false");
   sec.push_back(g_p.debug_fusion ? "  debug_fusion: true" : "  debug_fusion: false");
   if (!g_p.model_path.empty()) {
     std::string p = wide_to_utf8(g_p.model_path);
@@ -1240,62 +1257,74 @@ static void on_schema_remove() {
 // 取消 → 恢复勾选前的值可编辑（params_to_ui 读入路径显式设置框状态，
 // 不依赖本事件——BM_SETCHECK 不发 BN_CLICKED，无联动循环）
 static std::wstring g_pat_before_sent;
-// N-gram 组句候选显隐（2026-11-24，含前缀自动确认）：只在整句模式勾选时显示，
-// 关整句模式顺带取消勾选、行位保留）。
-static void apply_ngram_visibility(bool sentence_on) {
-  if (g_ngram_cb) {
-    ShowWindow(g_ngram_cb, sentence_on ? SW_SHOW : SW_HIDE);
-    if (!sentence_on)
-      SendMessageW(g_ngram_cb, BM_SETCHECK, BST_UNCHECKED, 0);
-  }
-  if (g_ngram_help)
-    ShowWindow(g_ngram_help, sentence_on ? SW_SHOW : SW_HIDE);
+// 模式（2026-11-30）：4 互斥单选；句子模式锁定编码匹配 .{2,}（同旧勾选语义）
+static const int kModeIds[4] = {IDC_MODE_WORD, IDC_MODE_SENT, IDC_MODE_NGRAM,
+                                IDC_MODE_PREFIX};
+static int g_dl_mode = 3;   // N-gram 资产下载成功后要回填的模式（2/3）
+
+static int ui_mode() {
+  for (int i = 0; i < 4; ++i)
+    if (SendMessageW(GetDlgItem(g_hwnd, kModeIds[i]), BM_GETCHECK, 0, 0) ==
+        BST_CHECKED)
+      return i;
+  return 0;
+}
+static void set_ui_mode(int m) {
+  if (m < 0) m = 0;
+  if (m > 3) m = 3;
+  for (int i = 0; i < 4; ++i)
+    SendMessageW(GetDlgItem(g_hwnd, kModeIds[i]), BM_SETCHECK,
+                 i == m ? BST_CHECKED : BST_UNCHECKED, 0);
+  EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT), m >= 1 ? FALSE : TRUE);
+  if (m >= 1) SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
 }
 
 static void start_ngram_download();   // 定义在下载区（g_dl_* 之后）
 static bool dl_busy();
 
-// 勾选 N-gram 组句时检测万象资产（2026-11-24 用户定案）：缺失 → 询问是否
-// 现在下载安装；**开关先回关**，只有下载/解压/校验全部成功才显示为开
-// （成功分支在 download_finish 的 DL_JOB_UNZIP 收尾里）。
-static void on_ngram_toggle() {
-  if (SendMessageW(GetDlgItem(g_hwnd, IDC_NGRAM), BM_GETCHECK, 0, 0) !=
-      BST_CHECKED)
+// 模式切换（2026-11-30）：句子模式锁编码匹配；模式 2/3 需要万象资产，缺失
+// 时询问安装——先退回「整句（基础）」，下载校验全部成功才回填所选模式。
+static void on_mode_click() {
+  int m = ui_mode();
+  HWND pat = GetDlgItem(g_hwnd, IDC_CODE_PAT);
+  if (m >= 1) {
+    if (g_pat_before_sent.empty()) {
+      wchar_t buf[512] = {0};
+      GetDlgItemTextW(g_hwnd, IDC_CODE_PAT, buf, 512);
+      if (buf[0] && wcscmp(buf, L".{2,}") != 0) g_pat_before_sent = buf;
+    }
+    SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
+    EnableWindow(pat, FALSE);
+  } else {
+    EnableWindow(pat, TRUE);
+    if (!g_pat_before_sent.empty()) {
+      SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, g_pat_before_sent.c_str());
+      g_pat_before_sent.clear();
+    }
     return;
+  }
+  if (m < 2) return;
   std::wstring why;
   if (ngram_assets_state(&why)) return;   // 已就绪
   std::wstring q = ngram_prompt(
-      why, L"是否现在下载安装（约 421 MB，来源 GitHub）？下载成功后开关才会显示为开。");
+      why, L"是否现在下载安装（约 421 MB，来源 GitHub）？下载成功后该模式才会生效。");
   int ans = MessageBoxW(g_hwnd, q.c_str(), L"N-gram 组句资产未就绪",
                         MB_YESNO | MB_ICONQUESTION);
-  // 无论选是选否，开关先回关（只有安装成功才显示开）
-  SendMessageW(GetDlgItem(g_hwnd, IDC_NGRAM), BM_SETCHECK, BST_UNCHECKED, 0);
-  if (ans != IDYES) return;
+  if (ans != IDYES) {
+    set_ui_mode(1);   // 未安装：退回整句（基础）
+    return;
+  }
   if (dl_busy()) {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
                L"已有下载在进行中，请等它完成后再装 N-gram 资产");
+    set_ui_mode(1);
     return;
   }
-  EnableWindow(GetDlgItem(g_hwnd, IDC_NGRAM), FALSE);
+  g_dl_mode = m;
+  set_ui_mode(1);   // 下载期间先回整句（成功后再回填所选模式）
+  EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), FALSE);
+  EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), FALSE);
   start_ngram_download();
-}
-
-static void on_sent_toggle() {
-  HWND pat = GetDlgItem(g_hwnd, IDC_CODE_PAT);
-  if (SendMessageW(GetDlgItem(g_hwnd, IDC_TCS), BM_GETCHECK, 0, 0) == BST_CHECKED) {
-    wchar_t buf[512] = {0};
-    GetDlgItemTextW(g_hwnd, IDC_CODE_PAT, buf, 512);
-    g_pat_before_sent = buf;
-    SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
-    EnableWindow(pat, FALSE);
-    apply_ngram_visibility(true);
-  } else {
-    EnableWindow(pat, TRUE);
-    if (!g_pat_before_sent.empty())
-      SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, g_pat_before_sent.c_str());
-    g_pat_before_sent.clear();
-    apply_ngram_visibility(false);
-  }
 }
 
 static void ui_to_params() {
@@ -1319,18 +1348,13 @@ static void ui_to_params() {
       if (*p < 128) pat += (char)*p;
     g_p.code_pattern = trim(pat);
   }
-  g_p.sentence_mode =
-      SendMessageW(GetDlgItem(g_hwnd, IDC_TCS), BM_GETCHECK, 0, 0) == BST_CHECKED;
-  // 整句模式锁定编码匹配（2026-11-22）：勾选时恒 '.{2,}'——即使输入框被
-  // 跨进程工具改过也以锁定值为准（输入框本身已禁用，此处为兜底）
+  int mode = ui_mode();
+  g_p.sentence_mode = (mode >= 1);
+  // 整句模式锁定编码匹配（2026-11-22）：模式 ≥1 时恒 '.{2,}'
   if (g_p.sentence_mode) g_p.code_pattern = ".{2,}";
-  // 前缀自动确认已并入 N-gram 单开关（2026-11-24 用户定案）：确认信号只有
-  // 组句 lead，旧键 prefix_confirm 不读也不写（重建节即剥除）。
-  // N-gram 组句候选（2026-11-24）：只在整句模式开启时落 true
-  g_p.ngram_group =
-      g_p.sentence_mode &&
-      SendMessageW(GetDlgItem(g_hwnd, IDC_NGRAM), BM_GETCHECK, 0, 0) ==
-          BST_CHECKED;
+  // 模式映射（2026-11-30）：2 = 组句（LLM 重排）不确认；3 = 组句 + 前缀确认
+  g_p.ngram_group = (mode >= 2);
+  g_p.prefix_confirm = (mode == 3);
   GetDlgItemTextW(g_hwnd, IDC_MODEL, buf, 512);
   std::wstring def = default_model_path();
   g_p.model_path = (wcscmp(buf, def.c_str()) == 0) ? std::wstring() : buf;
@@ -1343,8 +1367,7 @@ static std::wstring g_ui_sig;
 static std::wstring ui_signature() {
   std::wstring s;
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
-  s += SendMessageW(GetDlgItem(g_hwnd, IDC_TCS), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
-  s += SendMessageW(GetDlgItem(g_hwnd, IDC_NGRAM), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
+  s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   const int ids[] = {IDC_MODEL,   IDC_CODE_PAT, IDC_MAX_TOK, IDC_MAX_CAND,
                      IDC_CORES};
@@ -1380,12 +1403,9 @@ static void params_to_ui() {
     swprintf_s(buf, L"%d", r.v);
     SetDlgItemTextW(g_hwnd, r.id, buf);
   }
-  SendMessageW(GetDlgItem(g_hwnd, IDC_TCS), BM_SETCHECK,
-               g_p.sentence_mode ? BST_CHECKED : BST_UNCHECKED, 0);
-  // N-gram 组句候选（2026-11-24，含前缀自动确认）：值照读，显隐跟随整句模式
-  SendMessageW(GetDlgItem(g_hwnd, IDC_NGRAM), BM_SETCHECK,
-               g_p.ngram_group ? BST_CHECKED : BST_UNCHECKED, 0);
-  apply_ngram_visibility(g_p.sentence_mode);
+  int m = !g_p.sentence_mode ? 0
+          : (!g_p.ngram_group ? 1 : (g_p.prefix_confirm ? 3 : 2));
+  set_ui_mode(m);
   scan_models(GetDlgItem(g_hwnd, IDC_MODEL));
   refresh_model_status();
   g_ui_sig = ui_signature();   // 脏标记基准（打开下拉是否重读当前文件）
@@ -1534,6 +1554,16 @@ static const wchar_t* const TIP_NGRAM =
     L"误确认按退格即可回退。无上文时按词频序判同一条规则。\n"
     L"需要资产：用户文件夹\\llm_ngram\\wanxiang-lts-zh-hans.gram（约 391 MB）\n"
     L"+ llm_ngram\\dicts\\（六个词库）；缺失时自动关闭（60 秒后重试），不影响其它功能。";
+static const wchar_t* const TIP_MODE =
+    L"模式（互斥单选；2026-11-30 定案）：\n"
+    L"· 字词：只对单个词做 LLM 3-token 重排（默认）。\n"
+    L"· 整句（基础）：满覆盖候选进评分窗，编码匹配固定 .{2,}。\n"
+    L"· 整句（ngram+LLM重排组句）：启用万象 N-gram 组句，组句候选按整句\n"
+    L"  CE 选优置顶（句子模式每键多一次批 forward，p50 约 +25~50ms）；\n"
+    L"  不做前缀自动确认。\n"
+    L"· 整句（ngram+前缀自动选择）：在上一档基础上启用前缀自动确认\n"
+    L"  （组句前导词高置信且为窗口融合序首页 → 下一键自动选入组合区）。\n"
+    L"N-gram 两档需要万象资产（用户文件夹\\llm_ngram\\，约 421 MB）。";
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后每次重排都往用户文件夹的 llm_rerank\\<方案> 子目录写\n"
     L"rime_llm_debug.txt（逐候选 CE / 词频 / 词长与名次变化；语料/账本/CE 偏置表\n"
@@ -1656,28 +1686,36 @@ static void cfg_make_ui() {
     int gy = y; y += ts(26);
     row_input(y, tw(L"编码匹配:", g_font), L"编码匹配:", IDC_CODE_PAT, 240, 0,
               TIP_CODE_PAT, HX);
-    HWND cb = mk(0, L"整句模式", BS_AUTOCHECKBOX | WS_TABSTOP, PAD + ts(12),
-                 y + ts(2), tw(L"整句模式", g_font) + ts(26), ts(22), IDC_TCS);
-    tip_add(cb, TIP_TCS);
-    mk_help(HX, y + ts(4), TIP_TCS);
-    y += ts(30);
-    // N-gram 组句候选（2026-11-24 用户定案：前缀自动确认并入本开关——
-    // 确认信号只有组句 lead 一条来源，要前缀确认就必须有万象资产）：
-    // **只在整句模式勾选时显示**。行位一律保留、不重排后续控件；
-    // 显隐由 apply_ngram_visibility()（on_sent_toggle / params_to_ui）控制，
-    // 徽标随复选框一起显隐。
-    const int cbRowY = y + ts(2);
-    const int ngX = PAD + ts(12);
-    const int ngW = tw(L"N-gram 组句候选（含前缀自动确认）", g_font) + ts(26);
-    g_ngram_cb = mk(0, L"N-gram 组句候选（含前缀自动确认）",
-                    BS_AUTOCHECKBOX | WS_TABSTOP, ngX, cbRowY, ngW, ts(22),
-                    IDC_NGRAM);
-    tip_add(g_ngram_cb, TIP_NGRAM);
-    g_ngram_help = mk_help(ngX + ngW + ts(4), y + ts(4), TIP_NGRAM);
-    ShowWindow(g_ngram_cb, SW_HIDE);
-    ShowWindow(g_ngram_cb, SW_HIDE);
-    ShowWindow(g_ngram_help, SW_HIDE);
-    y += ts(30);
+    // 模式（2026-11-30 用户定案）：4 个互斥单选按钮（圆圈，选中带点），
+    // 取代旧的「整句模式 + N-gram 组句候选」两个复选框。标签较长，排两行：
+    //   行1 = 字词 / 整句（基础）；行2 = 两个 ngram 档。
+    {
+      const wchar_t* mtxt[4] = {
+          L"字词", L"整句（基础）",
+          L"整句（ngram+LLM重排组句）",
+          L"整句（ngram+前缀自动选择）"};
+      int mx = PAD + ts(12);
+      mk(1, L"模式:", 0, mx, y + ts(3), ts(44), ts(20), 0);
+      mx += ts(48);
+      const int rx = mx;             // 行2 与行1 首项对齐
+      for (int i = 0; i < 2; ++i) {
+        int w = tw(mtxt[i], g_font) + ts(26);
+        DWORD st = BS_AUTORADIOBUTTON | WS_TABSTOP | (i == 0 ? WS_GROUP : 0);
+        HWND rb = mk(0, mtxt[i], st, mx, y + ts(2), w, ts(22), kModeIds[i]);
+        tip_add(rb, TIP_MODE);
+        mx += w + ts(10);
+      }
+      int mx2 = rx;
+      for (int i = 2; i < 4; ++i) {
+        int w = tw(mtxt[i], g_font) + ts(26);
+        HWND rb = mk(0, mtxt[i], BS_AUTORADIOBUTTON | WS_TABSTOP, mx2,
+                     y + ts(28), w, ts(22), kModeIds[i]);
+        tip_add(rb, TIP_MODE);
+        mx2 += w + ts(10);
+      }
+    }
+    mk_help(HX, y + ts(4), TIP_MODE);
+    y += ts(56);
     mk_group(L"触发条件", PAD, gy, CW, y - gy + ts(8));
   }
   y += ts(10);
@@ -2165,7 +2203,8 @@ static void download_finish(bool ok, DWORD code) {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"[失败] %s", why.c_str());
     log_error(L"[N-gram 下载] %s", why.c_str());
     g_dl_job = DL_JOB_MODEL;
-    if (g_ngram_cb) EnableWindow(g_ngram_cb, TRUE);
+    EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+    EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
   };
   if (g_dl_job == DL_JOB_UNZIP) {
     if (!ok) {
@@ -2176,14 +2215,14 @@ static void download_finish(bool ok, DWORD code) {
     flatten_ngram_dicts(g_ngram_ddir);
     DeleteFileW(g_ngram_zip.c_str());
     g_dl_job = DL_JOB_MODEL;
-    if (g_ngram_cb) EnableWindow(g_ngram_cb, TRUE);
+    EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+    EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
     std::wstring why2;
     if (ngram_assets_state_real(&why2)) {
-      // 2026-11-24 用户定案：只有安装 + 校验都成功，开关才显示为开
-      if (g_ngram_cb)
-        SendMessageW(g_ngram_cb, BM_SETCHECK, BST_CHECKED, 0);
+      // 2026-11-24 用户定案：只有安装 + 校验都成功，模式才回填为所选档
+      set_ui_mode(g_dl_mode);
       set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-                 L"N-gram 组句资产安装完成——开关已打开，点『保存并生效』启用");
+                 L"N-gram 组句资产安装完成——模式已回填，点『保存并生效』启用");
       log_error(L"[N-gram 下载] 完成：%s / %s", g_ngram_gram.c_str(),
                 g_ngram_ddir.c_str());
     } else {
@@ -2372,7 +2411,8 @@ static void start_ngram_step(DlJob job) {
                        g_dl_tmp + L"\" \"" + durl + L"\"";
     if (!launch_child(cmd, DL_JOB_DICTS)) {
       g_dl_job = DL_JOB_MODEL;
-      if (g_ngram_cb) EnableWindow(g_ngram_cb, TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
       set_status(GetDlgItem(g_hwnd, IDC_STATUS),
                  L"[失败] 无法启动 curl.exe——可手动下载：%s", kDictsUrl);
       return;
@@ -2387,7 +2427,8 @@ static void start_ngram_step(DlJob job) {
     std::wstring tar = std::wstring(sys) + L"\\tar.exe";
     if (file_size_ull(tar) == 0) {
       g_dl_job = DL_JOB_MODEL;
-      if (g_ngram_cb) EnableWindow(g_ngram_cb, TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
       set_status(GetDlgItem(g_hwnd, IDC_STATUS),
                  L"[失败] 系统缺少 tar.exe（Win10 1803+ 自带）——请手动把 %s 解压到 %s",
                  g_ngram_zip.c_str(), g_ngram_ddir.c_str());
@@ -2398,7 +2439,8 @@ static void start_ngram_step(DlJob job) {
                        g_ngram_ddir + L"\"";
     if (!launch_child(cmd, DL_JOB_UNZIP)) {
       g_dl_job = DL_JOB_MODEL;
-      if (g_ngram_cb) EnableWindow(g_ngram_cb, TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
       set_status(GetDlgItem(g_hwnd, IDC_STATUS),
                  L"[失败] 无法启动解压（tar.exe）——可手动解压 %s 到 %s",
                  g_ngram_zip.c_str(), g_ngram_ddir.c_str());
@@ -2433,7 +2475,8 @@ static void start_ngram_download() {
                      g_dl_tmp + L"\" \"" + gurl + L"\"";
   if (!launch_child(cmd, DL_JOB_GRAM)) {
     g_dl_job = DL_JOB_MODEL;
-    if (g_ngram_cb) EnableWindow(g_ngram_cb, TRUE);
+    EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+    EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
                L"[失败] 无法启动 curl.exe（Win10 1803+ 自带）——可手动下载：%s",
                kGramUrl);
@@ -3558,11 +3601,13 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       switch (LOWORD(wp)) {
         // —— 设置列（原 WeaselLLMSetup）——
         // **必须与 Setup 的 WM_COMMAND switch 逐条同步**：本段是手写并集，
-        // 曾经漏过 IDC_TCS / IDC_NGRAM（2026-11-26 另一台机器实测：Studio 里
-        // 点「整句模式」勾选框会变勾，但锁定编码匹配、显示 N-gram 行、检测
-        // 万象资产全都不发生——独立 Setup.exe 正常）。gen 尾部有 case 集合自检。
-        case IDC_TCS: on_sent_toggle(); return 0;
-        case IDC_NGRAM: on_ngram_toggle(); return 0;
+        // 曾经漏过设置列命令（2026-11-26 另一台机器实测：Studio 里控件会变，
+        // 但处理器不触发——独立 Setup.exe 正常）。gen 尾部有 case 集合自检。
+        case IDC_MODE_WORD:
+        case IDC_MODE_SENT:
+        case IDC_MODE_NGRAM:
+        case IDC_MODE_PREFIX:
+          on_mode_click(); return 0;
         case IDC_BROWSE: on_browse(); return 0;
         case IDC_BENCH: on_bench_threads(); return 0;
         case IDC_DOWNLOAD: on_download_model(); return 0;

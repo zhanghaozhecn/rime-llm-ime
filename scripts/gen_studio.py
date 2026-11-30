@@ -176,11 +176,13 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       switch (LOWORD(wp)) {
         // —— 设置列（原 WeaselLLMSetup）——
         // **必须与 Setup 的 WM_COMMAND switch 逐条同步**：本段是手写并集，
-        // 曾经漏过 IDC_TCS / IDC_NGRAM（2026-11-26 另一台机器实测：Studio 里
-        // 点「整句模式」勾选框会变勾，但锁定编码匹配、显示 N-gram 行、检测
-        // 万象资产全都不发生——独立 Setup.exe 正常）。gen 尾部有 case 集合自检。
-        case IDC_TCS: on_sent_toggle(); return 0;
-        case IDC_NGRAM: on_ngram_toggle(); return 0;
+        // 曾经漏过设置列命令（2026-11-26 另一台机器实测：Studio 里控件会变，
+        // 但处理器不触发——独立 Setup.exe 正常）。gen 尾部有 case 集合自检。
+        case IDC_MODE_WORD:
+        case IDC_MODE_SENT:
+        case IDC_MODE_NGRAM:
+        case IDC_MODE_PREFIX:
+          on_mode_click(); return 0;
         case IDC_BROWSE: on_browse(); return 0;
         case IDC_BENCH: on_bench_threads(); return 0;
         case IDC_DOWNLOAD: on_download_model(); return 0;
