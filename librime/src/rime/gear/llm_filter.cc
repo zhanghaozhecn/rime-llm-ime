@@ -44,6 +44,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <thread>
@@ -4176,12 +4177,15 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
                              std::vector<double> &sum_out,
                              std::vector<int> &ntok_out,
                              std::vector<std::array<double, 3>> *ce3_out,
-                             int max_tokens = 48) {
+                             int max_tokens = 48,
+                             std::vector<std::vector<double>> *tok_out = nullptr) {
   int n = (int)cands.size();
   sum_out.assign(n, 0.0);
   ntok_out.assign(n, 0);
   if (ce3_out)
     ce3_out->assign(n, {NAN, NAN, NAN});
+  if (tok_out)
+    tok_out->assign(n, {});
   if (n == 0 || n > g_n_seq_max - 1 || ctx_ids.empty())
     return false;
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -4214,6 +4218,8 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
     ntok_out[i] = 1;
     if (ce3_out)
       (*ce3_out)[i][0] = c;
+    if (tok_out)
+      (*tok_out)[i].push_back(c);
   }
   // ctx KV → 每个候选 seq（先清目的 seq：prep 命中路径不清整个 KV，
   // 上一轮残留会让 seq_cp 叠加出脏 KV）
@@ -4272,6 +4278,8 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
         ntok_out[i] = j + 1;
         if (ce3_out && j < 3)
           (*ce3_out)[i][j] = c;
+        if (tok_out)
+          (*tok_out)[i].push_back(c);
       }
     }
   } else {
@@ -4449,6 +4457,10 @@ struct AsyncRes {
   std::vector<std::string> sent_texts;
   std::vector<double> sent_sums;
   std::vector<int> sent_ntok;
+  // 句子 CE 明细（协议 v8 T 行，2026-11-30）：与 sent_texts 对齐的 token
+  // 段显（'/' 分隔，同词列口径）与逐 token 原始 CE（求和式用）
+  std::vector<std::string> sent_segs;
+  std::vector<std::vector<double>> sent_tok_ce;
   std::string ctx_used;           // 推理用上文尾部（协议 v4，调试灰显）
   bool prep_hit = false;
   bool ctx_anchored = false;      // 本窗评分垫了「。」锚（W flags=anchor）
@@ -4746,9 +4758,10 @@ static void async_worker_loop() {
         }
         std::vector<double> sums;
         std::vector<int> nt;
+        std::vector<std::vector<double>> stok;   // 逐 token 原始 CE（T 行）
         bool sok = false;
         try {
-          sok = score_full_batch(ctx_ids, sids, sums, nt, nullptr, 48);
+          sok = score_full_batch(ctx_ids, sids, sums, nt, nullptr, 48, &stok);
         } catch (...) {
           log_error("exception in async score_full_batch");
         }
@@ -4757,6 +4770,8 @@ static void async_worker_loop() {
             res.sent_texts.push_back(task.sent_texts[i]);
             res.sent_sums.push_back(sums[i]);
             res.sent_ntok.push_back(nt[i]);
+            res.sent_segs.push_back(token_seg_display(sids[i]));
+            res.sent_tok_ce.push_back(std::move(stok[i]));
           }
         }
         auto ts1 = std::chrono::high_resolution_clock::now();
@@ -5239,6 +5254,12 @@ void LlmRerankTranslation::Collect() {
 
     // 推理用上文尾部文本（协议 v4，调试窗口灰显；快照路径从 snap 读）
     std::string ctx_used;
+    // 句子 CE 明细（协议 v8 T 行）：snap 在下方嵌套块内声明，这里提升到
+    // 块作用域以便块外调试发射（L 后逐句 T 行）使用。
+    std::vector<std::string> sent_seg_list;
+    std::vector<double> sent_sum_list;
+    std::vector<std::string> sent_tok_list;
+    std::vector<char> sent_sel_list;
     {
       // 上文 token 数检查（与同步版同语义，skip 原因语料兼容）：不足即
       // ctx_short 跳过，不投递异步任务
@@ -5411,6 +5432,25 @@ void LlmRerankTranslation::Collect() {
               }
               log_msg("sent_ce: pick '%s' sum=%.3f", best->text.c_str(), bv);
             }
+          }
+          // 协议 v8：句子 CE 明细落到块作用域（gen_disp_text 已是最终显示句）
+          sent_seg_list.clear();
+          sent_sum_list.clear();
+          sent_tok_list.clear();
+          sent_sel_list.clear();
+          for (size_t k = 0; k < snap.sent_texts.size() &&
+                             k < snap.sent_sums.size(); k++) {
+            std::string scsv;
+            if (k < snap.sent_tok_ce.size())
+              for (size_t j = 0; j < snap.sent_tok_ce[k].size(); j++) {
+                if (j) scsv += ',';
+                scsv += live_num(snap.sent_tok_ce[k][j]);
+              }
+            sent_sum_list.push_back(snap.sent_sums[k]);
+            sent_seg_list.push_back(k < snap.sent_segs.size()
+                                        ? snap.sent_segs[k] : std::string());
+            sent_tok_list.push_back(std::move(scsv));
+            sent_sel_list.push_back(snap.sent_texts[k] == gen_disp_text ? 1 : 0);
           }
           // 2026-11-24：按**文本**映射（指纹顺序无关，候选序会随融合变化）
           std::map<std::string, size_t> sidx;
@@ -6116,6 +6156,18 @@ void LlmRerankTranslation::Collect() {
                 std::to_string((int)candidates_.size()) + "|" +
                 (prep_hit ? "1" : "0") + "|" +
                 live_esc(ctx_used));
+      // v8（2026-11-30）：句子 CE 表——查看器独立区域三列（组句 / 总 CE /
+      // CE 求和式）。行序 = sent_texts（ngram 序，行预算内最多 5 条）；
+      // 字段：T|time|code|seg|sum|ce_csv|sel（sel=1 = 当前显示置顶的组句）。
+      // 组句列 seg 与词列同口径（token 段间 '/'）。
+      if (sent_ce_on) {
+        for (size_t k = 0; k < sent_sum_list.size(); k++) {
+          live_send(std::string("T|") + now_hms() + "|" + live_esc(input_) +
+                    "|" + live_esc(sent_seg_list[k]) + "|" +
+                    live_num(sent_sum_list[k]) + "|" + sent_tok_list[k] + "|" +
+                    (k < sent_sel_list.size() && sent_sel_list[k] ? "1" : "0"));
+        }
+      }
       std::map<std::string, int> eng_rank;  // 引擎原序（首现位置）
       for (size_t i = 0; i < allc.size(); i++)
         if (!eng_rank.count(allc[i]->text()))
@@ -6306,6 +6358,26 @@ void LlmRerankTranslation::Collect() {
         out.push_back(c);
     }
     candidates_.swap(out);
+    // 2026-11-30 修（万象词典下整句模式「相同的字显示多个」）：sent_ce
+    // 换选后的组句文本 B 往往同时存在于引擎池（万象 2.18M 词条把整句
+    // 也收了）——注入只替换了初始显示句 A，B 的引擎候选仍在。最终按
+    // 文本去重、保首现（置顶组句在最前），避免同一文本出现两次。
+    {
+      const size_t before = candidates_.size();
+      std::vector<an<Candidate>> ded;
+      std::set<std::string> used;
+      ded.reserve(candidates_.size());
+      for (auto &c : candidates_) {
+        if (!used.insert(c->text()).second)
+          continue;
+        ded.push_back(c);
+      }
+      if (ded.size() != before) {
+        candidates_.swap(ded);
+        log_msg("ngram: dedupe %d→%d", (int)before,
+                (int)candidates_.size());
+      }
+    }
     if (g_sentence_mode && !gen_texts.empty())
       log_msg("ngram: display gen_kept=%d total=%d", best_gen ? 1 : 0,
               (int)candidates_.size());

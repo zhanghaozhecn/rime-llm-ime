@@ -76,8 +76,8 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDC_STREAM 2008  // 合并流：推理项 + 日志（2026-11-17 定案——原 IDC_HIST/
                          // IDC_EVT 两块合一；◆ 行可点开详情、灰字日志行不可点开）
 #define IDC_FOOT   2010
-#define IDC_TYPE   2011  // 打字测试框（在此输入即走本机 IME，2026-11-16）
-#define IDC_TYPELBL 2012
+#define IDC_SENT   2013  // 句子 CE 表（2026-11-30：独立区域三列）
+#define IDC_SENTLBL 2014 // 句子 CE 区标题
 #define TIMER_DRAIN 1
 
 static const wchar_t *kPipeName = L"\\\\.\\pipe\\rime_llm_live";
@@ -135,9 +135,15 @@ struct Row {
   std::wstring seg;            // v7: token 边界段显（cm/ak；空=显示原词）
   bool win0 = false;  // 尾窗透传（灰字）
 };
+// 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / 总 CE / 逐 token CE
+struct SentRow {
+  std::wstring seg, sum, csv;
+  bool sel = false;   // 当前显示置顶的组句
+};
 struct Inv {
   std::wstring t, input, cache, src, ctx, tick, ms, ready, prep, ctxused;
   std::vector<Row> rows;
+  std::vector<SentRow> sent;
   int seq = 0;   // 推理序号：合并流行经它关联回本调用（2026-11-17）
 };
 static std::deque<Inv> g_invs;          // 最近 50 次调用（新的在尾）
@@ -242,7 +248,7 @@ static void reader_thread() {
 static HWND g_hwnd = NULL;
 static HFONT g_font = NULL, g_font_bold = NULL, g_font_hint = NULL,
               g_font_mono = NULL;
-static HWND h_status, h_info, h_ctx, h_grid, h_stream, h_foot;
+static HWND h_status, h_info, h_ctx, h_grid, h_stream, h_sent, h_foot;
 static bool g_suppress_sel = false;  // 程序化拨高亮时抑制 LBN_SELCHANGE 逻辑
 static bool g_ctx_is_rich = false;  // 上文行 = RichEdit（false = 退回 STATIC，不灰显）
 
@@ -435,6 +441,61 @@ static void fill_grid(const Inv &inv) {
   }
 }
 
+// 句子 CE 求和式（协议 v8 T 行）：逐 token 原始 CE（1 位小数）连加 = 总和
+static std::wstring ce_sum_expr(const SentRow &r) {
+  double sum;
+  if (!num_of(r.sum, sum)) return L"—";
+  std::wstring t;
+  size_t b = 0;
+  bool any = false;
+  while (b <= r.csv.size()) {
+    size_t p = r.csv.find(L',', b);
+    std::wstring tok = r.csv.substr(
+        b, p == std::wstring::npos ? std::wstring::npos : p - b);
+    double v;
+    if (num_of(tok, v)) {
+      if (any) t += L" + ";
+      t += f1(v);
+      any = true;
+    }
+    if (p == std::wstring::npos) break;
+    b = p + 1;
+  }
+  if (!any) return f1(sum);
+  return t + L" = " + f1(sum);
+}
+
+// 句子 CE 表（2026-11-30 用户定案：与词 CE 分开，只有三列；sel=1 加 ▶）
+static void fill_sent(const Inv &inv) {
+  ListView_DeleteAllItems(h_sent);
+  if (inv.sent.empty()) {
+    LVITEMW it = {};
+    it.mask = LVIF_TEXT;
+    it.iItem = 0;
+    it.pszText = (LPWSTR)L"（本窗无句子 CE）";
+    int at = ListView_InsertItem(h_sent, &it);
+    ListView_SetItemText(h_sent, at, 1, (LPWSTR)L"—");
+    ListView_SetItemText(h_sent, at, 2, (LPWSTR)L"—");
+    return;
+  }
+  int i = 0;
+  for (auto &s : inv.sent) {
+    std::wstring seg = s.sel ? (L"▶ " + s.seg) : s.seg;
+    double sum;
+    std::wstring sum_txt = num_of(s.sum, sum) ? f1(sum) : L"—";
+    std::wstring expr = ce_sum_expr(s);
+    LVITEMW it = {};
+    it.mask = LVIF_TEXT | LVIF_PARAM;
+    it.iItem = i;
+    it.pszText = (LPWSTR)seg.c_str();
+    it.lParam = (LPARAM)(s.sel ? 1 : 0);
+    int at = ListView_InsertItem(h_sent, &it);
+    ListView_SetItemText(h_sent, at, 1, (LPWSTR)sum_txt.c_str());
+    ListView_SetItemText(h_sent, at, 2, (LPWSTR)expr.c_str());
+    i++;
+  }
+}
+
 // 上文行灰显（协议 v4 ctx_used）：'上文：' 头 + 未用前缀灰（RGB 150）+
 // 推理用尾部正常色；used 空/找不到/非 RichEdit → 全文正常色
 static void ctx_render(const std::wstring &ctx, const std::wstring &used) {
@@ -464,6 +525,7 @@ static void update_current() {
     SetWindowTextW(h_info, L"—");
     SetWindowTextW(h_ctx, L"上文：—");
     ListView_DeleteAllItems(h_grid);
+    ListView_DeleteAllItems(h_sent);
     return;
   }
   const Inv &inv = g_invs[g_view];
@@ -477,6 +539,7 @@ static void update_current() {
   SetWindowTextW(h_info, line);
   ctx_render(inv.ctx, inv.ctxused);
   fill_grid(inv);
+  fill_sent(inv);
 }
 
 // ── 合并流（2026-11-17：历史+事件两块合一）────────────────────────────
@@ -651,6 +714,17 @@ static void handle_line(const std::string &line) {
     }
     return;
   }
+  if (f[0] == "T" && f.size() >= 5 && !g_invs.empty()) {
+    // 协议 v8（2026-11-30）：句子 CE 行——挂在当前窗（最后一条 L）
+    SentRow s;
+    s.seg = u8w(f[3]);
+    s.sum = u8w(f[4]);
+    if (f.size() > 5) s.csv = u8w(f[5]);
+    s.sel = (f.size() > 6 && f[6] == "1");
+    g_invs.back().sent.push_back(std::move(s));
+    if (!g_paused && g_view == (int)g_invs.size() - 1) update_current();
+    return;
+  }
   wchar_t tmp[512];
   if (f[0] == "S" && f.size() >= 3) {
     // 无上文（2026-11-24）：freq_only 不是"跳过"——本窗照常融合/前缀确认，
@@ -787,22 +861,35 @@ static void make_ui() {
                         LBS_HASSTRINGS,
                     8, 360, 1078, 188, IDC_STREAM, g_font);
   SendMessageW(h_stream, LB_SETITEMHEIGHT, 0, (LPARAM)ts(18));
-  // 打字测试框（2026-11-16 用户定案）：在此输入即走本机 IME——组词/候选/
-  // 上屏全程在本窗口内完成，逐候选数据实时刷新，免切窗口测试。
-  // 标准多行 EDIT，TSF 对其自动生效（同记事本）；合并流下方。
-  mk_ctl(L"STATIC", L"打字测试（在此输入即走本机 IME，逐候选数据实时刷新）",
-         SS_LEFT, 8, 552, 460, 16, IDC_TYPELBL, g_font_hint);
-  mk_ctl(L"EDIT", L"",
-         WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_LEFT | ES_MULTILINE |
-             ES_AUTOVSCROLL | ES_WANTRETURN,
-         8, 572, 1078, 64, IDC_TYPE, g_font);
+  // 句子 CE 区（2026-11-30 用户定案）：与词 CE 分开独立显示，只有三列——
+  // Ngram 组句（token 段显，'/' 分隔，同词列口径）/ 总 CE / CE 求和式。
+  // 数据 = 协议 v8 T 行；打字测试框已按用户定案取消。
+  mk_ctl(L"STATIC", L"句子 CE（Ngram 组句 · 总 CE · CE 求和式）", SS_LEFT,
+         8, 552, 700, 16, IDC_SENTLBL, g_font_hint);
+  h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
+                                      LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
+                  8, 570, 1078, 180, IDC_SENT, g_font_mono);
+  ListView_SetExtendedListViewStyle(
+      h_sent, LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
+  {
+    struct { const wchar_t *t; int w; } scols[] = {
+        {L"组句", 560}, {L"总 CE", 110}, {L"CE 求和式", 396}};
+    LVCOLUMNW scol = {};
+    scol.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+    for (int i = 0; i < (int)(sizeof(scols) / sizeof(scols[0])); i++) {
+      scol.pszText = (LPWSTR)scols[i].t;
+      scol.cx = ts(scols[i].w);
+      scol.iSubItem = i;
+      ListView_InsertColumn(h_sent, i, &scol);
+    }
+  }
   // 公式行/列义行已删（2026-11-11 用户定案：计算过程直接写在分数格里，
   // 无需再对照底部公式）；只剩数据源一行灰注
   h_foot = mk_ctl(L"STATIC",
                   L"数据源 \\\\.\\pipe\\rime_llm_live · 开关 = 方案 "
                   L"llm_rerank/debug_fusion（改后重新部署）· 预解 = 上文 KV 预解码"
                   L"命中",
-                  SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 8, 644, 1078, 16, IDC_FOOT,
+                  SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 8, 758, 1078, 16, IDC_FOOT,
                   g_font_hint);
 }
 
@@ -819,12 +906,25 @@ static LRESULT on_grid_customdraw(NMLVCUSTOMDRAW *cd) {
   return CDRF_DODEFAULT;
 }
 
+// 句子 CE 行：sel=1（当前显示置顶的组句）绿色（2026-11-30）
+static LRESULT on_sent_customdraw(NMLVCUSTOMDRAW *cd) {
+  switch (cd->nmcd.dwDrawStage) {
+    case CDDS_PREPAINT:
+      return CDRF_NOTIFYITEMDRAW;
+    case CDDS_ITEMPREPAINT:
+      if (cd->nmcd.lItemlParam)
+        cd->clrText = RGB(0, 128, 0);
+      return CDRF_DODEFAULT;
+  }
+  return CDRF_DODEFAULT;
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
       g_hwnd = h;
       make_ui();
-      RECT cr = {0, 0, ts(1094), ts(664)};
+      RECT cr = {0, 0, ts(1094), ts(782)};
       AdjustWindowRect(&cr, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE);
       SetWindowPos(h, NULL, 0, 0, cr.right - cr.left, cr.bottom - cr.top,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -901,6 +1001,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       NMHDR *nm = (NMHDR *)lp;
       if (nm->idFrom == IDC_GRID && nm->code == NM_CUSTOMDRAW)
         return on_grid_customdraw((NMLVCUSTOMDRAW *)lp);
+      if (nm->idFrom == IDC_SENT && nm->code == NM_CUSTOMDRAW)
+        return on_sent_customdraw((NMLVCUSTOMDRAW *)lp);
       // CE 子项自 2026-11-11 起**常显**（原点击展开已删：NM_CLICK 的
       // iSubItem 在 report 视图里恒为 0，需 LVM_SUBITEMHITTEST 才准）。
       break;

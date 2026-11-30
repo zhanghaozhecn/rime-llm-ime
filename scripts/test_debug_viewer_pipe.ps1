@@ -37,6 +37,10 @@ function Send-Word {
   $t = Get-Date -Format HH:mm:ss
   $used = if ($ctx.Length -gt 4) { $ctx.Substring($ctx.Length - 4) } else { $ctx }
   $w.WriteLine("L|$t|$code4|-|tsf|$ctx|$tick|4$n|1|3|$($n % 2)|12345|$used")
+  # 协议 v8（2026-11-30）：句子 CE 行（查看器独立三列区域渲染验证）：
+  # T|time|code|seg|sum|ce_csv|sel（sel=1 = 当前显示置顶的组句）
+  $w.WriteLine("T|$t|$code4|快/词/组/句/一|12.345|4.000,3.210,5.135|1")
+  $w.WriteLine("T|$t|$code4|快词组句二|13.111|5.000,8.111|0")
   # 数值一律 F3 格式化（与生产 %.3f 一致；PowerShell 浮点直接插值会输出
   # 17 位长串，查看器列宽会截断 —— 2026-11-11 实测踩过）
   for ($i = 0; $i -lt $cands.Count; $i++) {
