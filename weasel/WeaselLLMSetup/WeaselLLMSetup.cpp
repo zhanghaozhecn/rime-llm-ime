@@ -389,6 +389,10 @@ static bool file_size(const std::wstring& p, unsigned long long* sz) {
 // env RIME_LLM_NGRAM_PATH / RIME_LLM_NGRAM_DICT 可覆盖（与运行期一致）。
 // 测试钩子 LLM_INSTALLER_FAKE_NGRAM_FILE：文件内容 "ok" = 齐；其它非空 =
 // 缺失原因原文（沙箱测试准备不了 391MB 真资产，提示分支需要确定性）。
+// 万象引擎词典路径/体量（定义在下载区；此处先声明，状态检测要用）
+static std::wstring wxdict_path();
+static unsigned long long wxdict_min_bytes();
+
 // 真实检测（不看测试钩子）：下载完成后的校验必须用这一份。
 static bool ngram_assets_state_real(std::wstring* why) {
   std::wstring base = rime_user_dir();
@@ -432,6 +436,14 @@ static bool ngram_assets_state_real(std::wstring* why) {
       *why = std::wstring(L"缺少词库（") + cnt + L"/6）：" + ddir + L"\\" + miss;
     return false;
   }
+  // 2026-11-30：万象引擎词典也是资产的一部分（词库与 ngram 必须配套）。
+  std::wstring wxd = wxdict_path();
+  unsigned long long wsz = 0;
+  if (!file_size(wxd, &wsz) || wsz < wxdict_min_bytes()) {
+    if (why)
+      *why = std::wstring(L"缺少万象引擎词典：") + wxd + L"（约 69 MB）";
+    return false;
+  }
   return true;
 }
 
@@ -461,7 +473,8 @@ static std::wstring ngram_prompt(const std::wstring& why,
                                  const std::wstring& tail) {
   return why +
          L"\n\n缺失时 N-gram 组句会自动关闭（60 秒后重试），不影响其它功能。\n"
-         L"可自动下载安装（万象 LTS 语言模型 + 词库），或把上面两项手动放到该目录。\n\n" +
+         L"可自动下载安装（万象 LTS 语言模型 + 词库 + 万象引擎词典，并自动把\n"
+         L"luna_pinyin 的词典 patch 为 wanxiang），或把上面各项手动放到对应目录。\n\n" +
          tail;
 }
 
@@ -1532,7 +1545,9 @@ static const wchar_t* const TIP_NGRAM =
     L"单字前导词例外 ≥1）时，下一次按键/刷新自动把它选入组合区（截段重译剩余码，不上屏）；\n"
     L"误确认按退格即可回退。无上文时按词频序判同一条规则。\n"
     L"需要资产：用户文件夹\\llm_ngram\\wanxiang-lts-zh-hans.gram（约 391 MB）\n"
-    L"+ llm_ngram\\dicts\\（六个词库）；缺失时自动关闭（60 秒后重试），不影响其它功能。";
+    L"+ llm_ngram\\dicts\\（六个词库）+ wanxiang.dict.yaml（万象引擎词典，约 69 MB，\n"
+    L"并自动把 luna_pinyin 的 translator/dictionary patch 为 wanxiang——词库与 ngram\n"
+    L"必须配套）；缺失时自动关闭（60 秒后重试），不影响其它功能。";
 static const wchar_t* const TIP_MODE =
     L"模式（互斥单选；2026-11-30 定案）：\n"
     L"· 字词：只对单个词做 LLM 3-token 重排（默认）。\n"
@@ -1998,6 +2013,23 @@ static const wchar_t* const kDictsUrl =
     L"https://github.com/amzxyz/RIME-LMDG/releases/download/dict-nightly/dicts.zip";
 static const unsigned long long kGramBytes = 390786092ULL;   // LTS 资产精确体量
 static const unsigned long long kDictsMinBytes = 10000000ULL;  // nightly 体量浮动，只设下限
+// 万象引擎词典（2026-11-30 用户定案：万象词库与万象 ngram 必须配套使用）：
+// 无声调合并词库（19 分卷 → 1.7M 词条），装到用户文件夹根并把方案 patch 到
+// translator/dictionary: wanxiang（与本机手工补丁同法）。
+static const wchar_t* const kWxDictUrl =
+    L"https://github.com/zhanghaozhecn/rime-llm-ime/releases/download/wanxiang-dict-20261130/wanxiang.dict.yaml";
+static const unsigned long long kWxDictBytes = 69480838ULL;   // 归档资产精确体量
+static unsigned long long wxdict_min_bytes() {
+  const wchar_t* v = _wgetenv(L"RIME_LLM_WANXIANG_MIN_BYTES");
+  return (v && *v) ? _wcstoui64(v, NULL, 10) : kWxDictBytes;
+}
+static std::wstring wxdict_path() {
+  const wchar_t* p = _wgetenv(L"RIME_LLM_WANXIANG_PATH");
+  if (p && *p) return std::wstring(p);
+  std::wstring u = rime_user_dir();
+  return u.empty() ? std::wstring(L"wanxiang.dict.yaml")
+                   : (u + L"\\wanxiang.dict.yaml");
+}
 // 词库包下限可被测试/镜像覆盖（生产 10MB；沙箱测试用小 zip）
 static unsigned long long dicts_min_bytes() {
   const wchar_t* v = _wgetenv(L"RIME_LLM_NGRAM_DICTS_MIN_BYTES");
@@ -2005,8 +2037,9 @@ static unsigned long long dicts_min_bytes() {
 }
 static HANDLE g_dl_proc = NULL;
 static std::wstring g_dl_tmp, g_dl_target;
-// 下载任务类型（2026-11-24）：模型 = 单步；N-gram = gram → dicts.zip → 解压 → 校验
-enum DlJob { DL_JOB_MODEL = 0, DL_JOB_GRAM, DL_JOB_DICTS, DL_JOB_UNZIP };
+// 下载任务类型（2026-11-24）：模型 = 单步；N-gram = gram → dicts.zip → 解压 →
+// 万象引擎词典 → 写方案补丁 → 校验
+enum DlJob { DL_JOB_MODEL = 0, DL_JOB_GRAM, DL_JOB_DICTS, DL_JOB_UNZIP, DL_JOB_WXDICT };
 static DlJob g_dl_job = DL_JOB_MODEL;
 static std::wstring g_ngram_base, g_ngram_gram, g_ngram_ddir, g_ngram_zip;
 // 点下载时路径框为空 = 落默认路径——完成后把实际落点回填到框里（2026-11-17
@@ -2123,6 +2156,78 @@ static void flatten_ngram_dicts(const std::wstring& ddir) {
   } while (FindNextFileW(h, &fd));
   FindClose(h);
 }
+// 2026-11-30：万象词库与万象 ngram 必须配套——下载完成后给 luna_pinyin 打
+// `patch: translator/dictionary: wanxiang`（与本机手工补丁同法）。保留文件
+// 原有内容/BOM，行尾 CRLF（write_lines 口径）；已指向 wanxiang 则幂等返回。
+static bool apply_wanxiang_dict_patch(std::wstring* err) {
+  std::wstring dir = rime_user_dir();
+  if (dir.empty()) {
+    if (err) *err = L"APPDATA 缺失";
+    return false;
+  }
+  std::wstring path = dir + L"\\luna_pinyin.custom.yaml";
+  bool bom = false;
+  std::vector<std::string> lines;
+  if (!read_lines(path, &bom, &lines)) {
+    lines.clear();
+    bom = false;
+  }
+  // 已有 translator/dictionary 行：是 wanxiang → 幂等；其它值 → 原位替换
+  for (auto& ln : lines) {
+    size_t i = ln.find("translator/dictionary:");
+    if (i == std::string::npos) continue;
+    std::string v = ln.substr(i + 22);
+    size_t a = v.find_first_not_of(" \t\"'");
+    size_t b = v.find_last_not_of(" \t\"'\r");
+    v = (a == std::string::npos) ? "" : v.substr(a, b - a + 1);
+    if (v == "wanxiang") return true;
+    ln = ln.substr(0, i) + "translator/dictionary: wanxiang";
+    return write_lines(path, bom, lines);
+  }
+  // 找顶层 `patch:`，插到该块末尾（块内最后一行的下一行）
+  int patch_idx = -1;
+  for (size_t k = 0; k < lines.size(); k++) {
+    if (lines[k].compare(0, 6, "patch:") == 0) patch_idx = (int)k;
+  }
+  if (patch_idx >= 0) {
+    size_t end = lines.size();
+    for (size_t k = (size_t)patch_idx + 1; k < lines.size(); k++) {
+      if (!lines[k].empty() && lines[k][0] != ' ' && lines[k][0] != '\t') {
+        end = k;
+        break;
+      }
+    }
+    lines.insert(lines.begin() + (ptrdiff_t)end,
+                 "  translator/dictionary: wanxiang");
+    return write_lines(path, bom, lines);
+  }
+  if (!lines.empty() && !lines.back().empty()) lines.push_back("");
+  lines.push_back("patch:");
+  lines.push_back("  translator/dictionary: wanxiang");
+  return write_lines(path, bom, lines);
+}
+
+// 全部资产（gram + dicts + 万象引擎词典 + 方案补丁）就绪后的统一收尾：
+// 只有校验通过才把模式回填为所选档（2026-11-24 用户定案）。
+static void finish_ngram_install() {
+  g_dl_job = DL_JOB_MODEL;
+  EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+  EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
+  std::wstring why2;
+  if (ngram_assets_state_real(&why2)) {
+    set_ui_mode(g_dl_mode);
+    set_status(GetDlgItem(g_hwnd, IDC_STATUS),
+               L"N-gram 组句资产 + 万象引擎词典安装完成——模式已回填，"
+               L"点『保存并生效』启用（会重新部署编译词库）");
+    log_error(L"[N-gram 下载] 完成：%s / %s / %s", g_ngram_gram.c_str(),
+              g_ngram_ddir.c_str(), wxdict_path().c_str());
+  } else {
+    set_status(GetDlgItem(g_hwnd, IDC_STATUS),
+               L"[失败] N-gram 资产安装后校验未通过：%s", why2.c_str());
+    log_error(L"[N-gram 下载] 校验未通过：%s", why2.c_str());
+  }
+}
+
 static void start_ngram_step(DlJob job);   // 定义在下方（launch_child 之后）
 
 static void model_download_finish(bool ok, DWORD code) {
@@ -2185,20 +2290,35 @@ static void download_finish(bool ok, DWORD code) {
     }
     flatten_ngram_dicts(g_ngram_ddir);
     DeleteFileW(g_ngram_zip.c_str());
-    g_dl_job = DL_JOB_MODEL;
-    EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
-    EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
-    std::wstring why2;
-    if (ngram_assets_state_real(&why2)) {
-      // 2026-11-24 用户定案：只有安装 + 校验都成功，模式才回填为所选档
-      set_ui_mode(g_dl_mode);
-      set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-                 L"N-gram 组句资产安装完成——模式已回填，点『保存并生效』启用");
-      log_error(L"[N-gram 下载] 完成：%s / %s", g_ngram_gram.c_str(),
-                g_ngram_ddir.c_str());
-    } else {
-      fail(L"N-gram 资产安装后校验未通过：" + why2);
+    // 2026-11-30：词库与万象 ngram 必须配套——继续装万象引擎词典并写方案补丁
+    start_ngram_step(DL_JOB_WXDICT);
+    return;
+  }
+  if (g_dl_job == DL_JOB_WXDICT) {
+    if (!ok) {
+      fail(L"万象引擎词典下载失败（curl 退出码 " + std::to_wstring(code) +
+           L"）——分片已保留，重试可续传");
+      return;
     }
+    unsigned long long wsz = file_size_ull(g_dl_tmp);
+    if (wsz < wxdict_min_bytes()) {
+      fail(L"万象引擎词典体量异常（" + std::to_wstring(wsz / 1000000ULL) +
+           L" MB，应为约 69 MB）——分片已保留，重试可续传");
+      return;
+    }
+    if (!MoveFileExW(g_dl_tmp.c_str(), g_dl_target.c_str(),
+                     MOVEFILE_REPLACE_EXISTING)) {
+      fail(L"万象引擎词典转正失败（可能被占用），分片保留可重试");
+      return;
+    }
+    log_error(L"[N-gram 下载] 万象引擎词典完成：%s（%llu 字节）",
+              g_dl_target.c_str(), wsz);
+    std::wstring perr;
+    if (!apply_wanxiang_dict_patch(&perr)) {
+      fail(L"万象词典已安装，但方案补丁写入失败：" + perr);
+      return;
+    }
+    finish_ngram_install();
     return;
   }
   if (!ok) {
@@ -2373,6 +2493,40 @@ static bool launch_child(const std::wstring& cmd, DlJob job) {
 }
 
 static void start_ngram_step(DlJob job) {
+  if (job == DL_JOB_WXDICT) {
+    // 2026-11-30：万象引擎词典（词库与 ngram 必须配套）。已有完整文件 →
+    // 只补方案补丁；否则断点续传下载。
+    g_dl_target = wxdict_path();
+    if (file_size_ull(g_dl_target) >= wxdict_min_bytes()) {
+      std::wstring perr;
+      if (!apply_wanxiang_dict_patch(&perr)) {
+        g_dl_job = DL_JOB_MODEL;
+        EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+        EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
+        set_status(GetDlgItem(g_hwnd, IDC_STATUS),
+                   L"[失败] 万象方案补丁写入失败：%s", perr.c_str());
+        return;
+      }
+      finish_ngram_install();
+      return;
+    }
+    std::wstring url = ngram_env_or(L"RIME_LLM_WANXIANG_URL", kWxDictUrl);
+    g_dl_tmp = g_dl_target + L".download";
+    kill_stale_curl(g_dl_tmp);
+    std::wstring cmd = L"curl.exe -L -C - -s -S --retry 3 --retry-delay 2 -o \"" +
+                       g_dl_tmp + L"\" \"" + url + L"\"";
+    if (!launch_child(cmd, DL_JOB_WXDICT)) {
+      g_dl_job = DL_JOB_MODEL;
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[2]), TRUE);
+      EnableWindow(GetDlgItem(g_hwnd, kModeIds[3]), TRUE);
+      set_status(GetDlgItem(g_hwnd, IDC_STATUS),
+                 L"[失败] 无法启动 curl.exe——可手动下载：%s", kWxDictUrl);
+      return;
+    }
+    set_status(GetDlgItem(g_hwnd, IDC_STATUS),
+               L"开始下载万象引擎词典（约 69 MB）→ %s", g_dl_target.c_str());
+    return;
+  }
   if (job == DL_JOB_DICTS) {
     std::wstring durl = ngram_env_or(L"RIME_LLM_NGRAM_DICTS_URL", kDictsUrl);
     g_dl_target = g_ngram_zip;

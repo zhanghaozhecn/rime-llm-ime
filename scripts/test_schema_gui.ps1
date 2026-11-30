@@ -222,6 +222,12 @@ foreach ($n in @("zi", "jichu", "duoyin", "diming", "mingren", "yiren")) {
 }
 $fakeZip = Join-Path $ngsrc "dicts.zip"
 Compress-Archive -Path (Join-Path $dsrc '*') -DestinationPath $fakeZip -Force
+# 万象引擎词典（2026-11-30）：下载 + 写 luna_pinyin 方案补丁；沙箱用小文件
+$fakeWx = Join-Path $ngsrc "wanxiang.dict.yaml"
+Set-Content -LiteralPath $fakeWx -Value "name: wanxiang" -Encoding utf8
+$env:RIME_LLM_WANXIANG_PATH = Join-Path $sandbox "Rime\wanxiang.dict.yaml"
+$env:RIME_LLM_WANXIANG_URL = "file:///" + ($fakeWx -replace '\\', '/')
+$env:RIME_LLM_WANXIANG_MIN_BYTES = "1"
 $env:RIME_LLM_NGRAM_PATH = Join-Path $sandbox "Rime\llm_ngram\wanxiang-lts-zh-hans.gram"
 $env:RIME_LLM_NGRAM_DICT = Join-Path $sandbox "Rime\llm_ngram\dicts"
 $env:RIME_LLM_NGRAM_URL = "file:///" + ($fakeGram -replace '\\', '/')
@@ -436,6 +442,11 @@ engine:
   $nmiss2 = @(@("zi", "jichu", "duoyin", "diming", "mingren", "yiren") |
               Where-Object { -not (Test-Path (Join-Path $env:RIME_LLM_NGRAM_DICT "$_.dict.yaml")) })
   Assert "六库解压就位" ($nmiss2.Count -eq 0)
+  Assert "万象引擎词典落位（沙箱）" (Test-Path -LiteralPath $env:RIME_LLM_WANXIANG_PATH)
+  $cf = Join-Path $sandbox "Rime\luna_pinyin.custom.yaml"
+  $cfl = @(Get-Content -LiteralPath $cf -Encoding UTF8 -ErrorAction SilentlyContinue)
+  Assert "luna_pinyin.custom.yaml patch 到 wanxiang" `
+         (($cfl | Where-Object { $_ -match 'translator/dictionary:\s*wanxiang' }).Count -eq 1)
   Set-Content -LiteralPath $env:LLM_INSTALLER_FAKE_NGRAM_FILE -Value "ok" -Encoding ascii
   Save-Raw $hw
   $f = Get-Content $test -Encoding UTF8

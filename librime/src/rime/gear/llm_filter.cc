@@ -5629,10 +5629,13 @@ void LlmRerankTranslation::Collect() {
           size_t sr = st >= sl ? st - sl : 0;
           if (le >= 0 && want_end < seg_end_ && st >= sl && sr >= 2) {
             // ②b 绝对置信度门（2026-11-25 研究定案）：窗口融合序第 1 的
-            // 首 token CE（原始正 CE）≤ g_prefix_ce1；**有效上文 <4 字一律
-            // 不确认**（2026-11-25 实测：0/1/2/3 字精度 90.9/98.2/99.0/99.3%，
-            // 显著低于 ≥4 字的 99.8%；空上文无 CE、只靠 ngram 一条腿，随该
-            // 下限一并关闭）。g_prefix_ce1 = 0 时关闭整块（回到 2026-11-24）。
+            // 首 token CE（原始正 CE）≤ g_prefix_ce1；模型可用时取代该门
+            //（分数 ≥ 开火）。**「有效上文 <4 字一律不确认」已于 2026-11-30
+            // 删除**：该下限出自 2026-11-25 的无模型 99% 口径；τ=0.903
+            //（98.5% 目标）下它是净损失（行级混合域挡掉 345 行 = 331 对/
+            // 14 错、精度仅 +0.04pp；漏斗 +73 触发/+69 正确、K=5 净键 +49）。
+            // 空上文无 CE → has_score/ce1 自然拦住（只关确认，排序照旧）。
+            // g_prefix_ce1 = 0 时关闭整块（回到 2026-11-24）。
             bool conf_ok = true;
             double ce1_v = NAN, d_v = NAN, model_p = NAN;
             size_t eff_chars = 0;
@@ -5665,9 +5668,7 @@ void LlmRerankTranslation::Collect() {
                   i1 = (size_t)oi;
                   break;
                 }
-              if (eff_chars < 4) {
-                conf_ok = false;   // 短上文（含空上文）不自动确认
-              } else if (g_prefix_model_on) {
+              if (g_prefix_model_on) {
                 // ── 模型门（2026-11-25）：41 特征 → 分数 ≥ τ ──
                 if (!(has_score[i1] && i1 < ce3_of.size())) {
                   conf_ok = false;    // CE 未就绪 → 不判
