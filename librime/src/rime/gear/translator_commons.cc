@@ -129,6 +129,10 @@ TranslatorOptions::TranslatorOptions(const Ticket& ticket) {
     max_sentences_ = std::min(std::max(1, max_sentences_), 100);
     config->GetDouble(ticket.name_space + "/sentence_cutoff_threshold",
                       &sentence_cutoff_threshold_);
+    config->GetBool(ticket.name_space + "/sentence_over_phrase",
+                    &sentence_over_phrase_);
+    config->GetBool(ticket.name_space + "/sentence_ignore_user_dict",
+                    &sentence_ignore_user_dict_);
     // 滑窗组句（2026-11-23）：0 = 关闭；>0 = 句子只在前 N 个音节位置内组句
     config->GetInt(ticket.name_space + "/seg_window_syllables",
                    &seg_window_syllables_);

@@ -143,7 +143,9 @@ class ScriptTranslation : public Translation {
                     size_t start,
                     size_t end_of_input,
                     int max_sentences,
-                    double sentence_cutoff_threshold)
+                    double sentence_cutoff_threshold,
+                    bool sentence_over_phrase,
+                    bool sentence_ignore_user_dict)
       : translator_(translator),
         poet_(poet),
         start_(start),
@@ -152,7 +154,9 @@ class ScriptTranslation : public Translation {
             New<ScriptSyllabifier>(translator, corrector, input, start)),
         enable_correction_(corrector),
         max_sentences_(max_sentences),
-        sentence_cutoff_threshold_(sentence_cutoff_threshold) {
+        sentence_cutoff_threshold_(sentence_cutoff_threshold),
+        sentence_over_phrase_(sentence_over_phrase),
+        sentence_ignore_user_dict_(sentence_ignore_user_dict) {
     set_exhausted(true);
   }
   bool Evaluate(Dictionary* dict, UserDictionary* user_dict);
@@ -202,6 +206,8 @@ class ScriptTranslation : public Translation {
   size_t correction_count_ = 0;
   int max_sentences_ = 1;
   double sentence_cutoff_threshold_ = 0.1;
+  bool sentence_over_phrase_ = false;
+  bool sentence_ignore_user_dict_ = false;
 
   bool enable_correction_;
 };
@@ -251,7 +257,8 @@ an<Translation> ScriptTranslator::Query(const string& input,
   // the translator should survive translations it creates
   auto result = New<ScriptTranslation>(
       this, corrector_.get(), poet_.get(), input, segment.start, end_of_input,
-      max_sentences_, sentence_cutoff_threshold_);
+      max_sentences_, sentence_cutoff_threshold_, sentence_over_phrase(),
+      sentence_ignore_user_dict());
   if (!result || !result->Evaluate(
                      dict_.get(), enable_user_dict ? user_dict_.get() : NULL)) {
     return nullptr;
@@ -773,8 +780,10 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
   // make sentences when there is no exact-matching phrase candidate
   // （账本整段精确命中也抑制造句——词级整码命中意味着用户意图是词而非句；
   //   整句长码下账本几乎无整句条目 → 不影响组句）
-  if (has_at_least_two_syllables && !has_reliable_phrase &&
-      !has_reliable_user_phrase && !has_reliable_ledger) {
+  if (has_at_least_two_syllables &&
+      (sentence_over_phrase_ ||
+       (!has_reliable_phrase && !has_reliable_user_phrase &&
+        !has_reliable_ledger))) {
     if (max_sentences_ > 1)
       sentences_ = MakeSentences(dict, user_dict);
     else if (max_sentences_) {
@@ -1063,7 +1072,7 @@ WordGraph ScriptTranslation::PrepareForMakingSentence(
   WordGraph graph;
   for (const auto& x : syllable_graph.edges) {
     auto& same_start_pos = graph[x.first];
-    if (user_dict) {
+    if (user_dict && !sentence_ignore_user_dict_) {
       EnrollEntries(same_start_pos,
                     user_dict->Lookup(syllable_graph, x.first,
                                       kMaxSyllablesForUserPhraseQuery));

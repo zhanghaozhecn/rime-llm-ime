@@ -140,6 +140,7 @@ llm_rerank:            # 参数节（GUI / schema_add.ps1 自动写入，键名�
   cpu_cores: 4
   sentence_mode: false
   ngram_group: false  # N-gram 组句候选（含前缀自动确认；2026-11-24 单开关）
+  native_sent: false  # 2026-12-01 Phase 2 A/B：原生 sentence 作组句/概率源（需 grammar + max_sentences 20；门重训未完成）
   debug_fusion: false
   # model_path: <绝对路径；留注释 = 默认 %APPDATA%\Rime\MNN-Pocket-0.3B-Base-Q8_0.gguf>
   # 词频权重 β=14 / τ=400 为内置常数（2026-11-05 起退出配置面；旧 freq_beta 行保存时自动剥除）
@@ -257,6 +258,71 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
 - 用户词频对数融合（2026-11-14 随默认模型 0.5B 重标定：`β=14/τ=400` + kCeW (1.0,1.10,0.60) 内置常数，旧 β=12/(1.05,0.45) 为 0.8B v3 值；fused = LLM分 + β·log1p(eff) + log1p(uni)；2026-11-05 起退出配置面，原 bigram 项 2026-11-08 退役、δ 0.5→1 同日终审落地，2026-11-11 起公式简化为 log1p(uni)——原 log p1 的分母/δ 均为窗内常数、排序不变量，位级等价去除；用户真实语料评测：纯 LLM 选重率 3.17% → 词频融合 1.90%）：词频无上限、个人证据可翻盘；
 
 完整研究文档（方法细节、扫参全表、词频融合研究）在本地研究资料库 `llm-rerank-research\`（与本仓库同级目录）。
+
+## 原生 sentence 接入（2026-12-01 Phase 2，dev/A-B）
+
+- **octagram 入 librime**：`librime/plugins/octagram`（gitignored；改后重跑 cmake）；
+  `rime.dll` 含 grammar + Lua 5.4；官方 Weasel rime.dll（1.13.1）也自带 octagram，
+  插件版可只换 librime、不重装 Weasel。
+- **开关**：`llm_rerank/native_sent: true`（env `RIME_LLM_NATIVE_SENT`）；
+  `translator/sentence_over_phrase`（有满句短语也组句）、
+  `sentence_ignore_user_dict`（原生句冷账本，普通词条仍学习/调频）。
+- **filter**：原生 `sentence` 的 weight/首词/lead_end/components 直接构造
+  `gen_texts/gen_info/gen_fulls`，不再调自研引擎；partial 进概率表、满覆盖进显示。
+  真机模式 4：`jttqzm`→今天天气在木（真实 userdb）/具体提前怎么（冷账本），
+  `zgr`/`bjdx`/`jintiantq` 不变；server 稳定。
+- **门重训受阻（历史）**：原生 lead 是万象长词（今天天气 4 音节），guard 后 class
+  行仅 **15**（旧自研 25,152）。研究数据：big 原生 gen 593,319 行/51,841 wid、luna
+  120,203/9,442；big MNN CE 在 `eval/ce_mnn_q8_0`。
+- **候选侧动态前缀（2026-12-01 落地，`llm_rerank/prefix_dyn`，默认关）**：
+  确认目标不再取组句 lead，而是窗口候选文本 `t`（段首前缀、L≥2、剩余≥2）与
+  top-20 句子前缀质量 `P(t)` 共同判定。**CE 求和偏短词，不作跨长度选择键**：
+  逐候选模型输出 `q = P(真值以 t 开头)`，决策 = q ≥ τ 的候选里取**最长**。
+  **76 特征**（47 基础 + ss12 + 17 新增：句首词边界 / 候选间相对量 / 长度
+  归一化 / 词典词性〔万象 top20k 词表，FNV-1a32 二分〕）/ LightGBM 400×15；
+  τ=0.94 在 big 单域 28,760 窗上精度 **98.59%**、K=5 净键 **9,943**、确认
+  长度 L≥3 占 32.1%（59 维同窗 98.42%/9,841；旧结构规则 85.24%/−513）。
+  特征/决策与 C++ 逐维对拍（`RIME_LLM_PREFIX_DYN_DUMP` +
+  `eval/calib/dyn_pfx_parity.py` → 76 维全等；插件侧
+  `cpp/smoke_prefix_dyn.lua` + `dyn_pfx_lua_check.py` → 76 维 + q 全等）。
+  新模型头 `prefix_dyn_gate_model.h`（符号 `kDynPrefix*`，与旧
+  `prefix_gate_model.h` 并存）。
+- 备份：`bin\rime.dll.bak_20261201_phase1`/`pre_native`/`predyn`；
+  `luna_pinyin.custom.yaml.bak_20261201_pre_grammar`；
+  `luna_pinyin.schema.yaml.bak_20261201_mode4`/`predyn`；细节
+  `memory/native-sentence-20261201.md`。
+
+## 已修复（2026-11-30 简拼压力测试：标准音节格组句 + 句子槽）
+
+- **标准音节格 ngram 已落地（2026-11-30 晚，构建 `53e2b46d`）**：词表保留音节边界
+  （索引 v2 = **音节 ID 序列**，缓存 80.3MB，含音节拼写表）；输入建**音节格**
+  （全拼 + 简拼首字母含 `zh/ch/sh`；整码有全拼路径时只留全拼边，否则缩写边罚
+  −2.30/音节）；词边 = 排序数组上的音节前缀分块遍历 + 纯简拼**首字母索引**
+  （按首字母懒构建）。`min_syllables=5`：3–4 音节仍由引擎满句 + CE/词频融合，
+  长简拼/混合走 ngram。缓存 v2 已预置到用户目录（旧 v1 备份 `.v1.bak`）。
+- **症状（修复前）**：模式 4 + 短简拼尾巴（`jintiantq` 的 `tq`）——前缀确认选出
+  「今天」后剩余 `tq`；空格×1 不提交、×2 出现 `intian` 段错位、回车出原码、
+  有上文时空格上屏 ASCII 垃圾 `intianjintiantq`。
+- **根因（两处同源）**：过滤器把 **ngram 半句**（`gen_texts[0]`，`jintiantq` 的
+  「今天」cover 7/9）当成显示句：① 抬到最终序首位；② 作为 `gen_show` 从窗口/
+  tail 里吞掉。引擎自己的满句「今天天气」[phrase/0-9]（4 字 == 4 音节）被压到
+  第二位。**旧判断「今天天气 是 end=6 补全」不成立**——无头探针实测它是覆盖全码
+  的精确 phrase；ngram 组句对 `tq` 尾巴只生成半句，所以必须回落到引擎满句。
+- **修复（`llm_filter.cc` + `llm_ngram.cc`，构建 `53e2b46d` 已部署）**：最终序的
+  **唯一句子槽** = ngram 满覆盖首条；无组句时按**融合序**（窗内 `candidates_` →
+  窗外 `tail`）取首个「覆盖整个活动段且非联想/补全」的候选。`gen_show` 改用
+  `gen_disp_text`（半句不再被排除）。没有任何满覆盖精确候选（尾部不是完整音节
+  序列，如 `jintiantv`）→ 不伪造句子，退回引擎序。
+- **真机验证**：`scripts/jintiantq_probe.py` **6/6**（空格×1 提交「今天天气」、
+  ×2 第二下上屏空格、回车原码、有上文提交「我们今天今天天气」）；纯简拼
+  `zgr`→中国人、`bjdx`→北京大学、`jttqzm`→具体提前怎么（有上文→今天提前怎么），
+  空格均正常提交。增量对拍 32 步 fail=0（源码/插件输出逐位相同）。
+- 守卫保留：剩余码不能完整切音节（`tq`/`ss`/`aa`、<3 字母、纯声母）时不挂起前缀
+  确认；`OnCommit`/reset 清挂起（否则显示修好后仍可能确认半句「今天」）。
+- `2026.11.30-7` 安装包已本地构建但未发布（载荷仍是旧 rime.dll）；本次 dev 构建
+  未提交/未发版。真机测试纪律：`schema_list` 应为 **luna_pinyin 在前、pdsp 保留**；
+  每次启动宿主后先 `wkjl` 探针，只认 luna 语料新增 W 行，确认不到即停（脚本
+  `scripts/stress_jianpin.py` / `jintiantq_probe.py` 已带此检查）。
 
 ## 后续方向（2026-11-28 P1 清盘后）
 

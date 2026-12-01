@@ -126,6 +126,17 @@ Bool RimeGetCandidateCls(RimeSessionId session_id, int index,
                                  start, end, comp);
 }
 
+// 调试：设置会话 preceding text（Phase 2 headless gen）。实现见 rime_api_impl.h
+void RimeSetPrecedingText(RimeSessionId session_id, const char* text) {
+  RimeSetPrecedingTextImpl(session_id, text);
+}
+
+// 原生组句调试（2026-12-01 Phase 2）：实现见 llm_filter.cc（避免在
+// 多 flavor 的 rime_api_impl.h 里 include translator_commons）
+Bool RimeGetCandidateSentenceInfo(RimeSessionId session_id, int index,
+                                  char* lead_buf, size_t lead_buf_size,
+                                  double* weight, int* words, int* lead_end);
+
 // 前缀确认 exec（2026-11-27 方案 a）：实现见 rime_api_impl.h
 Bool RimeExecPendingConfirm(RimeSessionId session_id) {
   return RimeExecPendingConfirmImpl(session_id);

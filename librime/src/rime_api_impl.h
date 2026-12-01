@@ -1,4 +1,4 @@
-// intended to be included multiple times in c++ source files with different
+﻿// intended to be included multiple times in c++ source files with different
 // RIME_FLAVORED macro definitions
 
 #include "rime_api.h"
@@ -462,6 +462,26 @@ static Bool RimeGetCandidateClsImpl(RimeSessionId session_id, int index,
     type_buf[type_buf_size - 1] = '\0';
   }
   return True;
+}
+
+// 调试（2026-12-01 Phase 2 数据构建）：把 text 写成 commit_history 最新一条，
+// 供原生组句的 GetPrecedingText 使用（headless gen 生成器按窗注入上文）。
+// 2026-12-01：同时注入 LLM filter 的上文兜底缓冲（g_llm_set_preceding_text），
+// 否则无头探针里 filter 读不到上下文 → freq_only（CE 不计算）、动态前缀门
+// 无法对拍。生产链路不受影响（仅探针调用该函数）。
+namespace rime {
+void g_llm_set_preceding_text(const char *text);
+}  // namespace rime
+static void RimeSetPrecedingTextImpl(RimeSessionId session_id,
+                                     const char* text) {
+  an<Session> session(Service::instance().GetSession(session_id));
+  if (!session)
+    return;
+  Context* ctx = session->context();
+  if (!ctx)
+    return;
+  ctx->commit_history().Push(CommitRecord("probe", text ? text : ""));
+  rime::g_llm_set_preceding_text(text ? text : "");
 }
 
 // runtime options

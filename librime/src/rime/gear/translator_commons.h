@@ -159,6 +159,8 @@ class TranslatorOptions {
   void set_contextual_suggestions(bool enabled) {
     contextual_suggestions_ = enabled;
   }
+  bool sentence_over_phrase() const { return sentence_over_phrase_; }
+  bool sentence_ignore_user_dict() const { return sentence_ignore_user_dict_; }
   bool enable_completion() const { return enable_completion_; }
   void set_enable_completion(bool enabled) { enable_completion_ = enabled; }
   bool strict_spelling() const { return strict_spelling_; }
@@ -180,6 +182,12 @@ class TranslatorOptions {
   double initial_quality_ = 0.;
   int max_sentences_ = 1;
   double sentence_cutoff_threshold_ = 0.1;
+  // 2026-12-01 Phase 2：有满覆盖精确词时仍组句（默认关；原生 sentence 作
+  // 组句/前缀概率源时打开，与 LLM 组句器口径一致）。
+  bool sentence_over_phrase_ = false;
+  // 2026-12-01 Phase 2：原生组句忽略 userdb（训练冷账本口径），普通词条
+  // 仍保留 userdb（学习/调频）。
+  bool sentence_ignore_user_dict_ = false;
   // 滑窗组句（2026-11-23）：>0 时句子只在前 N 个音节位置内组句（前缀整句），
   // 控制长拼写串的组句规模；0 = 关闭（缺省，行为不变）。
   // 语义 = 千问 fork 的 seg_window_syllables（poet 滑窗分段造句）。

@@ -16,6 +16,8 @@
 //
 #include <rime/gear/llm_filter.h>
 #include <rime/gear/prefix_gate_model.h>   // 2026-11-25 前缀确认门模型（生成）
+#include <rime/gear/prefix_dyn_gate_model.h>
+  // 2026-12-01 候选侧动态前缀门（生成）
 #include <rime/gear/llm_ngram.h>
 #include <rime/gear/translator_commons.h>  // 组句候选音节化：Phrase/Spans/Projection（2026-11-28）
 #include <rime/dict/reverse_lookup_dictionary.h>  // A5 反查表（2026-11-27）
@@ -167,6 +169,7 @@ static bool g_prefix_confirm = false;      // 生效值（llm_apply_params 计�
 // 句子 CE（2026-11-30）：隐含在「LLM 重排组句」档（组句 ∧ 无前缀确认）；
 // 模式 4（前缀自动选择）不计算。显式覆盖 RIME_LLM_SENT_CE=1|0。
 static bool g_sent_ce_on = false;
+static bool g_native_sent = false;  // Phase 2 A/B：原生 sentence 作组句/概率源
 static bool g_prefix_confirm_env = []() {
   const char *e = getenv("RIME_LLM_PREFIX_CONFIRM");
   return e && std::string(e) == "1";
@@ -230,6 +233,21 @@ static bool g_prefix_tablock_on = []() {
   const char *e = getenv("RIME_LLM_PREFIX_TABLOCK");
   return !(e && *e && atof(e) == 0.0);
 }();
+// ═══ 候选侧动态前缀（2026-12-01）═══
+// 用户定案：lead 不必是 ngram 的 gram，可以是动态前缀——窗口候选文本 t 与
+// top-20 句子前缀匹配，P(t) = 以 t 开头的句子质量份额。**不用 CE 序挑确认
+// 目标**（CE 求和偏短词）；每个候选由 LightGBM 输出 q = P(真值以 t 开头)，
+// 决策 = q ≥ τ 的候选里取**最长**（同长取 q 大）。特征 59 维（含 l_syl /
+// t_rank_ce / n_elig / is_longest / support_share / p_ratio / rem_syl）。
+// 开关 = 方案节 `llm_rerank/prefix_dyn`；环境变量 RIME_LLM_PREFIX_DYN 覆盖，
+// RIME_LLM_PREFIX_DYN_TAU 覆盖 τ。旧 lead 路径保留（开关关 = 行为不变）。
+static bool g_prefix_dyn = false;
+static double g_prefix_dyn_tau = []() {
+  const char *e = getenv("RIME_LLM_PREFIX_DYN_TAU");
+  if (!e || !*e) return kDynPrefixTau;
+  double v = atof(e);
+  return (v >= 0.0 && v <= 1.0) ? v : kDynPrefixTau;
+}();
 // 整句词频归因 A/B（2026-11-26）：RIME_LLM_SENTENCE_ATTR=0 关闭——commit
 // 回退旧行为（整句键入账）。插件版同钩子 = _G.llm_sentence_attr=false。
 static bool g_sentence_attr_on = []() {
@@ -277,6 +295,88 @@ static double PrefixModelScore(const double *x) {
   return 1.0 / (1.0 + std::exp(-s));
 }
 
+// 候选侧动态前缀门（2026-12-01）：76 特征，另一份模型表（前缀 kDynPrefix*，
+// 与研究库 eval/lgb/prefix_dyn_gate_model.h 同源，符号已改名避免与旧表冲突）。
+static double DynPrefixModelScore(const double *x) {
+  double s = 0.0;
+  for (int t = 0; t < kDynPrefixTreeN; t++) {
+    const int off = kDynPrefixTreeOff[t];
+    int node = off;
+    while (kDynPrefixF[node] != 0) {
+      const int f = kDynPrefixF[node] - 1;
+      node = off + (x[f] <= kDynPrefixT[node] ? kDynPrefixL[node]
+                                              : kDynPrefixR[node]) - 1;
+    }
+    s += kDynPrefixV[node];
+  }
+  if (s > 35.0) return 1.0;
+  if (s < -35.0) return 0.0;
+  return 1.0 / (1.0 + std::exp(-s));
+}
+
+static double DynPrefixCharFreq(const std::string &ch) {
+  static const std::unordered_map<std::string, double> m = []() {
+    std::unordered_map<std::string, double> t;
+    t.reserve((size_t)kDynPrefixFreqN * 2);
+    for (int i = 0; i < kDynPrefixFreqN; i++)
+      t.emplace(kDynPrefixFreqChar[i], kDynPrefixFreqLog[i]);
+    return t;
+  }();
+  auto it = m.find(ch);
+  return it == m.end() ? -13.0 : it->second;
+}
+
+// 词表（2026-12-01 新增特征 in_dict / dict_lf）：FNV-1a 32 位哈希 + 二分。
+// 表由研究库 export_prefix_gate.py 生成（按哈希升序、已去重），与研究侧
+// fnv1a32 逐字节一致；词表 = 万象词频 top20k（截断实验：与全量 2.18M 同效）。
+static uint32_t DynPrefixHash32(const std::string &s) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < s.size(); i++) {
+    h ^= (uint32_t)(unsigned char)s[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static bool DynPrefixWordLog(const std::string &w, double *out) {
+  const uint32_t h = DynPrefixHash32(w);
+  int lo = 0, hi = kDynPrefixWordN - 1;
+  while (lo <= hi) {
+    const int mid = (lo + hi) / 2;
+    const uint32_t v = kDynPrefixWordHash[mid];
+    if (v == h) {
+      *out = kDynPrefixWordLog[mid];
+      return true;
+    }
+    if (v < h)
+      lo = mid + 1;
+    else
+      hi = mid - 1;
+  }
+  return false;
+}
+
+// 动态前缀对拍导出（2026-12-01）：RIME_LLM_PREFIX_DYN_DUMP = 文件路径 →
+// 每个窗一行 dynraw（原始输入：窗口/候选池/CE/组句）+ 每候选一行 dynpfx
+// （76 维特征 + q）。研究库 eval/calib/dyn_pfx_parity.py 用它逐特征对拍
+// C++ 与训练侧 builder。未设变量 = 零开销。
+static std::string dyn_sanitize(const std::string &s) {
+  std::string o = s;
+  for (char &c : o)
+    if (c == '|' || c == ';' || c == ':' || c == '\t' || c == '\n' ||
+        c == '\r')
+      c = '?';
+  return o;
+}
+static FILE *dyn_dump_file() {
+  static FILE *fp = []() -> FILE * {
+    const char *p = getenv("RIME_LLM_PREFIX_DYN_DUMP");
+    if (!p || !*p) return nullptr;
+    return fopen(p, "a");
+  }();
+  return fp;
+}
+
 // ── N-gram 组句候选（2026-11-23 整句模式第②段，与插件版同构）─────────
 // 组句器 = llm_ngram.{h,cc}（万象 LTS `.gram` + 万象词库词级 beam，算法与
 // 研究库 eval/tools/sentence_gen_gram.py 同构）。开关 = 方案节
@@ -309,6 +409,13 @@ struct PendingConfirm {
 };
 static PendingConfirm g_pending_confirm;
 static std::mutex g_pending_confirm_mu;
+// 2026-11-30 修（简拼压力测试）：提交/重置时必须丢弃挂起确认——否则上一次
+// 组合的 pending 会跨组合重试，把旧组合的候选/段状态带进下一个码
+// （真机表现：pfx 截短到 tq 后空格不提交，随后 1–2 例 few_candidates/旧 final）。
+static void ClearPendingConfirm() {
+  std::lock_guard<std::mutex> lk(g_pending_confirm_mu);
+  g_pending_confirm.valid = false;
+}
 static bool g_in_confirm = false;  // 防重入（Select → Compose → Apply 递归）
 // [整句词频归因]（2026-11-26）显示句的组句词路径环形表（cap 16）——Apply
 // 注入时登记（text+code 双键，code = 该窗活动段切片 input_），OnCommit
@@ -377,6 +484,10 @@ struct LlmParamSet {
   bool has_code_pattern = false; std::string code_pattern;  // 2026-09-30 新键
   bool has_sentence = false;     bool sentence_mode = false;
   bool has_ngram_group = false;   bool ngram_group = false;     // 2026-11-23 第②段
+  // 2026-12-01 Phase 2：原生 sentence 作为组句/概率源（默认关，A/B 用）
+  bool has_native_sent = false;   bool native_sent = false;
+  // 2026-12-01：候选侧动态前缀（默认关；开 = 取代旧 lead 门）
+  bool has_prefix_dyn = false;    bool prefix_dyn = false;
   // 前缀自动确认（2026-11-30 恢复独立键）：缺省 = 跟随 ngram_group（旧方案
   // 不写该键 → 行为不变）；GUI 四种模式靠它区分「组句」与「组句+前缀确认」。
   bool has_prefix_confirm = false; bool prefix_confirm = true;
@@ -406,6 +517,20 @@ static void llm_apply_params() {
   g_prefix_confirm = g_prefix_confirm_env ||
                      (g_ngram_group &&
                       (s.has_prefix_confirm ? s.prefix_confirm : true));
+  // Phase 2 A/B：原生 sentence 作组句/概率源（方案键或环境变量覆盖）。
+  g_native_sent = s.has_native_sent ? s.native_sent : false;
+  {
+    const char *e = getenv("RIME_LLM_NATIVE_SENT");
+    if (e && *e)
+      g_native_sent = atoi(e) != 0;
+  }
+  // 2026-12-01：候选侧动态前缀（方案键；环境变量强制开/关）。
+  g_prefix_dyn = s.has_prefix_dyn ? s.prefix_dyn : false;
+  {
+    const char *e = getenv("RIME_LLM_PREFIX_DYN");
+    if (e && *e)
+      g_prefix_dyn = atoi(e) != 0;
+  }
   // 句子 CE（2026-11-30 用户定案）：唯一的用途是重排组句，故只在「组句 ∧
   // 无前缀确认」档（模式 3）计算；模式 4（前缀自动选择）不算。合并验证
   // 通过前两档保持分开。RIME_LLM_SENT_CE=1|0 显式覆盖。
@@ -532,6 +657,18 @@ static std::vector<rime_llm_ngram::Sentence> ngram_generate(
   p.beam = 32;         // 生产参数：研究库实测 15ms/句，hit@5 73%/61%
   p.min_weight = 10.0;
   p.max_edges = 8;
+  p.max_edges_abbrev = 20;   // 简拼 span 候选帽（青简口径；全拼仍 8）
+  // 启动条件（2026-11-30 用户定案）：音节数少时句子就是词，ngram 不参与
+  // ——交给引擎候选（已含简拼边）+ CE/用户词频融合。默认 5 音节起才组句
+  //（3–4 音节实测 ngram 常把高频词组合排在专名/常用短语之前，如 bjdx →
+  //  比较东西 压 北京大学）；A/B：RIME_LLM_NGRAM_MIN_SYL 覆盖，0=不设门。
+  {
+    static const int kMinSyl = [] {
+      const char *e = getenv("RIME_LLM_NGRAM_MIN_SYL");
+      return (e && *e) ? atoi(e) : 5;
+    }();
+    p.min_syllables = kMinSyl;
+  }
   p.ctx_tail = 10;
   rime_llm_ngram::Engine *eng = nullptr;
   {
@@ -1117,6 +1254,7 @@ static void invalidate() {
 static void llm_context_reset_hook(void*, const char* reason) {
   comctx::invalidate();
   comctx::kick();
+  ClearPendingConfirm();  // 组合被取消/重置：挂起确认不得跨组合
   write_m(reason);  // 常开语料 M 事件 + 按需 debug R 行
   commit_stack_refund_or_clear(reason);  // 回撤退款/边界清栈
 }
@@ -2932,6 +3070,14 @@ static size_t utf8_len(const std::string &s) {
   return n;
 }
 
+// 去掉最后一个 UTF-8 字符（对齐字符边界；动态前缀的父前缀用）
+static std::string utf8_drop_last(const std::string &s) {
+  if (s.empty()) return s;
+  size_t i = s.size() - 1;
+  while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+  return s.substr(0, i);
+}
+
 // ── 字-音节 CE 偏置行（T1 = log P(读音|字)，λ=1，2026-11-26 用户定案）──
 // **与 (词,码) 行同表**：`llm_rerank/<方案>/ce_bias.tsv`（2026-11-26
 // 用户定案：一个方案要么整句要么字词，同格式两种键共用一表；按候选文本
@@ -3116,6 +3262,47 @@ static std::shared_ptr<const std::set<std::string>> live_syllabary() {
   return g_live_syl;
 }
 
+// 2026-11-30 修（简拼压力测试）：剩余码能否完整切成音节。
+// 前缀确认后引擎要重新组合剩余码；若剩余是纯简拼（tq/ss/aa），真机上
+// Select→重译会把随后的空格吞掉，并把旧段状态泄漏到下一个组合
+// （jintiantq / womentq / ssss / aaaaaaaa 复现）。整读剩余（xie/xiexie 等）
+// 不受影响；两套音节表都缺失时不改变旧行为。
+static bool code_full_syllables(const std::string &code) {
+  if (code.empty())
+    return true;
+  // 2 字母剩余只可能是单音节或 aa/oo 这类 1 字母音节串——真机上 Select
+  // 后空格必被吞（jintiantq/womentq/ssss/aaaaaaaa 实测），一律不确认。
+  if (code.size() < 3)
+    return false;
+  auto syl = live_syllabary();
+  const std::map<std::string, std::string> *tbl = nullptr;
+  const bool have_tbl =
+      syll_chars_table(&tbl) && tbl != nullptr && !tbl->empty();
+  if ((!syl || syl->empty()) && !have_tbl)
+    return true;
+  auto is_syl = [&](const std::string &s) -> bool {
+    if (s.size() < 2 || s.size() > 6)
+      return false;
+    // 纯声母简拼（tq/ss/zh…）一律不算整读；整读音节必含元音
+    // （m/n/ng 等叹词不在前缀确认范围）。
+    if (s.find_first_of("aeiouv") == std::string::npos)
+      return false;
+    if (have_tbl)  // 表 = 引擎词库派生的规范音节（优先）
+      return tbl->count(s) > 0;
+    return syl->count(s) > 0;
+  };
+  std::vector<char> dp(code.size() + 1, 0);
+  dp[0] = 1;
+  for (size_t i = 0; i < code.size(); i++) {
+    if (!dp[i])
+      continue;
+    for (size_t j = i + 1; j <= code.size() && j <= i + 6; j++)
+      if (is_syl(code.substr(i, j - i)))
+        dp[j] = 1;
+  }
+  return dp[code.size()] != 0;
+}
+
 
 // 单字整读判定 + 偏置键解析。返回 exact（span 本身即整读）；key 空 = 前缀
 // 简拼 / 纠错（不叠偏置，显示序沉到整读之后）。
@@ -3186,6 +3373,74 @@ static bool cand_is_completion(const an<Candidate> &c) {
     return any && all_comp;
   }
   return false;
+}
+
+// 原生组句候选（type="sentence"；grammar 组件启用后 script_translator 自带）。
+// 唯一化/简化包装同样剥真身判（与 cand_is_completion 同口径）。
+static bool cand_is_sentence(const an<Candidate> &c) {
+  if (!c)
+    return false;
+  if (c->type() == "sentence")
+    return true;
+  if (c->type() == "uniquified" || c->type() == "shadow") {
+    for (auto &g : Candidate::GetGenuineCandidates(c)) {
+      if (g && g->type() == "sentence")
+        return true;
+    }
+  }
+  return false;
+}
+
+// 原生 sentence 取真身（uniquified/shadow 展开）；非 sentence 返回空。
+static const Sentence *cand_sentence(const an<Candidate> &c) {
+  if (!c)
+    return nullptr;
+  an<Sentence> s = As<Sentence>(c);
+  if (!s && (c->type() == "uniquified" || c->type() == "shadow")) {
+    for (auto &g : Candidate::GetGenuineCandidates(c)) {
+      s = As<Sentence>(g);
+      if (s)
+        break;
+    }
+  }
+  return s ? s.get() : nullptr;
+}
+
+// 原生句首词在输入码中的结束位置（Spans 音节顶点；失败 = -1）。
+static int sentence_lead_end(const Sentence *s) {
+  if (!s || s->components().empty())
+    return -1;
+  Spans spans = const_cast<Sentence *>(s)->spans();
+  const size_t n = s->components()[0].code.size();
+  if (spans.Count() < n)
+    return -1;
+  size_t pos = spans.start();
+  for (size_t i = 0; i < n; ++i) {
+    size_t next = spans.NextStop(pos);
+    if (next == pos)
+      return static_cast<int>(pos);
+    pos = next;
+  }
+  return static_cast<int>(pos);
+}
+
+// 原生句 components → 自研 Sentence::words（词 + 词结束码偏移），供句子 CE。
+static void sentence_words(const Sentence *s,
+                           std::vector<rime_llm_ngram::Sentence::Word> *out) {
+  if (!s)
+    return;
+  Spans spans = const_cast<Sentence *>(s)->spans();
+  size_t pos = spans.start();
+  for (const auto &comp : s->components()) {
+    const size_t n = comp.code.size();
+    for (size_t i = 0; i < n; ++i) {
+      size_t next = spans.NextStop(pos);
+      if (next == pos)
+        break;
+      pos = next;
+    }
+    out->push_back({comp.text, static_cast<int>(pos)});
+  }
 }
 
 // 联想候选在列表中的 1 基位次（≤limit，逗号分隔；W 行 v9 类标用）。
@@ -4494,6 +4749,16 @@ bool g_llm_pending_confirm_query() {
   return g_pending_confirm.valid;
 }
 
+// 无头探针上文注入（2026-12-01，仅 RimeSetPrecedingText 调用）：直接写
+// LLM filter 的上文兜底缓冲，使 CE/前缀门在无 TSF 的探针里可复现。
+// 生产链路不经过这里（TSF/COM 提供 ctx）。
+void g_llm_set_preceding_text(const char *text) {
+  if (!text) return;
+  if (FILE *fp = dyn_dump_file())
+    fprintf(fp, "ctxset: %s\n", dyn_sanitize(text).c_str());
+  g_fallback_buffer = text;
+}
+
 // 指纹（2026-11-22）：归一化上文 \x1f 候选 \x1e 拼接；2026-11-23 追加子词
 // 清单（\x1d 分隔，整句模式才有）——子词复用分与候选集属同一快照，指纹
 // 必须绑定，否则同 FM 不同 PM 的 query 会错命中缓存（与插件版
@@ -4987,7 +5252,7 @@ void LlmRerankTranslation::Collect() {
   std::vector<rime_llm_ngram::Sentence> gen_fulls;
   std::string gen_disp_text;
   if (g_sentence_mode && g_ngram_group && simp_on &&
-      (seg_end_ - seg_start_) >= 4) {
+      (seg_end_ - seg_start_) >= 3) {
     // 2026-11-24 修（真机报障"确认第一个词后候选变乱/不再确认"）：
     // Collect 的 `input_` **本身就是活动段切片**（Apply 已按段边界 substr 过，
     // 见 LlmRerankTranslation 构造调用），而 seg_start_/seg_end_ 是**原串
@@ -5005,6 +5270,40 @@ void LlmRerankTranslation::Collect() {
       if (!conf.empty())
         gctx += conf;
     }
+    // 2026-12-01 Phase 2（A/B）：原生 sentence 作为组句/概率源，不再调自研
+    // 引擎。方案键 llm_rerank/native_sent（或 RIME_LLM_NATIVE_SENT）启用。
+    const bool native_sent = g_native_sent;
+    if (native_sent) {
+      for (const auto &c : allc) {
+        const Sentence *s = cand_sentence(c);
+        if (!s || c->start() != seg_start_)
+          continue;
+        const std::string &txt = c->text();
+        if (txt.empty() || gen_info.count(txt))
+          continue;
+        // 与自研引擎同口径：partial（尾部裁剪）句也进 gen_info/概率表，
+        // 只有满覆盖句进 gen_fulls/显示槽。
+        const bool full = c->end() == seg_end_;
+        NgramGenInfo gi;
+        if (!s->components().empty())
+          gi.lead = s->components()[0].text;
+        gi.lead_end = sentence_lead_end(s);
+        gi.score = s->weight();
+        gen_info[txt] = gi;
+        gen_texts.push_back(txt);
+        if (full && gen_fulls.size() < 5) {
+          rime_llm_ngram::Sentence ns;
+          ns.text = txt;
+          ns.score = s->weight();
+          sentence_words(s, &ns.words);
+          gen_fulls.push_back(std::move(ns));
+        }
+        if (full && gen_disp_text.empty())
+          gen_disp_text = txt;
+      }
+      log_msg("ngram: native sent=%zu fulls=%zu disp='%s'", gen_texts.size(),
+              gen_fulls.size(), gen_disp_text.c_str());
+    } else {
     std::vector<rime_llm_ngram::Sentence> gen =
         ngram_generate(code_g, gctx, sid);
     if (!gen.empty()) {
@@ -5079,12 +5378,20 @@ void LlmRerankTranslation::Collect() {
             g_ng_paths.erase(g_ng_paths.begin());
         }
       }
-      for (const auto &c : allc)
+      for (const auto &c : allc) {
+        // 2026-12-01 Phase 1：grammar 组件启用后 script_translator 会自带一条
+        // 原生 sentence（type=="sentence"）。模式 3/4 已有自研满句注入时丢弃
+        // 原生句，避免同窗两条满句竞争/重复；模式 2 无注入（gen_disp_text 空）
+        // 时保留原生句，由下方唯一句子槽选为显示句。
+        if (!gen_disp_text.empty() && cand_is_sentence(c))
+          continue;
         if (!seen_t.count(c->text()))
           merged.push_back(c);
+      }
       allc.swap(merged);
     }
-  } else if ((seg_end_ - seg_start_) >= 4) {
+    }  // else (!native_sent)
+  } else if ((seg_end_ - seg_start_) >= 3) {
     // 诊断（2026-11-23 晚）：组句未注入时给出具体门控值
     log_msg("ngram: no-inject sent=%d ng=%d simp_on=%d len=%d",
             (int)g_sentence_mode, (int)g_ngram_group, (int)simp_on,
@@ -5159,8 +5466,10 @@ void LlmRerankTranslation::Collect() {
     // 预算进窗（与字词模式一致）。组句不占窗席、不评分，也不进 tail——
     // 它们由显示端单独置顶。**只排除显示置顶的那 1 条**（2026-11-24 真机
     // 报障：旧实现按 top-20 全部文本排除，与组句同名的引擎候选整条消失）。
-    const std::string gen_show =
-        gen_texts.empty() ? std::string() : gen_texts[0];
+    // 2026-11-30 修：排除的必须是**满覆盖注入**（gen_disp_text）——旧口径
+    // 用 gen_texts[0]（含半句），jintiantq 的半句「今天」会被吞掉（既被抬到
+    // 首位、又从窗口/tail 消失）；半句只用于前缀概率，不得占句子槽。
+    const std::string gen_show = gen_disp_text;
     {
       std::vector<bool> in_win(allc.size(), false);
       for (size_t k = 0; k < idx.size(); k++) {
@@ -5611,7 +5920,492 @@ void LlmRerankTranslation::Collect() {
     if (g_debug_fusion && !gen_texts.empty())
       log_error("pfx: enter gen=%zu order=%zu", gen_texts.size(),
                 order.size());
-    if (g_prefix_confirm && g_sentence_mode && !gen_texts.empty() &&
+    if (g_prefix_dyn) {
+      // ═══ 候选侧动态前缀（2026-12-01）═══
+      // 研究口径：eval/calib/prefix_dyn_gate.py（big 单域、原生 sentence、
+      // MNN CE、59 特征）。候选 t = 窗口内 start==段首、收在段内的精确候选
+      // （排除 sentence/completion，L≥2 且剩余 ≥2 音节）；q = P(真值以 t
+      // 开头)；决策 = q ≥ τ 的候选里取最长（同长取 q 大）。**不看 CE 序**
+      // （CE 求和偏短词）。CE 序只作为特征（t_rank_ce / ss12 / wm）。
+      if (g_prefix_confirm && g_sentence_mode && !gen_texts.empty() &&
+          !order.empty()) {
+        double gmx = -1e308;
+        for (const auto &t : gen_texts) {
+          auto it = gen_info.find(t);
+          if (it != gen_info.end() && it->second.score > gmx)
+            gmx = it->second.score;
+        }
+        if (gmx > -1e307) {
+          double gtot = 0.0;
+          size_t max_sent = 0;
+          std::set<std::string> lead_set;
+          for (const auto &t : gen_texts) {
+            auto it = gen_info.find(t);
+            if (it == gen_info.end()) continue;
+            gtot += std::exp(it->second.score - gmx);
+            max_sent = (std::max)(max_sent, utf8_len(t));
+            if (!it->second.lead.empty()) lead_set.insert(it->second.lead);
+          }
+          auto ce_sum_of = [&](size_t ci, int *ntok) {
+            double s = 0.0;
+            int nt = 0;
+            for (int k = 0; k < 3; k++) {
+              double c = ce3_of[ci][(size_t)k];
+              if (c == c && c > -1e8) {
+                s += kCeW[k] * c;
+                nt++;
+              }
+            }
+            *ntok = nt;
+            return s;
+          };
+          std::vector<std::pair<double, size_t>> ceord;
+          for (int oi : order) {
+            size_t ci = (size_t)oi;
+            if (!has_score[ci] || ci >= ce3_of.size()) continue;
+            int nt = 0;
+            double cs = ce_sum_of(ci, &nt);
+            if (nt > 0) ceord.emplace_back(cs, ci);
+          }
+          std::stable_sort(ceord.begin(), ceord.end(),
+                           [](const std::pair<double, size_t> &a,
+                              const std::pair<double, size_t> &b) {
+                             return a.first < b.first;
+                           });
+          std::string eff_ctx = ctx_;
+          if (engine_ && engine_->context()) {
+            std::string conf = ConfirmedPrefixText(engine_->context());
+            if (!conf.empty()) eff_ctx += conf;
+          }
+          const size_t eff_chars = utf8_len(eff_ctx);
+          const size_t n_pool = candidates_.size();
+          int n_single = 0;
+          for (const auto &cp : candidates_)
+            if (utf8_len(cp->text()) == 1) n_single++;
+          // 对拍原始行（RIME_LLM_PREFIX_DYN_DUMP）：窗口 = order（已排除
+          // 显示置顶的满覆盖句）、候选池（相对段起点的 span + CE）、组句。
+          if (FILE *rfp = dyn_dump_file()) {
+            std::string raw = "dynraw: " + dyn_sanitize(input_);
+            raw += "|" + std::to_string(seg_start_) + "|" +
+                   std::to_string(seg_end_) + "|" +
+                   std::to_string(eff_chars) + "|" +
+                   std::to_string(n_pool) + "|win=";
+            for (size_t k = 0; k < order.size(); k++) {
+              if (k) raw += ",";
+              raw += std::to_string(order[k]);
+            }
+            raw += "|pool=";
+            for (size_t i = 0; i < candidates_.size(); i++) {
+              if (i) raw += ";";
+              const auto &c = candidates_[i];
+              raw += std::to_string(i) + ":" + dyn_sanitize(c->text()) +
+                     ":" + std::to_string(c->start() - seg_start_) + ":" +
+                     std::to_string(c->end() - seg_start_) + ":" + c->type();
+              for (int k = 0; k < 3; k++) {
+                double v = (has_score[i] && i < ce3_of.size())
+                               ? ce3_of[i][(size_t)k] : -1e9;
+                char nb[32];
+                snprintf(nb, sizeof nb, ",%.9g", (v == v) ? v : -1e9);
+                raw += nb;
+              }
+            }
+            raw += "|gen=";
+            for (size_t k = 0; k < gen_texts.size(); k++) {
+              auto it = gen_info.find(gen_texts[k]);
+              if (it == gen_info.end()) continue;
+              raw += (k ? ";" : "");
+              char b2[64];
+              snprintf(b2, sizeof b2, "~%.9g~", it->second.score);
+              raw += dyn_sanitize(gen_texts[k]) + b2 +
+                     dyn_sanitize(it->second.lead) + "~" +
+                     std::to_string(it->second.lead_end -
+                                    (int)seg_start_);
+            }
+            fprintf(rfp, "%s\n", raw.c_str());
+            fflush(rfp);
+          }
+          // 第一遍：资格 + 组句侧统计（mass / cnt / st）+ 句首词边界
+          // （2026-12-01 新特征：t 落在首词内部 vs 跨过首词）
+          struct DStat {
+            size_t ci, tl, t_end, st, cnt;
+            double mass, mass_parent;
+            double mass_ge, mass_lt;   // 首词覆盖 t（lead_end≥t_end）/ 未覆盖
+            size_t n_ge;               // 前者条数
+            int b_le;                  // 最高分支持句的 lead_end（-1 = 无支持）
+            std::string b_lead;        // 该句的首词
+          };
+          std::vector<DStat> sts;
+          for (int oi : order) {
+            size_t ci = (size_t)oi;
+            if (!has_score[ci] || ci >= ce3_of.size()) continue;
+            const auto &c = candidates_[ci];
+            if (c->start() != seg_start_) continue;
+            if (c->end() <= seg_start_ || c->end() >= seg_end_) continue;
+            if (c->type() == "sentence" || cand_is_completion(c)) continue;
+            const std::string &t = c->text();
+            const size_t tl = utf8_len(t);
+            if (tl < 2) continue;
+            double mass_t = 0.0, mass_par = 0.0;
+            double mass_ge = 0.0, mass_lt = 0.0;
+            size_t st_t = 0, cnt_t = 0, n_ge = 0;
+            double best_sc_t = -1e308;
+            int b_le = -1;
+            std::string b_lead;
+            const std::string parent = utf8_drop_last(t);
+            for (const auto &gt : gen_texts) {
+              auto it = gen_info.find(gt);
+              if (it == gen_info.end()) continue;
+              const double sc = it->second.score;
+              if (gt.size() >= t.size() &&
+                  gt.compare(0, t.size(), t) == 0) {
+                const double wt = std::exp(sc - gmx);
+                mass_t += wt;
+                cnt_t++;
+                // lead_end 是输入码的绝对偏移（sentence_lead_end）
+                if (it->second.lead_end >= (int)c->end()) {
+                  mass_ge += wt;
+                  n_ge++;
+                } else {
+                  mass_lt += wt;
+                }
+                if (sc > best_sc_t) {   // 句长取**最高分**支持句（训练口径）
+                  best_sc_t = sc;
+                  st_t = utf8_len(gt);
+                  b_le = it->second.lead_end;
+                  b_lead = it->second.lead;
+                }
+              }
+              if (!parent.empty() && gt.size() >= parent.size() &&
+                  gt.compare(0, parent.size(), parent) == 0)
+                mass_par += std::exp(sc - gmx);
+            }
+            if (st_t == 0) st_t = max_sent;   // 无句子支持 → 句长上限兜底
+            if (tl + 2 > st_t) continue;      // 剩余 <2 音节（守卫）
+            sts.push_back({ci, tl, (size_t)(c->end() - seg_start_), st_t,
+                           cnt_t, mass_t, mass_par, mass_ge, mass_lt, n_ge,
+                           b_le, b_lead});
+          }
+          if (!sts.empty()) {
+            size_t max_l = 0;
+            for (const auto &s : sts) max_l = (std::max)(max_l, s.tl);
+            // 窗口级聚合（2026-12-01 新特征；与研究侧 aug_window 同构）：
+            // pv = 逐候选 P(t)，ptot = Σp，p_max/p_long/ent 由它导出
+            std::vector<double> pv(sts.size(), 0.0);
+            std::vector<double> v_prank(sts.size(), 0.0);
+            std::vector<double> v_nlong(sts.size(), 0.0);
+            std::vector<double> v_pmaxlong(sts.size(), 0.0);
+            double p_sum = 0.0, p_max = 0.0, p_long = 0.0, p_ent = 0.0;
+            for (size_t k = 0; k < sts.size(); k++) {
+              pv[k] = gtot > 0.0 ? sts[k].mass / gtot : 0.0;
+              p_sum += pv[k];
+              if (pv[k] > p_max) p_max = pv[k];
+              if (sts[k].tl == max_l && pv[k] > p_long) p_long = pv[k];
+            }
+            const double p_tot = p_sum > 0.0 ? p_sum : 1.0;
+            for (size_t k = 0; k < sts.size(); k++) {
+              const double qq = pv[k] / p_tot;
+              if (qq > 0.0) p_ent -= qq * std::log(qq);
+            }
+            for (size_t k = 0; k < sts.size(); k++) {
+              for (size_t j = 0; j < sts.size(); j++) {
+                if (pv[j] > pv[k]) v_prank[k] += 1.0;
+                if (sts[j].tl > sts[k].tl) {
+                  v_nlong[k] += 1.0;
+                  if (pv[j] > v_pmaxlong[k]) v_pmaxlong[k] = pv[j];
+                }
+              }
+            }
+            FILE *dfp = dyn_dump_file();
+            struct Passed {
+              size_t ci, tl;
+              double q;
+            };
+            std::vector<Passed> passed;
+            for (size_t kk = 0; kk < sts.size(); kk++) {
+              const auto &s = sts[kk];
+              const size_t ci = s.ci;
+              const auto &c = candidates_[ci];
+              const std::string &t = c->text();
+              const size_t tl = s.tl;
+              int nt = 0;
+              const double ce_t = ce_sum_of(ci, &nt);
+              if (nt == 0) continue;
+              const double ce1raw = ce3_of[ci][0];
+              const double ce2raw = ce3_of[ci][1];
+              const double ce3raw = ce3_of[ci][2];
+              const double ce1v =
+                  (ce1raw == ce1raw && ce1raw > -1e8) ? ce1raw : -1.0;
+              const double ce2v =
+                  (ce2raw == ce2raw && ce2raw > -1e8) ? ce2raw : -1.0;
+              const double ce3v =
+                  (ce3raw == ce3raw && ce3raw > -1e8) ? ce3raw : -1.0;
+              const size_t kNone2 = (size_t)-1;
+              size_t r2i = kNone2, rank_ce = 0;
+              for (size_t k = 0; k < ceord.size(); k++) {
+                if (ceord[k].second == ci) rank_ce = k;
+                if (r2i == kNone2 &&
+                    candidates_[ceord[k].second]->text() != t)
+                  r2i = ceord[k].second;
+              }
+              double r2_ce = 0.0, r2_ce1 = -1.0, wm = 0.0;
+              int r2_nt = 0;
+              size_t r2_chars = 0;
+              if (r2i != kNone2) {
+                int n2 = 0;
+                r2_ce = ce_sum_of(r2i, &n2);
+                r2_nt = n2;
+                double c1 = ce3_of[r2i][0];
+                r2_ce1 = (c1 == c1 && c1 > -1e8) ? c1 : -1.0;
+                r2_chars = utf8_len(candidates_[r2i]->text());
+                wm = r2_ce - ce_t;
+              }
+              const double p = gtot > 0.0 ? s.mass / gtot : 0.0;
+              double best_other = -1e308;
+              for (const auto &gt : gen_texts) {
+                auto it = gen_info.find(gt);
+                if (it == gen_info.end()) continue;
+                if (gt.size() >= t.size() &&
+                    gt.compare(0, t.size(), t) == 0)
+                  continue;
+                if (it->second.score > best_other)
+                  best_other = it->second.score;
+              }
+              double dv =
+                  (best_other > -1e307) ? (gmx - best_other) : 30.0;
+              if (dv > 40.0) dv = 40.0;
+              const double top_score = (std::min)(-gmx, 60.0);
+              int n_same_span = 0;
+              const size_t t_end_abs = c->end();
+              for (const auto &e : ceord)
+                if (candidates_[e.second]->end() == t_end_abs)
+                  n_same_span++;
+              double cf_min = 1e9, cf_sum = 0.0;
+              int cf_n = 0;
+              for (size_t b = 0; b < t.size();) {
+                unsigned char ch = (unsigned char)t[b];
+                size_t cl = (ch < 0x80) ? 1
+                           : (ch >= 0xF0) ? 4
+                           : (ch >= 0xE0) ? 3 : 2;
+                std::string one = t.substr(b, cl);
+                b += cl;
+                double fv = DynPrefixCharFreq(one);
+                cf_sum += fv;
+                cf_n++;
+                if (fv < cf_min) cf_min = fv;
+              }
+              // ss12：同 end 的 CE 簇（锚 = t）
+              struct SsE {
+                double ce, ce1;
+                bool is_lead, has1;
+                std::string txt;
+              };
+              std::vector<SsE> S;
+              for (const auto &e : ceord) {
+                size_t cj = e.second;
+                if (candidates_[cj]->end() != t_end_abs) continue;
+                double v1 = ce3_of[cj][0];
+                bool h1 = (v1 == v1) && v1 >= 0.0;
+                S.push_back({e.first, h1 ? v1 : 0.0,
+                             candidates_[cj]->text() == t, h1,
+                             candidates_[cj]->text()});
+              }
+              bool lead_in = false;
+              for (const auto &x : S) lead_in = lead_in || x.is_lead;
+              if (!lead_in)
+                S.push_back({ce_t, ce1v >= 0.0 ? ce1v : 0.0, true,
+                             ce1v >= 0.0, t});
+              std::stable_sort(S.begin(), S.end(),
+                               [](const SsE &a, const SsE &b) {
+                                 if (a.ce != b.ce) return a.ce < b.ce;
+                                 return a.txt < b.txt;
+                               });
+              double ssx[12] = {0, 0, 0, 0, 0, 0, 1.0, 0, 0, 1.0, 0, 0};
+              ssx[0] = (double)S.size();
+              if (ceord.size() >= 2 && !S.empty()) {
+                size_t lead_pos = 0;
+                double mn = S[0].ce, mx2 = S[0].ce;
+                double near_n = 0.0;
+                for (size_t k = 0; k < S.size(); k++) {
+                  if (S[k].is_lead) lead_pos = k;
+                  if (S[k].ce < mn) mn = S[k].ce;
+                  if (S[k].ce > mx2) mx2 = S[k].ce;
+                  if (S[k].ce <= ce_t + 1.0) near_n += 1.0;
+                }
+                double sumw = 0.0, leadw = 0.0;
+                for (const auto &x : S) {
+                  double w = std::exp(-(x.ce - mn));
+                  sumw += w;
+                  if (x.is_lead) leadw = w;
+                }
+                size_t lead_c = kNone2;
+                std::vector<size_t> cs;
+                for (size_t k = 0; k < S.size(); k++)
+                  if (S[k].has1) cs.push_back(k);
+                std::stable_sort(cs.begin(), cs.end(),
+                                 [&](size_t a, size_t b) {
+                                   if (S[a].ce1 != S[b].ce1)
+                                     return S[a].ce1 < S[b].ce1;
+                                   return S[a].txt < S[b].txt;
+                                 });
+                for (size_t k = 0; k < cs.size(); k++)
+                  if (S[cs[k]].is_lead) {
+                    lead_c = k;
+                    break;
+                  }
+                double ent = 0.0;
+                for (const auto &x : S) {
+                  double pv = std::exp(-(x.ce - mn)) /
+                              (std::max)(sumw, 1e-300);
+                  if (pv > 0.0) ent -= pv * std::log(pv);
+                }
+                double wgap = S.size() > 1 ? S[1].ce - ce_t : 0.0;
+                double gap1 = 0.0;
+                if (lead_c != kNone2 && cs.size() > 1)
+                  gap1 = S[cs[1]].ce1 - S[cs[lead_c]].ce1;
+                ssx[0] = (double)S.size();
+                ssx[1] = (double)lead_pos;
+                ssx[2] = (lead_c != kNone2) ? (double)lead_c : -1.0;
+                ssx[3] = wgap;
+                ssx[4] = gap1;
+                ssx[5] = ent;
+                ssx[6] = leadw / (std::max)(sumw, 1e-300);
+                ssx[7] = mx2 - mn;
+                ssx[8] = S.size() > 1 ? S[1].ce - S[0].ce : 0.0;
+                ssx[9] = (lead_pos == 0) ? 1.0 : 0.0;
+                ssx[10] = near_n;
+                ssx[11] = wgap / (mx2 - mn + 1e-6);
+              }
+              double x[kDynPrefixFeatN];
+              int xi = 0;
+              x[xi++] = p;
+              x[xi++] = std::log((std::max)(p, 1e-6) /
+                                 (std::max)(1.0 - p, 1e-6));
+              x[xi++] = dv;
+              x[xi++] = top_score;
+              x[xi++] = (double)lead_set.size();
+              x[xi++] = (double)s.cnt;
+              x[xi++] = (double)gen_texts.size();
+              x[xi++] = (double)s.st;
+              x[xi++] = (double)tl;
+              x[xi++] = (double)(s.st - tl);
+              x[xi++] = (double)s.t_end;
+              x[xi++] = (double)tl / (std::max)((double)s.t_end, 1.0);
+              x[xi++] = wm;
+              x[xi++] = (double)ceord.size();
+              x[xi++] = (double)n_pool;
+              x[xi++] = (double)(seg_end_ - seg_start_);
+              x[xi++] = (double)eff_chars;
+              x[xi++] = ce1v;
+              x[xi++] = ce2v;
+              x[xi++] = ce3v;
+              x[xi++] = ce_t;
+              x[xi++] = (double)nt;
+              x[xi++] = (double)tl / (std::max)((double)nt, 1.0);
+              x[xi++] = ce_t / (std::max)((double)nt, 1.0);
+              x[xi++] = ce_t / (std::max)((double)tl, 1.0);
+              x[xi++] = nt > 1 ? 1.0 : 0.0;
+              x[xi++] = r2_ce1;
+              x[xi++] = r2_ce;
+              x[xi++] = (double)r2_nt;
+              x[xi++] = r2_ce / (std::max)((double)r2_nt, 1.0);
+              x[xi++] = (double)(r2_nt - nt);
+              x[xi++] = (ce1v >= 0.0)
+                            ? ce1v / (std::max)((double)tl, 1.0) : -1.0;
+              x[xi++] = (double)r2_chars;
+              x[xi++] = r2_chars == 1 ? 1.0 : 0.0;
+              x[xi++] = (r2i != kNone2 && ce1v >= 0.0 && r2_ce1 >= 0.0)
+                            ? (r2_ce1 - ce1v) : 0.0;
+              x[xi++] = (double)n_single;
+              x[xi++] = (double)n_same_span;
+              x[xi++] = n_single / (std::max)((double)n_pool, 1.0);
+              x[xi++] = cf_n ? cf_min : -13.0;
+              x[xi++] = cf_n ? cf_sum / cf_n : -13.0;
+              x[xi++] = (double)tl;                    // l_syl
+              x[xi++] = (double)rank_ce;               // t_rank_ce
+              x[xi++] = (double)sts.size();            // n_elig
+              x[xi++] = tl == max_l ? 1.0 : 0.0;       // is_longest
+              x[xi++] = (double)s.cnt /
+                        (std::max)((double)gen_texts.size(), 1.0);
+              x[xi++] = (s.mass_parent > 0.0 && tl > 1)
+                            ? s.mass / s.mass_parent : 0.0;   // p_ratio
+              x[xi++] = (double)(s.st - tl);           // rem_syl
+              for (int k = 0; k < 12; k++) x[xi++] = ssx[k];
+              // ── 17 维新特征（2026-12-01；顺序 = 研究侧 FEATS_NEW）──
+              x[xi++] = gtot > 0.0 ? s.mass_ge / gtot : 0.0;   // le_ge_p
+              x[xi++] = gtot > 0.0 ? s.mass_lt / gtot : 0.0;   // le_lt_p
+              x[xi++] = (double)s.n_ge /                         // le_ge_n
+                        (std::max)((double)gen_texts.size(), 1.0);
+              x[xi++] = s.b_le >= 0                              // sw_gap
+                            ? (double)((int)c->end() - s.b_le) : 0.0;
+              x[xi++] = (s.b_le >= 0 && s.b_lead == t)           // is_best_lead
+                            ? 1.0 : 0.0;
+              x[xi++] = v_prank[kk];                             // p_rank
+              x[xi++] = v_nlong[kk];                             // n_longer
+              x[xi++] = v_pmaxlong[kk];                          // p_max_longer
+              x[xi++] = p_long - p;                               // p_gap_long
+              x[xi++] = p >= p_max - 1e-15 ? 1.0 : 0.0;           // p_argmax
+              x[xi++] = v_prank[kk] - (double)rank_ce;            // p_ce_gap
+              x[xi++] = p / p_tot;                                // p_share
+              x[xi++] = p_ent;                                    // p_ent
+              x[xi++] = p > 0.0                                  // p_norm
+                            ? std::pow(p, 1.0 / (std::max)((double)tl, 1.0))
+                            : 0.0;
+              x[xi++] = (double)tl / (std::max)((double)max_l, 1.0);
+              double dlf = 0.0;                                  // in_dict/dict_lf
+              const bool in_dict = DynPrefixWordLog(t, &dlf);
+              x[xi++] = in_dict ? 1.0 : 0.0;
+              x[xi++] = in_dict ? dlf : 0.0;
+              const double q = DynPrefixModelScore(x);
+              if (dfp) {
+                std::string dump;
+                char nb[64];
+                for (int k = 0; k < kDynPrefixFeatN; k++) {
+                  snprintf(nb, sizeof nb, k ? "\t%.9g" : "%.9g", x[k]);
+                  dump += nb;
+                }
+                fprintf(dfp, "dynpfx: %s\t%d\t%s\t%.9g\t%s\n",
+                        dyn_sanitize(input_).c_str(), (int)s.t_end,
+                        dyn_sanitize(t).c_str(), q, dump.c_str());
+              }
+              if (q >= g_prefix_dyn_tau) passed.push_back({ci, tl, q});
+            }
+            if (!passed.empty()) {
+              size_t bi = 0;
+              for (size_t k = 1; k < passed.size(); k++) {
+                if (passed[k].tl > passed[bi].tl ||
+                    (passed[k].tl == passed[bi].tl &&
+                     passed[k].q > passed[bi].q))
+                  bi = k;
+              }
+              const auto &bc = candidates_[passed[bi].ci];
+              const size_t rem_off = (size_t)(bc->end() - seg_start_);
+              const bool rem_full =
+                  code_full_syllables(input_.substr(rem_off));
+              if (rem_full) {
+                std::lock_guard<std::mutex> lk(g_pending_confirm_mu);
+                g_pending_confirm.valid = true;
+                g_pending_confirm.tries = 0;
+                g_pending_confirm.input = input_;
+                g_pending_confirm.seg_start = seg_start_;
+                g_pending_confirm.text = bc->text();
+                g_pending_confirm.end_pos = bc->end();
+              }
+              if (g_debug_fusion)
+                log_error("pfx: dyn pending='%s' len=%zu q=%.4f "
+                          "rem_full=%d elig=%zu passed=%zu max_l=%zu",
+                          bc->text().c_str(), passed[bi].tl, passed[bi].q,
+                          (int)rem_full, sts.size(), passed.size(), max_l);
+            } else if (g_debug_fusion) {
+              log_error("pfx: dyn none elig=%zu max_l=%zu tau=%.3f",
+                        sts.size(), max_l, g_prefix_dyn_tau);
+            }
+          } else if (g_debug_fusion) {
+            log_error("pfx: dyn no eligible order=%zu gen=%zu",
+                      order.size(), gen_texts.size());
+          }
+        }
+      }
+    } else if (g_prefix_confirm && g_sentence_mode && !gen_texts.empty() &&
         !order.empty()) {
       // ① lead 概率质量（top-20 softmax，按 lead 分组）
       double mx = -1e308;
@@ -6035,9 +6829,16 @@ void LlmRerankTranslation::Collect() {
                          conf_ok)
                             ? "skipok"
                             : "skip");
+            // 2026-11-30 修：剩余码必须能完整切成音节才挂起确认。纯简拼
+            // 剩余（tq/ss/aa）在真机上 Select 后空格被吞、段状态泄漏。
+            const std::string rem = input_.substr((size_t)le);
+            const bool rem_full = code_full_syllables(rem);
+            if (!rem_full && g_debug_fusion)
+              log_error("pfx: guard rem='%s' not full syllables",
+                        rem.c_str());
             if (picked && c1->text() == *lead &&
                 c1->start() == seg_start_ &&
-                c1->end() == want_end && conf_ok) {
+                c1->end() == want_end && conf_ok && rem_full) {
               std::lock_guard<std::mutex> lk(g_pending_confirm_mu);
               g_pending_confirm.valid = true;
               g_pending_confirm.tries = 0;
@@ -6261,19 +7062,44 @@ void LlmRerankTranslation::Collect() {
   std::string wcomp;   // v9 联想类标（窗内;最终序），W 行尾字段
   {
     an<Candidate> best_gen;
-    // 2026-11-30：sent_ce 开启时置顶 = CE 选优后的满覆盖句（gen_disp_text）；
-    // 关闭时保持旧口径（gen_texts[0] → 组句 ngram 序第 1）。
-    const std::string disp_text =
-        sent_ce_on
-            ? gen_disp_text
-            : (gen_texts.empty() ? std::string() : gen_texts[0]);
-    if (g_sentence_mode && !disp_text.empty()) {
-      // phrase-only（2026-11-24 定案）：显示首选 = 满覆盖组句第 1 条。
-      for (const auto &c : allc)
-        if (c->text() == disp_text) {
-          best_gen = c;
-          break;
+    // 2026-11-30 修（用户定案「句子候选只显示一个，且必须是满句」）：
+    // 唯一句子槽 = **满覆盖**（end == seg_end）且**非联想/补全**
+    //（`cand_is_completion`；精确词条的字数 == 音节数）的候选。
+    // ① ngram 满覆盖注入（gen_disp_text；sent_ce 选优已替换到该对象上）
+    //    优先——有组句用组句。
+    // ② 无组句（短码 <3 音节 / 组句空）：按**融合序**取首个满段精确候选
+    //    （candidates_ = 窗内融合序，tail = 窗外层1 序）。短音节时句子就是
+    //    词，由 CE + 用户词频融合决定，不再用引擎原序。
+    // ③ 都没有（尾部不是完整音节序列，如 jintiantv）→ 不伪造句子，退回
+    //    引擎序。
+    // 旧版 sent_ce 关闭时用 gen_texts[0] 把**半句**（jintiantq 的「今天」
+    // cover 7/9）抬到首位，压掉引擎满句「今天天气」——已修。
+    if (g_sentence_mode) {
+      if (!gen_disp_text.empty()) {
+        for (const auto &c : allc)
+          if (c->text() == gen_disp_text) {
+            best_gen = c;
+            break;
+          }
+      }
+      if (!best_gen) {
+        for (const auto &c : candidates_) {
+          if (c->start() == seg_start_ && c->end() == seg_end_ &&
+              !cand_is_completion(c)) {
+            best_gen = c;
+            break;
+          }
         }
+      }
+      if (!best_gen) {
+        for (const auto &c : tail) {
+          if (c->start() == seg_start_ && c->end() == seg_end_ &&
+              !cand_is_completion(c)) {
+            best_gen = c;
+            break;
+          }
+        }
+      }
     }
     std::vector<an<Candidate>> out;
     out.reserve(candidates_.size() + tail.size() + 1);
@@ -6466,6 +7292,14 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
     // N-gram 组句候选（2026-11-23 第②段）：开关 + 输出字形门
     if (config->GetBool("llm_rerank/ngram_group", &b)) {
       p.has_ngram_group = true; p.ngram_group = b;
+    }
+    // 2026-12-01 Phase 2：原生 sentence 作为组句/概率源（默认关）。
+    if (config->GetBool("llm_rerank/native_sent", &b)) {
+      p.has_native_sent = true; p.native_sent = b;
+    }
+    // 2026-12-01：候选侧动态前缀（默认关；开 = 取代旧 lead 门）。
+    if (config->GetBool("llm_rerank/prefix_dyn", &b)) {
+      p.has_prefix_dyn = true; p.prefix_dyn = b;
     }
     // 输出字形门（2026-11-23 晚修）：组句词表 = 万象简体，只在方案输出
     // 简体时注入。判据 = `engine/filters` 里确有 simplifier（排除 s2t 反向
@@ -6718,6 +7552,8 @@ static bool build_commit_attribution(
 }
 
 void LlmFilter::OnCommit(const std::string &commit_text) {
+  // 组合已提交：任何挂起确认立即失效（不得跨组合重试/泄漏段状态）。
+  ClearPendingConfirm();
   // 异步基建（2026-11-22）：先收割（上屏时本词评分多半已完成——立即落账，
   // 场景内最后一词也有 ok 行，语料断言/词码对 ref 不依赖"下一次 query"），
   // 再取消（提交后上文变化，中断在跑的评分——代次递增 + 清任务槽，
@@ -7347,3 +8183,37 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
 }
 
 }  // namespace rime
+
+// 原生组句调试导出（2026-12-01 Phase 2 数据构建）：放在本 TU 而不是
+// rime_api_impl.h——后者按 flavor 多次包含，include translator_commons 会
+// 导致 WeaselServer 启动崩溃（0xC0000005）。此处直接用本文件的
+// cand_sentence / sentence_lead_end。
+extern "C" RIME_API Bool RimeGetCandidateSentenceInfo(
+    RimeSessionId session_id, int index, char* lead_buf, size_t lead_buf_size,
+    double* weight, int* words, int* lead_end) {
+  using namespace rime;
+  an<Session> session(Service::instance().GetSession(session_id));
+  if (!session)
+    return False;
+  Context* ctx = session->context();
+  if (!ctx || !ctx->HasMenu())
+    return False;
+  auto cand = ctx->composition().back().menu->GetCandidateAt((size_t)index);
+  if (!cand)
+    return False;
+  const Sentence* sent = cand_sentence(cand);
+  if (!sent || sent->type() != "sentence")
+    return False;
+  if (weight)
+    *weight = sent->weight();
+  if (words)
+    *words = static_cast<int>(sent->components().size());
+  if (lead_buf && lead_buf_size > 0) {
+    const std::string lead =
+        sent->components().empty() ? "" : sent->components()[0].text;
+    snprintf(lead_buf, lead_buf_size, "%s", lead.c_str());
+  }
+  if (lead_end)
+    *lead_end = sentence_lead_end(sent);
+  return True;
+}

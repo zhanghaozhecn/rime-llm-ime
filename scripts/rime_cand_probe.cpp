@@ -30,11 +30,16 @@ int main(int argc, char** argv) {
   // --cls = 附带每候选的 type/start-end/comp 类标（需 2026-11-27 后的
   // rime.dll，导出 RimeGetCandidateCls；旧 dll 直接报错退出）。
   bool cls_mode = false;
+  bool genjobs = false;
   const char* args[4] = {0, 0, 0, 0};
   int nargs = 0;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--cls") == 0) {
       cls_mode = true;
+      continue;
+    }
+    if (strcmp(argv[i], "--genjobs") == 0) {
+      genjobs = true;
       continue;
     }
     if (nargs < 4)
@@ -68,6 +73,13 @@ int main(int argc, char** argv) {
   typedef Bool (*GetClsFn)(RimeSessionId, int, char*, size_t, int*, int*,
                            int*);
   GetClsFn get_cls = nullptr;
+  typedef Bool (*GetSentFn)(RimeSessionId, int, char*, size_t, double*, int*,
+                            int*);
+  GetSentFn get_sent = nullptr;
+  typedef void (*SetCtxFn)(RimeSessionId, const char*);
+  SetCtxFn set_ctx = nullptr;
+  if (genjobs)
+    cls_mode = true;
   if (cls_mode) {
     get_cls = (GetClsFn)GetProcAddress(h, "RimeGetCandidateCls");
     if (!get_cls) {
@@ -75,7 +87,14 @@ int main(int argc, char** argv) {
                       "(dll predates 2026-11-27 build)\n");
       return 1;
     }
-    fprintf(stderr, "[probe] --cls on\n");
+    get_sent = (GetSentFn)GetProcAddress(h, "RimeGetCandidateSentenceInfo");
+    set_ctx = (SetCtxFn)GetProcAddress(h, "RimeSetPrecedingText");
+    fprintf(stderr, "[probe] --cls on (sentence info=%s)\n",
+            get_sent ? "yes" : "no");
+    if (genjobs && (!get_sent || !set_ctx)) {
+      fprintf(stderr, "[probe] --genjobs: missing sentence/ctx export\n");
+      return 1;
+    }
   }
 
   RimeTraits traits = {};
@@ -131,6 +150,73 @@ int main(int argc, char** argv) {
               st.schema_name ? st.schema_name : "");
       if (api->free_status) api->free_status(&st);
     }
+  }
+
+  // --genjobs：stdin 行 wid\tctx\tcode → gen.tsv 行
+  // wid \t rank \t score \t lead \t lead_end \t (words空) \t text
+  if (genjobs) {
+    char jl[4096];
+    while (fgets(jl, sizeof(jl), stdin)) {
+      size_t n = strlen(jl);
+      while (n && (jl[n - 1] == '\n' || jl[n - 1] == '\r')) jl[--n] = 0;
+      if (n == 0)
+        continue;
+      char* t1 = strchr(jl, '\t');
+      if (!t1)
+        continue;
+      *t1 = 0;
+      char* t2 = strchr(t1 + 1, '\t');
+      if (!t2)
+        continue;
+      *t2 = 0;
+      const char* wid = jl;
+      const char* ctxs = t1 + 1;
+      const char* code = t2 + 1;
+      api->process_key(sid, 0xFF1B, 0);
+      set_ctx(sid, ctxs);
+      if (api->simulate_key_sequence)
+        api->simulate_key_sequence(sid, code);
+      else
+        for (const char* p = code; *p; ++p)
+          api->process_key(sid, (int)(unsigned char)*p, 0);
+      int rank = 0;
+      bool seen_sent = false;
+      RimeCandidateListIterator it;
+      memset(&it, 0, sizeof(it));
+      if (api->candidate_list_begin(sid, &it)) {
+        int ci = 0;
+        while (api->candidate_list_next(&it)) {
+          char lb[256];
+          double w = 0.0;
+          int nw = 0, le = -1;
+          const bool ok = it.candidate.text &&
+                          get_sent(sid, ci, lb, sizeof(lb), &w, &nw, &le);
+          if (!ok) {
+            // 原生句在译文最前（kSentence 源先出）；首条非句即结束，
+            // 避免为每个窗扫到 500 条短语。
+            if (seen_sent)
+              break;
+            ci++;
+            continue;
+          }
+          seen_sent = true;
+          std::string tx = it.candidate.text;
+          for (char& ch : tx)
+            if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+          printf("%s\t%d\t%.6f\t%s\t%d\t\t%s\n", wid, rank + 1, w, lb, le,
+                 tx.c_str());
+          rank++;
+          ci++;
+          if (ci >= 500)
+            break;
+        }
+        api->candidate_list_end(&it);
+      }
+      fflush(stdout);
+    }
+    api->destroy_session(sid);
+    api->finalize();
+    return 0;
   }
 
   char line[512];
@@ -272,8 +358,27 @@ int main(int argc, char** argv) {
           cls_out.push_back('?');
         }
       }
-      printf("Q\t%s\t%.2f\t%.2f\t%.2f\t%d\t%s\t%s\n", line, t1 - t0, t10 - t0,
-             t2 - t0, count, out.c_str(), cls_out.c_str());
+      std::string sent_out;
+      for (int i = 0; i < count; ++i) {
+        if (!sent_out.empty())
+          sent_out.push_back('\x1f');
+        if (get_sent) {
+          char lb[256];
+          double w = 0.0;
+          int nw = 0;
+          int le = -1;
+          if (get_sent(sid, i, lb, sizeof(lb), &w, &nw, &le)) {
+            char buf[400];
+            snprintf(buf, sizeof(buf), "%s/%.6f/%d/%d", lb, w, nw, le);
+            sent_out += buf;
+          } else {
+            sent_out.push_back('-');
+          }
+        }
+      }
+      printf("Q\t%s\t%.2f\t%.2f\t%.2f\t%d\t%s\t%s\t%s\n", line, t1 - t0,
+             t10 - t0, t2 - t0, count, out.c_str(), cls_out.c_str(),
+             sent_out.c_str());
     } else {
       printf("Q\t%s\t%.2f\t%.2f\t%.2f\t%d\t%s\n", line, t1 - t0, t10 - t0,
              t2 - t0, count, out.c_str());

@@ -571,6 +571,18 @@ RIME_API Bool RimeGetCandidateCls(RimeSessionId session_id, int index,
                                   char* type_buf, size_t type_buf_size,
                                   int* start, int* end, int* comp);
 
+//! 调试（Phase 2 数据构建）：把 text 写成会话 commit_history 最新一条，
+//! 供原生组句 GetPrecedingText 使用（headless 组句生成器按窗注入上文）。
+RIME_API void RimeSetPrecedingText(RimeSessionId session_id, const char* text);
+
+//! 原生组句调试（Phase 2）：第 index 条候选若为 sentence，返回首词文本
+//! （lead_buf，NUL 终止）、句权重（weight，log 域）、词数（words）与首词在
+//! 输入码中的结束位置（lead_end；失败 -1）。实现见 llm_filter.cc。
+RIME_API Bool RimeGetCandidateSentenceInfo(RimeSessionId session_id, int index,
+                                           char* lead_buf, size_t lead_buf_size,
+                                           double* weight, int* words,
+                                           int* lead_end);
+
 //! 执行挂起的前缀确认（2026-11-27 方案 a，用户定案）：server 收到"续打键"
 //! （小写字母）但尚未交给 rime 时调用——此刻 input 仍是上一键的原样，满足
 //! 挂起确认的"input 未变"前提。打字期间 server 被逐键评分占满，TSF 的
