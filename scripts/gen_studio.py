@@ -4,8 +4,8 @@
 用户定案（2026-11-16）："写在一个界面里，不要切换"——**无 Tab、无页切换**：
   左列 = 设置页（原 WeaselLLMSetup 布局逐行保留，620 设计宽，~592 高）
   右列 = 调试页（原 WeaselLLMDebug 数据栈逐行保留；坐标重排为纵向堆叠：
-         状态/信息/上文 → 网格 → 历史 → 事件 → 打字测试 → 页脚）
-客户区 1548×706 设计像素（用户 3120@200% 屏 = 1560 逻辑宽，恰好放下）。
+         状态/信息/上文 → 词 CE 网格 → 合并流 → 句子 CE 表 → 页脚）
+客户区 1548×782 设计像素（用户 3120@200% 屏 = 1560 逻辑宽，恰好放下）。
 
 从 weasel/WeaselLLMSetup/WeaselLLMSetup.cpp 与 weasel/WeaselLLMDebug/
 WeaselLLMDebug.cpp 机械拼装生成，两个源文件保持不动；可重复运行。
@@ -18,7 +18,7 @@ WeaselLLMDebug.cpp 机械拼装生成，两个源文件保持不动；可重复�
           删本文件 g_hwnd 重复声明与 ts() 定义 / make_ui→dbg_make_ui /
           12 处坐标重排（右列原点 644，宽 896，历史/事件移到网格下方）
   壳层：  合并消息处理（Enter 默认按钮 = 原设置页口径『保存并生效』；
-          打字测试框 ES_WANTRETURN 框内回车换行不触发）
+          右列两个表均为只读 ListView，不参与默认按钮）
 """
 import re
 import sys
@@ -66,14 +66,14 @@ HEADER = r'''// WeaselLLMStudio.cpp — LLM 设置+调试 二合一窗口（2026
 //   右列【调试】= WeaselLLMDebug.cpp 原协议栈/数据模型逐行保留，坐标重排
 //              为纵向堆叠（网格 6 列宽度不动，2026-11-21 修正分列删除）：状态行+暂停/置顶/清空 →
 //              信息行 → 上文行 → 候选网格(250 高) → 合并流(188：推理项 ◆
-//              可点开详情 + 灰字日志行，两块合一 2026-11-17) → 打字测试框
-//              → 页脚。符号改名避开设置页同名：
+//              可点开详情 + 灰字日志行，两块合一 2026-11-17) → 句子 CE 表
+//              (180：2026-11-30 独立三列区) → 页脚。符号改名避开设置页同名：
 //              IDC_STATUS→IDC_DSTATUS、set_status→dbg_status、g_font*→
 //              d_font*、TIMER_DRAIN→DBG_TIMER_ID=5（原 1 与下载定时器
 //              DL_TIMER_ID 冲突）；
 //   壳层     = 两窗口消息处理并集。Enter 默认按钮沿用原设置页口径 =
-//              『保存并生效』（打字测试框 ES_WANTRETURN，框内回车换行不触发）。
-// 布局：客户区 1548×706 设计像素（用户 3120@200% 屏 = 1560 逻辑宽，恰好
+//              『保存并生效』（右列两个表均为只读 ListView，不参与）。
+// 布局：客户区 1548×782 设计像素（用户 3120@200% 屏 = 1560 逻辑宽，恰好
 // 放下；100% 屏 1548px < 1920）。左列 8..628，右列 644..1540。
 // 构建：scripts\build_llm_studio.bat（cl 直编，模式同 build_llm_setup.bat）。
 // 核对钩子：WEASEL_LLM_STUDIO_DPI（强制按指定 DPI 排版；依次回退
@@ -126,9 +126,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       dbg_make_ui();                  // 右列调试页
       scan_schemas();        // 填方案下拉（默认选第一个）
       load_schema_params();  // 读该方案的 llm_rerank 节 → 界面
-      // 客户区 1548×706（右列调试内容底 = 页脚 672+16；极端字体下取设置页
-      // 内容高与 706 的大者，避免左列底部被裁）
-      int ch = ts(706);
+      // 客户区 1548×782（右列调试内容底 = 页脚 758+16；极端字体下取设置页
+      // 内容高与 782 的大者，避免左列底部被裁）
+      int ch = ts(782);
       if (g_ui_height + ts(16) > ch) ch = g_ui_height + ts(16);
       RECT cr = {0, 0, ts(1548), ch};
       AdjustWindowRect(&cr, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE);
@@ -241,6 +241,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       NMHDR *nm = (NMHDR *)lp;
       if (nm->idFrom == IDC_GRID && nm->code == NM_CUSTOMDRAW)
         return on_grid_customdraw((NMLVCUSTOMDRAW *)lp);
+      // 句子 CE 表：sel 行绿色（原 WeaselLLMDebug WM_NOTIFY 同款，2026-11-30）
+      if (nm->idFrom == IDC_SENT && nm->code == NM_CUSTOMDRAW)
+        return on_sent_customdraw((NMLVCUSTOMDRAW *)lp);
       // CE 子项自 2026-11-11 起**常显**（原点击展开已删：NM_CLICK 的
       // iSubItem 在 report 视图里恒为 0，需 LVM_SUBITEMHITTEST 才准）。
       break;
@@ -288,8 +291,8 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     // 自绘按钮与 BS_DEFPUSHBUTTON 抢同一个样式位（BS_TYPEMASK 低 4 位）→ 缺省
     // 按钮标记丢失，回车就没有落点。这里手动回答"IsDialogMessage 的默认按钮是
-    // 谁"，回车仍然 = 『保存并生效』（原设置页 2026-10-01 口径；打字测试框是
-    // ES_WANTRETURN 多行框，框内回车换行本就不走默认按钮）。
+    // 谁"，回车仍然 = 『保存并生效』（原设置页 2026-10-01 口径；右列两个表
+    // 都是只读 ListView，不参与）。
     case DM_GETDEFID:
       return MAKELRESULT(IDC_SAVE, DC_HASDEFID);
     case DM_SETDEFID:
@@ -371,7 +374,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   HWND h = CreateWindowExW(WS_EX_APPWINDOW, L"WeaselLLMStudio",
                            L"LLM 设置与调试 — 小狼毫",
                            WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
-                           CW_USEDEFAULT, CW_USEDEFAULT, ts(1548), ts(740),
+                           CW_USEDEFAULT, CW_USEDEFAULT, ts(1548), ts(816),
                            NULL, NULL, inst, NULL);
   ShowWindow(h, show);
   UpdateWindow(h);
@@ -455,8 +458,8 @@ def transform_debug(txt: str) -> str:
     # make_ui → dbg_make_ui（mk_ctx 定义之后紧跟，锚点唯一）
     txt = must_sub(txt, "}\n\nstatic void make_ui() {",
                    "}\n\nstatic void dbg_make_ui() {", 1)
-    # —— 12 处坐标重排：右列原点 644，内容宽 896（652..1540），历史/事件
-    #    移到网格下方纵向堆叠；网格 6 列宽度不动（GDI 实测值，见原注释）——
+    # —— 坐标重排：右列原点 644，内容宽 896（652..1540），合并流/句子 CE 表
+    #    纵向堆叠；网格 6 列宽度不动（GDI 实测值，见原注释）——
     coords = [
         # 状态行（右侧让位给三按钮：1356 起排）
         ("SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 8, 8, 700, 22,",
@@ -478,16 +481,20 @@ def transform_debug(txt: str) -> str:
         ("8, 104, 1078, 250, IDC_GRID,", "652, 104, 888, 250, IDC_GRID,", 1),
         # 合并流（2026-11-17：原历史列 + 事件栏合一，网格下方通栏）
         ("8, 360, 1078, 188, IDC_STREAM,", "652, 360, 888, 188, IDC_STREAM,", 1),
-        # 打字测试标签 + 输入框
-        ("SS_LEFT, 8, 552, 460, 16, IDC_TYPELBL,",
-         "SS_LEFT, 652, 552, 460, 16, IDC_TYPELBL,", 1),
-        ("8, 572, 1078, 64, IDC_TYPE,", "652, 572, 888, 64, IDC_TYPE,", 1),
+        # 句子 CE 标签 + 表（2026-11-30：独立三列区，替代原打字测试区）
+        ("8, 552, 700, 16, IDC_SENTLBL,", "652, 552, 888, 16, IDC_SENTLBL,", 1),
+        ("8, 570, 1078, 180, IDC_SENT,", "652, 570, 888, 180, IDC_SENT,", 1),
         # 页脚（数据源灰注）
-        ("SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 8, 644, 1078, 16, IDC_FOOT,",
-         "SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 652, 644, 888, 16, IDC_FOOT,", 1),
+        ("SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 8, 758, 1078, 16, IDC_FOOT,",
+         "SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 652, 758, 888, 16, IDC_FOOT,", 1),
     ]
     for old, new, n in coords:
         txt = must_sub(txt, old, new, n)
+    # 句子 CE 表列宽：调试窗 1078 宽的原值（560/110/396=1066）在 Studio 右列
+    # 888 里会出横向滚动条 → 等比压到 886（组句 446 / 总 CE 110 / 求和式 330）
+    txt = must_sub(txt,
+                   '{L"组句", 560}, {L"总 CE", 110}, {L"CE 求和式", 396}',
+                   '{L"组句", 446}, {L"总 CE", 110}, {L"CE 求和式", 330}', 1)
     print(f"  debug: {len(coords)} 处坐标重排完成")
     return txt
 

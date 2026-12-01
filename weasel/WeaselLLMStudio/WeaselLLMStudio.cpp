@@ -10,14 +10,14 @@
 //   右列【调试】= WeaselLLMDebug.cpp 原协议栈/数据模型逐行保留，坐标重排
 //              为纵向堆叠（网格 6 列宽度不动，2026-11-21 修正分列删除）：状态行+暂停/置顶/清空 →
 //              信息行 → 上文行 → 候选网格(250 高) → 合并流(188：推理项 ◆
-//              可点开详情 + 灰字日志行，两块合一 2026-11-17) → 打字测试框
-//              → 页脚。符号改名避开设置页同名：
+//              可点开详情 + 灰字日志行，两块合一 2026-11-17) → 句子 CE 表
+//              (180：2026-11-30 独立三列区) → 页脚。符号改名避开设置页同名：
 //              IDC_STATUS→IDC_DSTATUS、set_status→dbg_status、g_font*→
 //              d_font*、TIMER_DRAIN→DBG_TIMER_ID=5（原 1 与下载定时器
 //              DL_TIMER_ID 冲突）；
 //   壳层     = 两窗口消息处理并集。Enter 默认按钮沿用原设置页口径 =
-//              『保存并生效』（打字测试框 ES_WANTRETURN，框内回车换行不触发）。
-// 布局：客户区 1548×706 设计像素（用户 3120@200% 屏 = 1560 逻辑宽，恰好
+//              『保存并生效』（右列两个表均为只读 ListView，不参与）。
+// 布局：客户区 1548×782 设计像素（用户 3120@200% 屏 = 1560 逻辑宽，恰好
 // 放下；100% 屏 1548px < 1920）。左列 8..628，右列 644..1540。
 // 构建：scripts\build_llm_studio.bat（cl 直编，模式同 build_llm_setup.bat）。
 // 核对钩子：WEASEL_LLM_STUDIO_DPI（强制按指定 DPI 排版；依次回退
@@ -2969,8 +2969,8 @@ static void close_with_confirm(HWND h) {
 #define IDC_STREAM 2008  // 合并流：推理项 + 日志（2026-11-17 定案——原 IDC_HIST/
                          // IDC_EVT 两块合一；◆ 行可点开详情、灰字日志行不可点开）
 #define IDC_FOOT   2010
-#define IDC_TYPE   2011  // 打字测试框（在此输入即走本机 IME，2026-11-16）
-#define IDC_TYPELBL 2012
+#define IDC_SENT   2013  // 句子 CE 表（2026-11-30：独立区域三列）
+#define IDC_SENTLBL 2014 // 句子 CE 区标题
 #define DBG_TIMER_ID 5
 static const wchar_t *kPipeName = L"\\\\.\\pipe\\rime_llm_live";
 
@@ -3009,9 +3009,15 @@ struct Row {
   std::wstring seg;            // v7: token 边界段显（cm/ak；空=显示原词）
   bool win0 = false;  // 尾窗透传（灰字）
 };
+// 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / 总 CE / 逐 token CE
+struct SentRow {
+  std::wstring seg, sum, csv;
+  bool sel = false;   // 当前显示置顶的组句
+};
 struct Inv {
   std::wstring t, input, cache, src, ctx, tick, ms, ready, prep, ctxused;
   std::vector<Row> rows;
+  std::vector<SentRow> sent;
   int seq = 0;   // 推理序号：合并流行经它关联回本调用（2026-11-17）
 };
 static std::deque<Inv> g_invs;          // 最近 50 次调用（新的在尾）
@@ -3115,7 +3121,7 @@ static void reader_thread() {
 // ---- UI 状态 ----
 static HFONT d_font = NULL, d_font_bold = NULL, d_font_hint = NULL,
               d_font_mono = NULL;
-static HWND h_status, h_info, h_ctx, h_grid, h_stream, h_foot;
+static HWND h_status, h_info, h_ctx, h_grid, h_stream, h_sent, h_foot;
 static bool g_suppress_sel = false;  // 程序化拨高亮时抑制 LBN_SELCHANGE 逻辑
 static bool g_ctx_is_rich = false;  // 上文行 = RichEdit（false = 退回 STATIC，不灰显）
 
@@ -3308,6 +3314,61 @@ static void fill_grid(const Inv &inv) {
   }
 }
 
+// 句子 CE 求和式（协议 v8 T 行）：逐 token 原始 CE（1 位小数）连加 = 总和
+static std::wstring ce_sum_expr(const SentRow &r) {
+  double sum;
+  if (!num_of(r.sum, sum)) return L"—";
+  std::wstring t;
+  size_t b = 0;
+  bool any = false;
+  while (b <= r.csv.size()) {
+    size_t p = r.csv.find(L',', b);
+    std::wstring tok = r.csv.substr(
+        b, p == std::wstring::npos ? std::wstring::npos : p - b);
+    double v;
+    if (num_of(tok, v)) {
+      if (any) t += L" + ";
+      t += f1(v);
+      any = true;
+    }
+    if (p == std::wstring::npos) break;
+    b = p + 1;
+  }
+  if (!any) return f1(sum);
+  return t + L" = " + f1(sum);
+}
+
+// 句子 CE 表（2026-11-30 用户定案：与词 CE 分开，只有三列；sel=1 加 ▶）
+static void fill_sent(const Inv &inv) {
+  ListView_DeleteAllItems(h_sent);
+  if (inv.sent.empty()) {
+    LVITEMW it = {};
+    it.mask = LVIF_TEXT;
+    it.iItem = 0;
+    it.pszText = (LPWSTR)L"（本窗无句子 CE）";
+    int at = ListView_InsertItem(h_sent, &it);
+    ListView_SetItemText(h_sent, at, 1, (LPWSTR)L"—");
+    ListView_SetItemText(h_sent, at, 2, (LPWSTR)L"—");
+    return;
+  }
+  int i = 0;
+  for (auto &s : inv.sent) {
+    std::wstring seg = s.sel ? (L"▶ " + s.seg) : s.seg;
+    double sum;
+    std::wstring sum_txt = num_of(s.sum, sum) ? f1(sum) : L"—";
+    std::wstring expr = ce_sum_expr(s);
+    LVITEMW it = {};
+    it.mask = LVIF_TEXT | LVIF_PARAM;
+    it.iItem = i;
+    it.pszText = (LPWSTR)seg.c_str();
+    it.lParam = (LPARAM)(s.sel ? 1 : 0);
+    int at = ListView_InsertItem(h_sent, &it);
+    ListView_SetItemText(h_sent, at, 1, (LPWSTR)sum_txt.c_str());
+    ListView_SetItemText(h_sent, at, 2, (LPWSTR)expr.c_str());
+    i++;
+  }
+}
+
 // 上文行灰显（协议 v4 ctx_used）：'上文：' 头 + 未用前缀灰（RGB 150）+
 // 推理用尾部正常色；used 空/找不到/非 RichEdit → 全文正常色
 static void ctx_render(const std::wstring &ctx, const std::wstring &used) {
@@ -3337,6 +3398,7 @@ static void update_current() {
     SetWindowTextW(h_info, L"—");
     SetWindowTextW(h_ctx, L"上文：—");
     ListView_DeleteAllItems(h_grid);
+    ListView_DeleteAllItems(h_sent);
     return;
   }
   const Inv &inv = g_invs[g_view];
@@ -3350,6 +3412,7 @@ static void update_current() {
   SetWindowTextW(h_info, line);
   ctx_render(inv.ctx, inv.ctxused);
   fill_grid(inv);
+  fill_sent(inv);
 }
 
 // ── 合并流（2026-11-17：历史+事件两块合一）────────────────────────────
@@ -3524,6 +3587,17 @@ static void handle_line(const std::string &line) {
     }
     return;
   }
+  if (f[0] == "T" && f.size() >= 5 && !g_invs.empty()) {
+    // 协议 v8（2026-11-30）：句子 CE 行——挂在当前窗（最后一条 L）
+    SentRow s;
+    s.seg = u8w(f[3]);
+    s.sum = u8w(f[4]);
+    if (f.size() > 5) s.csv = u8w(f[5]);
+    s.sel = (f.size() > 6 && f[6] == "1");
+    g_invs.back().sent.push_back(std::move(s));
+    if (!g_paused && g_view == (int)g_invs.size() - 1) update_current();
+    return;
+  }
   wchar_t tmp[512];
   if (f[0] == "S" && f.size() >= 3) {
     // 无上文（2026-11-24）：freq_only 不是"跳过"——本窗照常融合/前缀确认，
@@ -3660,22 +3734,35 @@ static void dbg_make_ui() {
                         LBS_HASSTRINGS,
                     652, 360, 888, 188, IDC_STREAM, d_font);
   SendMessageW(h_stream, LB_SETITEMHEIGHT, 0, (LPARAM)ts(18));
-  // 打字测试框（2026-11-16 用户定案）：在此输入即走本机 IME——组词/候选/
-  // 上屏全程在本窗口内完成，逐候选数据实时刷新，免切窗口测试。
-  // 标准多行 EDIT，TSF 对其自动生效（同记事本）；合并流下方。
-  mk_ctl(L"STATIC", L"打字测试（在此输入即走本机 IME，逐候选数据实时刷新）",
-         SS_LEFT, 652, 552, 460, 16, IDC_TYPELBL, d_font_hint);
-  mk_ctl(L"EDIT", L"",
-         WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_LEFT | ES_MULTILINE |
-             ES_AUTOVSCROLL | ES_WANTRETURN,
-         652, 572, 888, 64, IDC_TYPE, d_font);
+  // 句子 CE 区（2026-11-30 用户定案）：与词 CE 分开独立显示，只有三列——
+  // Ngram 组句（token 段显，'/' 分隔，同词列口径）/ 总 CE / CE 求和式。
+  // 数据 = 协议 v8 T 行；打字测试框已按用户定案取消。
+  mk_ctl(L"STATIC", L"句子 CE（Ngram 组句 · 总 CE · CE 求和式）", SS_LEFT,
+         652, 552, 888, 16, IDC_SENTLBL, d_font_hint);
+  h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
+                                      LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
+                  652, 570, 888, 180, IDC_SENT, d_font_mono);
+  ListView_SetExtendedListViewStyle(
+      h_sent, LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
+  {
+    struct { const wchar_t *t; int w; } scols[] = {
+        {L"组句", 446}, {L"总 CE", 110}, {L"CE 求和式", 330}};
+    LVCOLUMNW scol = {};
+    scol.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+    for (int i = 0; i < (int)(sizeof(scols) / sizeof(scols[0])); i++) {
+      scol.pszText = (LPWSTR)scols[i].t;
+      scol.cx = ts(scols[i].w);
+      scol.iSubItem = i;
+      ListView_InsertColumn(h_sent, i, &scol);
+    }
+  }
   // 公式行/列义行已删（2026-11-11 用户定案：计算过程直接写在分数格里，
   // 无需再对照底部公式）；只剩数据源一行灰注
   h_foot = mk_ctl(L"STATIC",
                   L"数据源 \\\\.\\pipe\\rime_llm_live · 开关 = 方案 "
                   L"llm_rerank/debug_fusion（改后重新部署）· 预解 = 上文 KV 预解码"
                   L"命中",
-                  SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 652, 644, 888, 16, IDC_FOOT,
+                  SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 652, 758, 888, 16, IDC_FOOT,
                   d_font_hint);
 }
 
@@ -3687,6 +3774,19 @@ static LRESULT on_grid_customdraw(NMLVCUSTOMDRAW *cd) {
     case CDDS_ITEMPREPAINT:
       if (cd->nmcd.lItemlParam)
         cd->clrText = RGB(150, 150, 150);
+      return CDRF_DODEFAULT;
+  }
+  return CDRF_DODEFAULT;
+}
+
+// 句子 CE 行：sel=1（当前显示置顶的组句）绿色（2026-11-30）
+static LRESULT on_sent_customdraw(NMLVCUSTOMDRAW *cd) {
+  switch (cd->nmcd.dwDrawStage) {
+    case CDDS_PREPAINT:
+      return CDRF_NOTIFYITEMDRAW;
+    case CDDS_ITEMPREPAINT:
+      if (cd->nmcd.lItemlParam)
+        cd->clrText = RGB(0, 128, 0);
       return CDRF_DODEFAULT;
   }
   return CDRF_DODEFAULT;
@@ -3706,9 +3806,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       dbg_make_ui();                  // 右列调试页
       scan_schemas();        // 填方案下拉（默认选第一个）
       load_schema_params();  // 读该方案的 llm_rerank 节 → 界面
-      // 客户区 1548×706（右列调试内容底 = 页脚 672+16；极端字体下取设置页
-      // 内容高与 706 的大者，避免左列底部被裁）
-      int ch = ts(706);
+      // 客户区 1548×782（右列调试内容底 = 页脚 758+16；极端字体下取设置页
+      // 内容高与 782 的大者，避免左列底部被裁）
+      int ch = ts(782);
       if (g_ui_height + ts(16) > ch) ch = g_ui_height + ts(16);
       RECT cr = {0, 0, ts(1548), ch};
       AdjustWindowRect(&cr, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE);
@@ -3821,6 +3921,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       NMHDR *nm = (NMHDR *)lp;
       if (nm->idFrom == IDC_GRID && nm->code == NM_CUSTOMDRAW)
         return on_grid_customdraw((NMLVCUSTOMDRAW *)lp);
+      // 句子 CE 表：sel 行绿色（原 WeaselLLMDebug WM_NOTIFY 同款，2026-11-30）
+      if (nm->idFrom == IDC_SENT && nm->code == NM_CUSTOMDRAW)
+        return on_sent_customdraw((NMLVCUSTOMDRAW *)lp);
       // CE 子项自 2026-11-11 起**常显**（原点击展开已删：NM_CLICK 的
       // iSubItem 在 report 视图里恒为 0，需 LVM_SUBITEMHITTEST 才准）。
       break;
@@ -3868,8 +3971,8 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     // 自绘按钮与 BS_DEFPUSHBUTTON 抢同一个样式位（BS_TYPEMASK 低 4 位）→ 缺省
     // 按钮标记丢失，回车就没有落点。这里手动回答"IsDialogMessage 的默认按钮是
-    // 谁"，回车仍然 = 『保存并生效』（原设置页 2026-10-01 口径；打字测试框是
-    // ES_WANTRETURN 多行框，框内回车换行本就不走默认按钮）。
+    // 谁"，回车仍然 = 『保存并生效』（原设置页 2026-10-01 口径；右列两个表
+    // 都是只读 ListView，不参与）。
     case DM_GETDEFID:
       return MAKELRESULT(IDC_SAVE, DC_HASDEFID);
     case DM_SETDEFID:
@@ -3951,7 +4054,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   HWND h = CreateWindowExW(WS_EX_APPWINDOW, L"WeaselLLMStudio",
                            L"LLM 设置与调试 — 小狼毫",
                            WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
-                           CW_USEDEFAULT, CW_USEDEFAULT, ts(1548), ts(740),
+                           CW_USEDEFAULT, CW_USEDEFAULT, ts(1548), ts(816),
                            NULL, NULL, inst, NULL);
   ShowWindow(h, show);
   UpdateWindow(h);
