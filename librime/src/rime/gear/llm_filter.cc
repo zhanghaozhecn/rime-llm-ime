@@ -4824,8 +4824,8 @@ static std::string async_fingerprint(const std::string &ctx_norm,
       fp += ps[i];
     }
   }
-  // 句子 CE 清单（2026-11-30）：组句满覆盖 top-5 文本参与 sum_ce，与候选集
-  // 同快照（排序后拼，指纹顺序无关）
+  // 句子 CE 清单（2026-11-30；2026-12-01 固定 top-3）：组句满覆盖文本参与
+  // sum_ce，与候选集同快照（排序后拼，指纹顺序无关）
   if (!sent.empty()) {
     fp.push_back('\x1a');
     std::vector<std::string> ss = sent;
@@ -5630,12 +5630,13 @@ void LlmRerankTranslation::Collect() {
         // 窗口评分口径 = 3-token（2026-11-24 统一窗口后恒为 3-token：
         // 等长词与子词同池比较，必须同口径；组句不再参与评分——phrase-only
         // 定案，组句只提供文本与"自信前缀"概率）。
-        // 句子 CE（2026-11-30，分支 B）：满覆盖组句 top-5 与词级同任务评。
+        // 句子 CE（2026-11-30，分支 B）：满覆盖组句与词级同任务评。
         std::vector<std::string> sent_src;
         if (sent_ce_on) {
-          // 长码降级 top-3（2026-11-30 用户定案：16+ 码 5 句 p50 ≈82ms，
-          // top-3 ≈52ms、整键 ≈110ms，守住句子模式 150ms 等待预算）。
-          const size_t cap = (input_.size() >= 16) ? 3 : 5;
+          // 固定 top-3（2026-12-01 用户定案）：4 音节以下不启动 ngram 组句
+          // （min_syllables=5），旧「短码 5 句」的触发窗口极短；且 3 句实测
+          // 也可能 ~80ms，叠上词级 CE 偶发卡顿。统一 3 句，守住 150ms 预算。
+          const size_t cap = 3;
           for (size_t gi = 0; gi < gen_fulls.size() && gi < cap; gi++)
             sent_src.push_back(gen_fulls[gi].text);
         }

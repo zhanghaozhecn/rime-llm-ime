@@ -76,7 +76,7 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDC_STREAM 2008  // 合并流：推理项 + 日志（2026-11-17 定案——原 IDC_HIST/
                          // IDC_EVT 两块合一；◆ 行可点开详情、灰字日志行不可点开）
 #define IDC_FOOT   2010
-#define IDC_SENT   2013  // 句子 CE 表（2026-11-30：独立区域三列）
+#define IDC_SENT   2013  // 句子 CE 表（2026-11-30：独立区域；2026-12-01 两列）
 #define IDC_SENTLBL 2014 // 句子 CE 区标题
 #define TIMER_DRAIN 1
 
@@ -135,7 +135,7 @@ struct Row {
   std::wstring seg;            // v7: token 边界段显（cm/ak；空=显示原词）
   bool win0 = false;  // 尾窗透传（灰字）
 };
-// 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / 总 CE / 逐 token CE
+// 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / CE（总 CE = 逐 token 求和）
 struct SentRow {
   std::wstring seg, sum, csv;
   bool sel = false;   // 当前显示置顶的组句
@@ -441,7 +441,7 @@ static void fill_grid(const Inv &inv) {
   }
 }
 
-// 句子 CE 求和式（协议 v8 T 行）：逐 token 原始 CE（1 位小数）连加 = 总和
+// 句子 CE 列内容（协议 v8 T 行）：总 CE = 逐 token 原始 CE（1 位小数）连加
 static std::wstring ce_sum_expr(const SentRow &r) {
   double sum;
   if (!num_of(r.sum, sum)) return L"—";
@@ -462,10 +462,11 @@ static std::wstring ce_sum_expr(const SentRow &r) {
     b = p + 1;
   }
   if (!any) return f1(sum);
-  return t + L" = " + f1(sum);
+  return f1(sum) + L" = " + t;
 }
 
-// 句子 CE 表（2026-11-30 用户定案：与词 CE 分开，只有三列；sel=1 加 ▶）
+// 句子 CE 表（2026-11-30 用户定案：与词 CE 分开；2026-12-01 合并为两列，
+// CE 列内容 = 总 CE = 求和式；sel=1 加 ▶）
 static void fill_sent(const Inv &inv) {
   ListView_DeleteAllItems(h_sent);
   if (inv.sent.empty()) {
@@ -475,14 +476,11 @@ static void fill_sent(const Inv &inv) {
     it.pszText = (LPWSTR)L"（本窗无句子 CE）";
     int at = ListView_InsertItem(h_sent, &it);
     ListView_SetItemText(h_sent, at, 1, (LPWSTR)L"—");
-    ListView_SetItemText(h_sent, at, 2, (LPWSTR)L"—");
     return;
   }
   int i = 0;
   for (auto &s : inv.sent) {
     std::wstring seg = s.sel ? (L"▶ " + s.seg) : s.seg;
-    double sum;
-    std::wstring sum_txt = num_of(s.sum, sum) ? f1(sum) : L"—";
     std::wstring expr = ce_sum_expr(s);
     LVITEMW it = {};
     it.mask = LVIF_TEXT | LVIF_PARAM;
@@ -490,8 +488,7 @@ static void fill_sent(const Inv &inv) {
     it.pszText = (LPWSTR)seg.c_str();
     it.lParam = (LPARAM)(s.sel ? 1 : 0);
     int at = ListView_InsertItem(h_sent, &it);
-    ListView_SetItemText(h_sent, at, 1, (LPWSTR)sum_txt.c_str());
-    ListView_SetItemText(h_sent, at, 2, (LPWSTR)expr.c_str());
+    ListView_SetItemText(h_sent, at, 1, (LPWSTR)expr.c_str());
     i++;
   }
 }
@@ -861,10 +858,10 @@ static void make_ui() {
                         LBS_HASSTRINGS,
                     8, 360, 1078, 188, IDC_STREAM, g_font);
   SendMessageW(h_stream, LB_SETITEMHEIGHT, 0, (LPARAM)ts(18));
-  // 句子 CE 区（2026-11-30 用户定案）：与词 CE 分开独立显示，只有三列——
-  // Ngram 组句（token 段显，'/' 分隔，同词列口径）/ 总 CE / CE 求和式。
+  // 句子 CE 区（2026-11-30 用户定案）：与词 CE 分开独立显示；2026-12-01
+  // 合并为两列——Ngram 组句 / CE（内容 = 总 CE = 逐 token 求和式）。
   // 数据 = 协议 v8 T 行；打字测试框已按用户定案取消。
-  mk_ctl(L"STATIC", L"句子 CE（Ngram 组句 · 总 CE · CE 求和式）", SS_LEFT,
+  mk_ctl(L"STATIC", L"句子 CE（Ngram 组句 · CE：总 CE = 求和式）", SS_LEFT,
          8, 552, 700, 16, IDC_SENTLBL, g_font_hint);
   h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
                                       LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
@@ -873,7 +870,7 @@ static void make_ui() {
       h_sent, LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
   {
     struct { const wchar_t *t; int w; } scols[] = {
-        {L"组句", 560}, {L"总 CE", 110}, {L"CE 求和式", 396}};
+        {L"组句", 560}, {L"CE", 506}};
     LVCOLUMNW scol = {};
     scol.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
     for (int i = 0; i < (int)(sizeof(scols) / sizeof(scols[0])); i++) {
