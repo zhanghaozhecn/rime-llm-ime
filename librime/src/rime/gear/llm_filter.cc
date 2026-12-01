@@ -3678,52 +3678,85 @@ struct SyllLookup {
   }
 };
 
+// 音节切片类型：0 = 全拼（syllabary 命中）、1 = 简拼边、-1 = 非法。
+// 简拼边口径与 llm_ngram 的 BuildForms 形式表一致：音节首字母 1 字母，
+// 或 zh / ch / sh 两字母。**必须支持简拼边**——2026-12-01 用户报障：
+// 其它设备上简拼声母在组合区黏在一起（`wm` 没按 `w m` 分隔，候选却对）。
+// 根因：旧 DP 只认 syllabary 里的**全拼**拼写，简拼词（我们=wm、具体=jt）
+// 切不开 → 退回「只切词边界」→ 整词的声母连写。旧行为只在音节集合恰好
+// 含缩写拼写的机器上碰巧正确，跨设备不一致。
+static int syll_slice_kind(const std::string &s, const SyllLookup &syl) {
+  if (syl.has(s))
+    return 0;
+  if (s.size() == 1) {
+    const char c = s[0];
+    return (c >= 'a' && c <= 'z') ? 1 : -1;
+  }
+  if (s.size() == 2 && s[1] == 'h' &&
+      (s[0] == 'z' || s[0] == 'c' || s[0] == 's'))
+    return 1;
+  return -1;
+}
+
 // 单段码的音节切分：exact_n > 0 = 期望音节数（消歧），0 = 不限定。
 // 输出各音节字节长度；false = 切不开。
+// 代价 = 简拼边数（全拼优先）：`xian` 2 字读作 xi+an 而不是 xia+n
+//（后者含 1 条简拼边），`wm` 2 字只能切成 w+m。
 static bool ngram_syll_dp(const std::string &code, const SyllLookup &syl,
                           int exact_n, std::vector<size_t> *lens) {
   const size_t m = code.size();
   if (m == 0)
     return false;
   const size_t kmax = exact_n > 0 ? (size_t)exact_n : m;
-  // ok[i][k] = code[i..m) 可切成 k 个音节
-  std::vector<std::vector<char>> ok(m + 1, std::vector<char>(kmax + 1, 0));
-  ok[m][0] = 1;
+  const int kInf = 1 << 20;
+  // cost[i][k] = code[i..m) 切成 k 个音节的简拼边数（kInf = 不可行）
+  std::vector<std::vector<int>> cost(m + 1,
+                                     std::vector<int>(kmax + 1, kInf));
+  cost[m][0] = 0;
   for (size_t i = m; i-- > 0;) {
-    for (size_t j = i + 1; j <= m; j++) {
-      if (!syl.has(code.substr(i, j - i)))
+    for (size_t j = i + 1; j <= m && j - i <= 6; j++) {
+      const int kind = syll_slice_kind(code.substr(i, j - i), syl);
+      if (kind < 0)
         continue;
       for (size_t k = 1; k <= kmax; k++)
-        if (ok[j][k - 1])
-          ok[i][k] = 1;
+        if (cost[j][k - 1] < kInf && cost[i][k] > cost[j][k - 1] + kind)
+          cost[i][k] = cost[j][k - 1] + kind;
     }
   }
   size_t want = 0;
+  int best = kInf;
   if (exact_n > 0) {
-    if (ok[0][(size_t)exact_n])
+    if (cost[0][(size_t)exact_n] < kInf) {
       want = (size_t)exact_n;
+      best = cost[0][(size_t)exact_n];
+    }
   } else {
     for (size_t k = 1; k <= kmax; k++)
-      if (ok[0][k]) {
+      if (cost[0][k] < best) {
+        best = cost[0][k];
         want = k;
-        break;
       }
   }
-  if (want == 0)
+  if (want == 0 || best >= kInf)
     return false;
-  // 回溯：同一音节数下取最长可行音节（常见读法优先；歧义已由 exact_n 消解）
+  // 回溯：同等代价下取最长可行音节（常见读法优先；歧义已由 exact_n 消解）
   lens->clear();
   size_t i = 0;
+  int acc = best;
   for (size_t k = want; k > 0; k--) {
     size_t pick = 0;
     for (size_t j = m; j > i; j--) {
-      if (!ok[j][k - 1] || !syl.has(code.substr(i, j - i)))
+      if (j - i > 6 || cost[j][k - 1] >= kInf)
+        continue;
+      const int kind = syll_slice_kind(code.substr(i, j - i), syl);
+      if (kind < 0 || cost[j][k - 1] + kind != acc)
         continue;
       pick = j;
       break;
     }
     if (pick == 0)
       return false;
+    acc -= syll_slice_kind(code.substr(i, pick - i), syl);
     lens->push_back(pick - i);
     i = pick;
   }
