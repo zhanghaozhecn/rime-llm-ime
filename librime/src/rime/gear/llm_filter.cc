@@ -113,24 +113,24 @@ static std::atomic<bool> g_loading{false};
 // 自定义位置用 llm_rerank model_path 显式指向。
 // 注意 Service.deployer().user_data_dir 在引擎启动后才就绪，故不能在
 // 静态初始化求值——g_model_path 留空，加载时懒取默认。
-// 默认模型 = MNN-Pocket-0.3B-Base Q8_0（2026-11-30 用户定案换装；生产
-// 2026-11-29 起已切 MNN-Pocket-0.3B，此处内置默认同步——wiki 60k 同窗
-// 96.635% vs 0.6B 96.817%（−0.18pp），延迟 60.2 vs 83.3ms、体积 387 vs 397MB）。
-// 该 GGUF 由本机自建（上游无官方量化），下载源 = 自建 ModelScope 仓。
-// 历史：2026-11-22 补齐内置默认（此前 C++ 默认仍指 0.5B instruct，无
-// model_path 的方案会加载不存在的文件 → failed to load model 死循环）；
-// 2026-11-19 前为 Qwen3-0.6B-Base-Q4_K_M，更早 Qwen2.5-0.5B / Qwen3.5-0.8B。
+// 默认模型 = Chime BI-12L Q4_K_M（2026-12-02 用户定案切换；质量与 0.3B/12L-Q8 打平、
+// 生产 CPU 延迟 55.8 vs 144.6ms（kv_unified / 6CE2+6CE3 / 14 线程）、
+// 体积 144.5 vs 387MB）。权重由 Chime 官方 MLX 4-bit 反量化后本机重建
+// Q4_K_M（Apache-2.0）。
 static std::string default_model_path() {
   try {
     return (Service::instance().deployer().user_data_dir /
-            "MNN-Pocket-0.3B-Base-Q8_0.gguf")
+            "chime12l-q4km.gguf")
         .string();
   } catch (...) {
-    return "MNN-Pocket-0.3B-Base-Q8_0.gguf";
+    return "chime12l-q4km.gguf";
   }
 }
 static std::string g_model_path;  // 空 = 未配置，load_model 时按默认兜底
 static std::string g_loaded_from; // 当前已加载模型来自的路径（变更检测）
+// 2026-12-02: 12L 词表（36,864 词级 piece）→ 贪心分词（见 tokenize）
+static bool g_tok_greedy = false;
+static std::unordered_map<std::string, llama_token> g_pieces;
 static bool g_enabled = false;  // CPU only; GPU build retired (not published)
 // 触发条件（2026-09-30 起）：编码串是否匹配 code_pattern，**全串匹配**，
 // 语义与引擎同 Rime 自身的 speller/auto_select_pattern（boost::regex_match）。
@@ -2894,6 +2894,17 @@ static void load_model_async() {
       return;
     }
     g_vocab = llama_model_get_vocab(g_model);
+    // 2026-12-02: 12L 词表（36,864 词级 piece）→ 贪心分词；其它模型走 SPM
+    g_tok_greedy = (llama_vocab_n_tokens(g_vocab) == 36864);
+    g_pieces.clear();
+    if (g_tok_greedy) {
+      const int vs = llama_vocab_n_tokens(g_vocab);
+      for (int i = 0; i < vs; i++) {
+        const char *t = llama_vocab_get_text(g_vocab, i);
+        if (t && *t) g_pieces.emplace(t, i);
+      }
+      log_msg("tokenizer: greedy pieces=%zu", g_pieces.size());
+    }
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = g_n_ctx;
@@ -2929,12 +2940,19 @@ static void load_model_async() {
 #endif
     {
       std::lock_guard<std::mutex> lock(g_mutex);
-      const char *warmup = "\n";
-      llama_token tokens[4];
-      int n_tokens = llama_tokenize(g_vocab, warmup, (int)strlen(warmup),
-                                    tokens, 4, true, true);
-      if (n_tokens > 0) {
-        llama_batch batch = llama_batch_get_one(tokens, n_tokens);
+      // 2026-12-02：12L 词表不能走 llama_tokenize（该 GGUF 的 tokenizer 元数据
+      // 是占位 "llama"，实测 llama_tokenize 直接崩 0xc0000005）；贪心模式用
+      // 「。」的真实 token id 预热，SPM 模式行为不变。
+      std::vector<llama_token> wt;
+      if (g_tok_greedy) {
+        wt = tokenize("。");
+      } else {
+        llama_token tokens[4];
+        int n_tokens = llama_tokenize(g_vocab, "\n", 1, tokens, 4, true, true);
+        if (n_tokens > 0) wt.assign(tokens, tokens + n_tokens);
+      }
+      if (!wt.empty()) {
+        llama_batch batch = llama_batch_get_one(wt.data(), (int)wt.size());
         llama_decode(g_ctx, batch);
       }
     }
@@ -2967,6 +2985,8 @@ static void unload_model() {
       g_model = nullptr;
     }
     g_vocab = nullptr;
+    g_tok_greedy = false;
+    g_pieces.clear();
     g_loaded.store(false);
     g_prep_ready = false;
     g_prep_ctx.clear();
@@ -3911,7 +3931,51 @@ static bool has_repeat_run(const std::string &s, size_t limit) {
 // ============================================================
 // tokenize
 // ============================================================
+// 2026-12-02: Chime 12L 词表（36,864 词级 piece）用贪心最长匹配（≤6 字、
+// 跳过空白、unk=1）；其它模型（MNN 64k 等）仍走 llama_tokenize。
+// 判据 = 词表大小 36,864（模型数据自决，不新增配置项/不改 GUI）。
+static std::vector<std::string> utf8_chars(const char *s) {
+  std::vector<std::string> out;
+  for (size_t i = 0; s[i];) {
+    unsigned char c = (unsigned char)s[i];
+    int n = 1;
+    if ((c & 0xE0) == 0xC0) n = 2;
+    else if ((c & 0xF0) == 0xE0) n = 3;
+    else if ((c & 0xF8) == 0xF0) n = 4;
+    if (i + n > strlen(s)) n = 1;
+    out.push_back(std::string(s + i, n));
+    i += n;
+  }
+  return out;
+}
+
+static std::vector<llama_token> greedy_tokenize(const char *text) {
+  std::vector<llama_token> ids;
+  std::vector<std::string> ch = utf8_chars(text);
+  size_t i = 0;
+  while (i < ch.size()) {
+    const std::string &c = ch[i];
+    if (c == " " || c == "\t" || c == "\n" || c == "\r") { i++; continue; }
+    size_t max_span = std::min<size_t>(6, ch.size() - i);
+    bool hit = false;
+    for (size_t span = max_span; span >= 1; span--) {
+      std::string piece;
+      for (size_t k = 0; k < span; k++) piece += ch[i + k];
+      auto it = g_pieces.find(piece);
+      if (it != g_pieces.end()) {
+        ids.push_back(it->second);
+        i += span;
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) { ids.push_back(1); i++; }  // Chime unk = 1
+  }
+  return ids;
+}
+
 static std::vector<llama_token> tokenize(const char *text) {
+  if (g_tok_greedy) return greedy_tokenize(text);
   std::vector<llama_token> toks(128);
   int n = llama_tokenize(g_vocab, text, (int)strlen(text), toks.data(),
                          (int)toks.size(), true, true);
@@ -5058,8 +5122,15 @@ static void async_worker_loop() {
         std::vector<int> nt;
         std::vector<std::vector<double>> stok;   // 逐 token 原始 CE（T 行）
         bool sok = false;
+        // 2026-12-02 用户定案：整句 CE **不使用上文**（无条件打分）；
+        // 词级候选窗仍用 ctx。BOS 单 token 作常数前缀，不走 ctx 锚。
+        std::vector<llama_token> sent_ctx;
+        {
+          llama_token bos = llama_vocab_bos(g_vocab);
+          sent_ctx.push_back(bos >= 0 ? bos : 0);
+        }
         try {
-          sok = score_full_batch(ctx_ids, sids, sums, nt, nullptr, 48, &stok);
+          sok = score_full_batch(sent_ctx, sids, sums, nt, nullptr, 48, &stok);
         } catch (...) {
           log_error("exception in async score_full_batch");
         }

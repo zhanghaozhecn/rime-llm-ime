@@ -150,8 +150,8 @@ static std::wstring default_model_path() {
   // 2026-10-01：改用 rime_user_dir()（注册表 RimeUserDir 优先），与运行期
   // 默认（deployer().user_data_dir）在便携部署下保持一致
   std::wstring dir = rime_user_dir();
-  if (!dir.empty()) return dir + L"\\MNN-Pocket-0.3B-Base-Q8_0.gguf";
-  return L"MNN-Pocket-0.3B-Base-Q8_0.gguf";
+  if (!dir.empty()) return dir + L"\\chime12l-q4km.gguf";
+  return L"chime12l-q4km.gguf";
 }
 
 static std::wstring shown_model() {
@@ -354,7 +354,7 @@ static std::vector<std::string> build_llm_section() {
   } else {
     sec.push_back("  # model_path: <绝对路径；默认 = " +
                   wide_to_utf8(rime_user_dir()) +
-                  "\\MNN-Pocket-0.3B-Base-Q8_0.gguf>");
+                  "\\chime12l-q4km.gguf>");
   }
   return sec;
 }
@@ -570,8 +570,8 @@ static const unsigned long long kModelMinBytes = 100ULL * 1024 * 1024;
 // A4（2026-11-21）：默认模型**精确体量** 386,751,840 B（实测）——下载转正与
 // "已存在跳过"判据从 ≥100MB 收紧为精确值，半截下载不再溜进生产；
 // 精确判据只约束默认模型名（自定义模型仍走 100MB 下限）
-static const unsigned long long kModelExpectedBytes = 386751840ULL;
-// MB 显示口径统一为十进制（与插件版 [Math]::Round(len/1e6) 同值；README"约 397 MB"
+static const unsigned long long kModelExpectedBytes = 144537664ULL;
+// MB 显示口径统一为十进制（与插件版 [Math]::Round(len/1e6) 同值；README"约 145 MB"
 // 也是十进制——旧的 sz>>20 是 MiB，同一文件两版会显示 378/397 两个数）
 static unsigned long long mb_of(unsigned long long bytes) {
   return (bytes + 500000) / 1000000;
@@ -579,7 +579,7 @@ static unsigned long long mb_of(unsigned long long bytes) {
 static bool is_default_model_name(const std::wstring& path) {
   size_t p = path.find_last_of(L"\\/");
   std::wstring name = (p == std::wstring::npos) ? path : path.substr(p + 1);
-  return _wcsicmp(name.c_str(), L"MNN-Pocket-0.3B-Base-Q8_0.gguf") == 0;
+  return _wcsicmp(name.c_str(), L"chime12l-q4km.gguf") == 0;
 }
 // 模型完整性判定：0=missing / 1=suspect / 2=ok（GUI 状态行 / 保存拦截 / 下载确认
 // / 下载动作共用这一个口径；与插件版 Get-ModelState 同语义）
@@ -603,7 +603,7 @@ static void refresh_model_status() {
       set_status(GetDlgItem(g_hwnd, IDC_MSTATUS), L"模型可疑：仅 %llu MB", mb_of(sz));
       set_status(GetDlgItem(g_hwnd, IDC_MSTATUS_HINT),
                  is_default_model_name(p)
-                     ? L"应为 397 MB（疑似未下完）——点“下载模型”续传/重下"
+                     ? L"应为 145 MB（疑似未下完）——点“下载模型”续传/重下"
                      : L"疑似未下完或损坏——点“下载模型”重下，或点“浏览…”换一个");
     } else {
       set_status(GetDlgItem(g_hwnd, IDC_MSTATUS), L"模型已就绪：%llu MB", mb_of(sz));
@@ -1119,7 +1119,7 @@ static void save_schema_params() {
       swprintf_s(why2, L"模型文件不存在：%s", mp.c_str());
     } else if (model_state(mp) == 1) {
       bad = true;
-      swprintf_s(why2, L"模型文件可疑（%llu MB，完整应为 397 MB）：%s", mb_of(msz),
+      swprintf_s(why2, L"模型文件可疑（%llu MB，完整应为 145 MB）：%s", mb_of(msz),
                  mp.c_str());
     }
     if (bad) {
@@ -1490,7 +1490,7 @@ static const wchar_t* const TIP_MODEL =
 static const wchar_t* const TIP_BROWSE = L"浏览…：选择 .gguf 模型文件。";
 static const wchar_t* const TIP_DOWNLOAD =
     L"下载模型：ModelScope 直连断点续传（curl -C -），落点 = 左边的模型路径框\n"
-    L"（留空 = 用户文件夹里的默认名 MNN-Pocket-0.3B-Base-Q8_0.gguf）。\n"
+    L"（留空 = 用户文件夹里的默认名 chime12l-q4km.gguf）。\n"
     L"失败会保留 .download 分片，再点一次即续传。";
 static const wchar_t* const TIP_SCHEMA =
     L"配置就写在选中的方案文件里。下拉列出**用户文件夹** %APPDATA%\\Rime 与\n"
@@ -1645,7 +1645,7 @@ static void make_ui() {
     y += ts(30);
     const wchar_t* lbl = L"模型路径:";
     int lw = tw(lbl, g_font);
-    mk(1, lbl, 0, LX, y + ts(3), lw + ts(4), ts(20), 0);
+    HWND lblh = mk(1, lbl, 0, LX, y + ts(3), lw + ts(4), ts(20), 0);
     int ex = LX + lw + ts(10);
     int btnW = tw(L"浏览…", g_font) + ts(26);
     int dlW = tw(L"下载模型", g_font) + ts(26);
@@ -1654,10 +1654,15 @@ static void make_ui() {
     HWND cmb = mk(3, L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, ex,
                   y - ts(3), comboW, ts(200), IDC_MODEL);
     tip_add(cmb, TIP_MODEL);
-    mk_button_tip(L"浏览…", ex + comboW + ts(8), y - ts(3), btnW, ts(26),
-                  IDC_BROWSE, TIP_BROWSE);
-    mk_button_tip(L"下载模型", ex + comboW + btnW + ts(12), y - ts(3), dlW,
-                  ts(26), IDC_DOWNLOAD, TIP_DOWNLOAD);
+    HWND browse = mk_button_tip(L"浏览…", ex + comboW + ts(8), y - ts(3), btnW,
+                                ts(26), IDC_BROWSE, TIP_BROWSE);
+    // 2026-12-02 用户定案：模型路径配置项从 GUI 移除（仍可在方案 yaml 手改）；
+    // 控件保留隐藏——内部仍承载方案里已有的 model_path 并在保存时原样回写。
+    ShowWindow(lblh, SW_HIDE);
+    ShowWindow(cmb, SW_HIDE);
+    ShowWindow(browse, SW_HIDE);
+    mk_button_tip(L"下载模型", LX, y - ts(3), dlW, ts(26), IDC_DOWNLOAD,
+                  TIP_DOWNLOAD);
     mk_help(HX, y + ts(2), TIP_MODEL);
     y += ts(30);
     mk(1, L"", 0, LX, y, ts(140), ts(18), IDC_MSTATUS);
@@ -2002,8 +2007,10 @@ static void draw_button(const DRAWITEMSTRUCT* d) {
 // ── 下载模型（2026-10-01 用户定案：功能两版统一，从安装器移到配置 GUI）──────
 // 与插件版逐字同源：curl.exe（Win10 1803+ 自带）断点续传 -L -C - -o <目标>.download，
 // 轮询分片大小打进度；完成后剥掉 .download 后缀转正；失败保留分片可重试续传。
+// 2026-12-02：12L GGUF 以 GitHub release asset 只上传一次分发；发版时把
+// asset URL 填到这里（留空 = 下载按钮提示手动放置到用户文件夹）。
 static const wchar_t* const kModelUrl =
-    L"https://www.modelscope.cn/models/zhanghaozhecn/MNN-Pocket-0.3B-GGUF/resolve/master/MNN-Pocket-0.3B-Base-Q8_0.gguf";
+    L"https://github.com/zhanghaozhecn/rime-llm-ime/releases/download/v2026.12.02-models/chime12l-q4km.gguf";
 // 万象 N-gram 组句资产（2026-11-24 用户定案：开关里确认后直接下载安装）：
 // 官方 release —— LTS 语法模型 + nightly 词库包。env 覆盖镜像/测试：
 // RIME_LLM_NGRAM_URL / RIME_LLM_NGRAM_DICTS_URL。
@@ -2238,7 +2245,7 @@ static void model_download_finish(bool ok, DWORD code) {
     unsigned long long sz = file_size_ull(g_dl_tmp);
     if (sz != kModelExpectedBytes) {
       set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-                 L"[失败] 下载体量不符（%llu MB，应为 397 MB）——分片已保留，再点可续传",
+                 L"[失败] 下载体量不符（%llu MB，应为 145 MB）——分片已保留，再点可续传",
                  mb_of(sz));
       log_error(L"[下载] 体量不符：%s（%llu 字节，应为 %llu）", g_dl_tmp.c_str(), sz,
                 kModelExpectedBytes);
@@ -2363,6 +2370,16 @@ static void on_download_model() {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"已有下载在进行中…");
     return;
   }
+  // 2026-12-02：模型以 release asset 分发，URL 留空 = 发版前/测试构建
+  if (!kModelUrl[0]) {
+    std::wstring dir = rime_user_dir();
+    wchar_t msg[768];
+    swprintf_s(msg,
+               L"当前版本未配置模型下载地址。\n\n请手动把 chime12l-q4km.gguf 放到：\n%s",
+               dir.empty() ? L"%APPDATA%\\Rime\\" : dir.c_str());
+    MessageBoxW(g_hwnd, msg, L"模型下载", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
   wchar_t buf[512];
   GetDlgItemTextW(g_hwnd, IDC_MODEL, buf, 512);
   g_dl_fill = (buf[0] == 0);   // 记下"点下载时框是否为空"（完成后回填，见 g_dl_fill 注）
@@ -2374,7 +2391,7 @@ static void on_download_model() {
       log_error(L"[下载] APPDATA 缺失，无法定默认落点");
       return;
     }
-    target = dir + L"\\MNN-Pocket-0.3B-Base-Q8_0.gguf";
+    target = dir + L"\\chime12l-q4km.gguf";
   }
   for (wchar_t* c = &target[0]; *c; ++c)
     if (*c == L'/') *c = L'\\';
@@ -2394,7 +2411,7 @@ static void on_download_model() {
     //    半截此前 ≥100MB 就跳过）：确认后删除重下
     wchar_t q[768];
     if (is_default_model_name(target))
-      swprintf_s(q, L"目标路径已有模型文件但体量不符（%llu MB，完整模型应为 397 MB）：\n%s\n\n"
+      swprintf_s(q, L"目标路径已有模型文件但体量不符（%llu MB，完整模型应为 145 MB）：\n%s\n\n"
                     L"删除它并重新下载？", mb_of(exist), target.c_str());
     else
       swprintf_s(q, L"目标路径已有模型文件但只有 %llu MB（疑似未下完或损坏）：\n%s\n\n"
@@ -2462,7 +2479,7 @@ static void on_download_tick() {
   if (pct > 99) pct = 99;
   if (g_dl_job == DL_JOB_MODEL) {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-               L"下载中… %llu MB / 397 MB（%d%%）——目标 %s", mb_of(got), pct,
+               L"下载中… %llu MB / 145 MB（%d%%）——目标 %s", mb_of(got), pct,
                g_dl_target.c_str());
   } else {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
