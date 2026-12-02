@@ -1293,6 +1293,10 @@ static std::atomic<int>         g_prep_seq{0};  // request seq, stale requests s
 static long                     g_seq0_gen = 0; // seq0 KV generation: bumped by any decode covering seq0
 static long                     g_prep_gen = 0; // generation at which prep was produced
 
+// 模型/词表代际切换时清空（定义见增量前缀 / 整句常数前缀节）
+static void reset_prefix_state();
+static void reset_sent_base_state();
+
 // 2026-11-18: prepare() used to silently drop its request when the inference
 // lock was held (try_to_lock). Nothing retried it, so the next full-code score
 // paid the whole S1 (measured 58-136ms on real logs). Remember the dropped
@@ -2960,6 +2964,8 @@ static void load_model_async() {
     g_loaded_from = g_model_path;  // 供路径变更检测（load_model_async 头部）
     g_loaded.store(true);
     g_loading.store(false);
+    reset_prefix_state();
+    reset_sent_base_state();
     log_msg("model ready (n_ctx=%d threads=%d)",
             g_n_ctx, g_n_threads);
   }).detach();
@@ -2991,6 +2997,8 @@ static void unload_model() {
     g_prep_ready = false;
     g_prep_ctx.clear();
     g_prep_logits.clear();
+    reset_prefix_state();
+    reset_sent_base_state();
     log_msg("model unloaded");
   }
 }
@@ -4037,6 +4045,104 @@ static std::string tokens_piece(const std::vector<llama_token> &ids) {
   return s;
 }
 
+// ============================================================
+// 增量上文前缀（2026-12-02，cap=32，与插件版同构）：窗口 = 锚（末 max_ctx
+// token）+ 提交追加。提交后只 decode 新词；超过 cap 才重置回末 max_ctx
+//（这次重置由 OnCommit 的 plan 在后台做掉，不落在下一键的评分路径上）。
+// 状态只由“应用上文”（不含组合区已确认前缀）驱动：增长 / 回退（退格：共同
+// token 前缀复用，见 ensure_ctx_kv 的 shrink 分支）/ 重锚（光标、外部编辑）。
+// A/B：RIME_LLM_CTX_CAP=0 回旧口径（每次末 max_ctx，无增量）。
+// ============================================================
+static std::mutex g_win_mu;
+static std::string g_win_app;               // 上次的应用上文（已 normalize）
+static std::vector<llama_token> g_win_ids;  // 窗口 ids（不含组合区已确认前缀）
+static int g_ctx_cap = []() {
+  const char *e = getenv("RIME_LLM_CTX_CAP");
+  return (e && *e) ? atoi(e) : 32;
+}();
+
+static void win_reanchor_locked(const std::string &app) {
+  g_win_ids = tokenize(app.c_str());
+  if ((int)g_win_ids.size() > g_max_ctx_tokens)
+    g_win_ids.erase(g_win_ids.begin(), g_win_ids.end() - g_max_ctx_tokens);
+}
+
+// 推进前缀状态并返回窗口 ids（不含组合区已确认前缀；不含「。」锚）。
+static std::vector<llama_token> win_ids_for(const std::string &app) {
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  if (g_ctx_cap <= 0) {                     // A/B：旧口径（每次末 max_ctx）
+    auto t = tokenize(app.c_str());
+    if ((int)t.size() > g_max_ctx_tokens)
+      t.erase(t.begin(), t.end() - g_max_ctx_tokens);
+    return t;
+  }
+  if (app == g_win_app) return g_win_ids;
+  const bool dbg = getenv("RIME_LLM_CTX_DBG") != nullptr;
+  if (!g_win_app.empty() && app.size() > g_win_app.size() &&
+      app.compare(0, g_win_app.size(), g_win_app) == 0) {
+    // 增长（提交）：只 tokenize 新增文本，窗口 KV 原样保留
+    auto d = tokenize(app.substr(g_win_app.size()).c_str());
+    g_win_ids.insert(g_win_ids.end(), d.begin(), d.end());
+    if (dbg)
+      log_msg("win: grow +%d -> %d", (int)d.size(), (int)g_win_ids.size());
+  } else if (!g_win_app.empty() && app.size() < g_win_app.size() &&
+             g_win_app.compare(0, app.size(), app) == 0) {
+    // 回退（退格）：新文本是旧文本的前缀。窗口只含末 |win| 个 token，
+    // 与旧窗口取共同前缀——通常正好是旧窗口去掉被删词，0 decode。
+    auto t = tokenize(app.c_str());
+    if (t.size() > g_win_ids.size())
+      t.erase(t.begin(), t.end() - g_win_ids.size());
+    size_t c = 0;
+    while (c < t.size() && c < g_win_ids.size() && g_win_ids[c] == t[c]) c++;
+    if (c == 0) {
+      win_reanchor_locked(app);
+    } else {
+      g_win_ids.resize(c);
+      g_win_ids.insert(g_win_ids.end(), t.begin() + c, t.end());
+    }
+    if (dbg)
+      log_msg("win: shrink common=%d -> %d", (int)c, (int)g_win_ids.size());
+  } else {
+    win_reanchor_locked(app);  // 光标移动 / 外部编辑 / 来源切换
+    if (dbg)
+      log_msg("win: reanchor app_len=%d -> %d", (int)app.size(),
+              (int)g_win_ids.size());
+  }
+  g_win_app = app;
+  if ((int)g_win_ids.size() > g_ctx_cap &&
+      (int)g_win_ids.size() > g_max_ctx_tokens) {
+    // 跨 cap：重置到末 max_ctx（这就是下一窗的锚）
+    g_win_ids.erase(g_win_ids.begin(), g_win_ids.end() - g_max_ctx_tokens);
+  }
+  return g_win_ids;
+}
+
+static void reset_prefix_state() {
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  g_win_app.clear();
+  g_win_ids.clear();
+}
+
+// 评分/预解码统一入口：应用上文（不含组合区）+ 组合区已确认前缀（完整追加，
+// 不参与容量策略）；n=1 垫「。」锚（与插件版同构）。anchored 回传本窗是否垫锚。
+static std::vector<llama_token> ctx_ids_with_conf(const std::string &app_ctx,
+                                                  const std::string &conf,
+                                                  bool *anchored = nullptr,
+                                                  std::string *ctx_used = nullptr) {
+  auto ids = win_ids_for(app_ctx);
+  if ((int)ids.size() < g_min_tokens && conf.empty()) {
+    if (ctx_used) ctx_used->clear();
+    if (anchored) *anchored = false;
+    return {};
+  }
+  if (!conf.empty()) {
+    auto pids = tokenize(conf.c_str());
+    if (!pids.empty()) ids.insert(ids.end(), pids.begin(), pids.end());
+  }
+  if (ctx_used) *ctx_used = tokens_piece(ids);
+  return ctx_ids_for_ce(std::move(ids), anchored);
+}
+
 // 候选词 token 边界段显（2026-11-21 调试窗口协议 v7，"词"列）：逐 token 拼
 // piece，每个 token 结束时若已拼出完整 UTF-8 字符则封一段——分隔符只落在
 // token 边界 ∩ 字符边界：单 token 含多字不劈（标志/测试 在 Qwen3-0.6B 为
@@ -4148,20 +4254,32 @@ static const float *ensure_ctx_kv(const std::vector<llama_token> &ctx_ids,
     lse = g_prep_lse;
     return g_prep_logits.data();
   }
-  int from = 0;
-  bool extend = g_prep_ready && g_seq0_gen == g_prep_gen &&
-                ctx_ids.size() > g_prep_ctx.size() &&
-                std::equal(g_prep_ctx.begin(), g_prep_ctx.end(),
-                           ctx_ids.begin());
-  if (extend) {
-    from = (int)g_prep_ctx.size();
-  } else {
-    llama_memory_clear(llama_get_memory(g_ctx), false);
-  }
   const int ctx_len = (int)ctx_ids.size();
-  // 增量是稀有路径（确认前缀后 / 上文短），只在此时留痕
-  if (extend)
-    log_error("ctx_kv: extend from=%d ctx=%d prep=%d gen=%ld", from, ctx_len,
+  int from = 0;
+  int mode = 0;  // 0=全量 1=延伸 2=收缩/尾部替换（退格、改词）
+  if (g_prep_ready && g_seq0_gen == g_prep_gen) {
+    const int old_len = (int)g_prep_ctx.size();
+    const int mlen = (std::min)(ctx_len, old_len);
+    int c = 0;
+    while (c < mlen && ctx_ids[c] == g_prep_ctx[c]) c++;
+    if (c == old_len && ctx_len > c) {
+      mode = 1;
+      from = c;
+    } else if (c > 0 && c < old_len) {
+      mode = 2;
+      from = c;
+      // 纯收缩（新 ctx 恰是旧 ctx 的前缀）：保留 [0,c) 的 KV，末位 logits
+      // 必须重算 → 从 c-1 起 decode
+      if (ctx_len == c) from = c - 1;
+    }
+  }
+  auto *mem = llama_get_memory(g_ctx);
+  if (mode == 0) llama_memory_clear(mem, false);
+  else if (mode == 2) llama_memory_seq_rm(mem, 0, (llama_pos)from, -1);
+  // 增量/收缩是主路径（提交/退格），只在此时留痕
+  if (mode != 0)
+    log_error("ctx_kv: %s from=%d ctx=%d prep=%d gen=%ld",
+              mode == 1 ? "extend" : "shrink", from, ctx_len,
               (int)g_prep_ctx.size(), g_seq0_gen);
   llama_batch b = llama_batch_init(ctx_len - from, 0, 1);
   int row = 0;
@@ -4176,8 +4294,8 @@ static const float *ensure_ctx_kv(const std::vector<llama_token> &ctx_ids,
   bool ok = llama_decode(g_ctx, b) == 0;
   llama_batch_free(b);
   if (!ok) {
-    if (extend) {
-      // 增量失败（KV 耗尽等）：置无效并回退全量重建一次（递归深度 1）
+    if (mode != 0) {
+      // 增量/收缩失败（KV 耗尽等）：置无效并回退全量重建一次（递归深度 1）
       g_prep_ready = false;
       return ensure_ctx_kv(ctx_ids, vs, m, lse);
     }
@@ -4501,23 +4619,79 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
 }
 
 // ============================================================
-// 整句 CE 打分（2026-11-23 第②段；**2026-11-24 起不再被调用**）
+// 整句 CE 的常数前缀（2026-12-02，与插件版同构）：独立 seq 常驻，绝不
+// 触碰 seq0 的词级前缀。
+//
+// 旧实现（2026-12-02 前）与词级共用 ensure_ctx_kv(seq0)：整句 CE 用 BOS
+// 单 token 作 ctx 时与词级窗口不匹配 → memory_clear，seq0 的词级前缀每键
+// 被清一次（增量复用失效），提交后预热的重置也会被下一窗整句 CE 抹掉。
+// 现在 BOS 走 kSentBaseSeq（n_seq_max=20 的最后一格），候选仍用 1..n。
+// ============================================================
+static constexpr int kSentBaseSeq = 19;   // n_seq_max=20 的最后一格
+static bool g_sent_base_ready = false;
+static std::vector<llama_token> g_sent_base_ctx;
+static std::vector<float> g_sent_base_logits;
+static float g_sent_base_m = 0;
+static double g_sent_base_lse = 0;
+
+static const float *ensure_sent_base(const std::vector<llama_token> &ctx_ids,
+                                     int vs, float &m, double &lse) {
+  if (g_sent_base_ready && ctx_ids == g_sent_base_ctx) {
+    m = g_sent_base_m;
+    lse = g_sent_base_lse;
+    return g_sent_base_logits.data();
+  }
+  if (ctx_ids.empty())
+    return nullptr;
+  auto *mem = llama_get_memory(g_ctx);
+  llama_memory_seq_rm(mem, kSentBaseSeq, 0, -1);
+  const int n = (int)ctx_ids.size();
+  llama_batch b = llama_batch_init(n, 0, 1);
+  for (int j = 0; j < n; j++) {
+    b.token[j] = ctx_ids[j];
+    b.pos[j] = j;
+    b.n_seq_id[j] = 1;
+    b.seq_id[j][0] = kSentBaseSeq;
+    b.logits[j] = (j + 1 == n) ? 1 : 0;
+  }
+  b.n_tokens = n;
+  bool ok = llama_decode(g_ctx, b) == 0;
+  llama_batch_free(b);
+  if (!ok) {
+    g_sent_base_ready = false;
+    return nullptr;
+  }
+  const float *cl = llama_get_logits_ith(g_ctx, n - 1);
+  if (!cl)
+    return nullptr;
+  g_sent_base_logits.assign(cl, cl + vs);
+  logits_normalizer(g_sent_base_logits.data(), vs, g_sent_base_m,
+                    g_sent_base_lse);
+  g_sent_base_ctx = ctx_ids;
+  g_sent_base_ready = true;
+  m = g_sent_base_m;
+  lse = g_sent_base_lse;
+  return g_sent_base_logits.data();
+}
+
+static void reset_sent_base_state() {
+  g_sent_base_ready = false;
+  g_sent_base_ctx.clear();
+  g_sent_base_logits.clear();
+}
+
+// ============================================================
+// 整句 CE 打分（2026-11-23 第②段；2026-11-30 起供模式 3 句子重排）
 //
 // 2026-11-24 定案改为 phrase-only：组句只提供文本 + "自信前缀"概率，句子
-// 本身不参与 CE（前缀确认的窗口证据由 3-token 融合序给出）。本函数保留为
-// 回滚参照（若将来重启整句重排可接回），当前无调用点。
+// 本身不参与 CE（前缀确认的窗口证据由 3-token 融合序给出）。
 //
 // 「LLM 从 5 个组句候选中选 1 个」的真正依据：3-token 路径只看句首三个
 // token，对整句重排几乎无效（研究 §11.7：A 区 +6pp、B 区 +1pp，词表内
 // 甚至 −1.7pp）；整句 CE 重排 top-1 万象 64%/57%。
 //
-// 与 3-token 路径**共用 g_ctx / seq0 / prep**（2026-11-23 合并）：
-//   Step 1: ctx 就绪——prep 命中（同 ctx，seq0 的 KV+logits 已在）则零成本；
-//           否则 decode 到 seq0 并刷新 prep（判据与 score_batch 一致）
-//   Step 2: seq_cp(0→i+1) 后把 n 个候选的全部 token 放进**一个 batch**
-//           一次 forward，CE 只做查表/归一化
-// 整句跑完只清 worker seq（1..n），seq0 与 prep 保持有效——下一次
-// score_batch / score_full_batch 仍命中 prep。
+// 2026-12-02 改为独立常数前缀 seq（见 ensure_sent_base）：BOS 常驻，
+// 不触碰 seq0；候选用 seq 1..n，跑完释放。
 //
 // sum_out = 完整候选的条件 CE 和（正数，越小越可能）；ce3_out = 前三个
 // token 的**原始 CE**（未加权，供子词块零 decode 复用——PM 的前 k 个 token
@@ -4554,14 +4728,14 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
   if (max_len <= 0)
     return false;
 
-  // ---- ctx KV：prep 命中零成本 / 前缀延伸只 decode 增量 / 否则全量 ----
+  // ---- 常数前缀 KV：独立 seq 常驻（绝不清 seq0 的词级前缀）----
   float m0 = 0;
   double lse0 = 0;
-  const float *cl = ensure_ctx_kv(ctx_ids, vs, m0, lse0);
+  const float *cl = ensure_sent_base(ctx_ids, vs, m0, lse0);
   if (!cl)
-    return false;  // ctx decode 失败：本轮回 nil，下次全流程兜底
+    return false;  // 前缀 decode 失败：本轮回 nil，下次全流程兜底
 
-  // 首 token CE（共享 ctx 末位 logits，须在候选 decode 之前算完）
+  // 首 token CE（共享常数前缀末位 logits，须在候选 decode 之前算完）
   for (int i = 0; i < n; i++) {
     if (cands[i].empty())
       continue;
@@ -4573,12 +4747,11 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
     if (tok_out)
       (*tok_out)[i].push_back(c);
   }
-  // ctx KV → 每个候选 seq（先清目的 seq：prep 命中路径不清整个 KV，
-  // 上一轮残留会让 seq_cp 叠加出脏 KV）
+  // 常数前缀 KV → 每个候选 seq（先清目的 seq，上一轮残留会叠加脏 KV）
   auto *mem0 = llama_get_memory(g_ctx);
   for (int i = 0; i < n; i++) {
     llama_memory_seq_rm(mem0, i + 1, 0, -1);
-    llama_memory_seq_cp(mem0, 0, i + 1, 0, -1);
+    llama_memory_seq_cp(mem0, kSentBaseSeq, i + 1, 0, -1);
   }
 
   // ---- 一次性 decode 全部候选 token（每候选一条 seq，ctx KV 已 copy）----
@@ -4639,6 +4812,7 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
     // 置无效强制下一次走全流程重建（同 score_batch Step2/3）
     log_error("full-sentence decode failed (%d cands, %d tokens)", n, total);
     g_prep_ready = false;
+    g_sent_base_ready = false;
     for (int i = 0; i < n; i++)
       sum_out[i] = 1e10;
   }
@@ -4687,43 +4861,16 @@ static void prepare(const std::vector<llama_token> &ctx_ids, int seq) {
   }
   auto t0 = std::chrono::high_resolution_clock::now();
   int vs = llama_vocab_n_tokens(g_vocab);
-  auto *mem = llama_get_memory(g_ctx);
 
-  g_prep_ready = false;
-  g_prep_ctx.clear();
-  g_prep_logits.clear();
-
-  llama_memory_clear(mem, false);
-  llama_batch ctx_batch = llama_batch_init(ctx_len, 0, 1);
-  for (int j = 0; j < ctx_len; j++) {
-    ctx_batch.token[j] = ctx_ids[j];
-    ctx_batch.pos[j] = j;
-    ctx_batch.n_seq_id[j] = 1;
-    ctx_batch.seq_id[j][0] = 0;
-  }
-  ctx_batch.logits[ctx_len - 1] = 1;
-  ctx_batch.n_tokens = ctx_len;
-  if (llama_decode(g_ctx, ctx_batch) != 0) {
-    llama_batch_free(ctx_batch);
+  // 2026-12-02：与 score 共用 ensure_ctx_kv 的四条路径（命中/延伸/收缩/
+  // 全量）——提交后只 decode 新词、退格只 decode 尾部；不再无条件
+  // memory_clear + 全量重解（旧实现让增量复用完全失效）。
+  float m = 0;
+  double lse = 0;
+  if (!ensure_ctx_kv(ctx_ids, vs, m, lse)) {
     log_error("prepare: ctx decode failed");
     return;  // score falls back to the full pass
   }
-  float *cl = llama_get_logits_ith(g_ctx, ctx_len - 1);
-  if (!cl) {
-    llama_batch_free(ctx_batch);
-    log_error("prepare: no logits");
-    return;
-  }
-  g_prep_logits.assign(cl, cl + vs);
-  llama_batch_free(ctx_batch);
-
-  g_seq0_gen++;  // seq0 KV updated (this pass)
-  g_prep_gen = g_seq0_gen;
-  g_prep_ctx = ctx_ids;
-  // 归一化量随 prep 一并算好（2026-11-06）：score 的 prep 命中路径直接取用，
-  // 省一次 O(vocab) 扫描。放在 g_prep_ready 置位前、锁内完成，无 torn state。
-  logits_normalizer(g_prep_logits.data(), vs, g_prep_m, g_prep_lse);
-  g_prep_ready = true;
   auto t1 = std::chrono::high_resolution_clock::now();
   double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
   log_msg("prepare: seq=%d ctx_tok=%d %.0fms", seq, ctx_len, ms);
@@ -4783,6 +4930,12 @@ struct AsyncTask {
   bool immediate = false;      // wait 模式：跳过去抖立即开跑
   std::string fingerprint;
   std::string ctx_norm;        // normalize_ctx 后的上文（token 化源）
+  // 2026-12-02 增量前缀：ctx 窗口在引擎线程（Collect）算好，worker 直接使用
+  // ——worker 重算会看到已推进的前缀状态（把提交后的文本当退格），且与
+  // prepare/plan 的 ids 不一致，prep 永远 miss。
+  std::vector<llama_token> ctx_ids;
+  bool ctx_anchored = false;   // 本窗垫了「。」锚（W flags=anchor）
+  std::string ctx_used;        // 推理实际使用的上文尾（协议 v4 灰显）
   std::vector<std::string> cand_texts;
   // 子词（PM，部分覆盖候选）清单：保留字段（统一准入后恒空）
   std::vector<std::string> pm_texts;
@@ -5053,19 +5206,13 @@ static void async_worker_loop() {
     AsyncRes res;
     res.fingerprint = task.fingerprint;
     auto t0 = std::chrono::high_resolution_clock::now();
-    std::vector<llama_token> ctx_ids = tokenize(task.ctx_norm.c_str());
+    // 2026-12-02 增量前缀：ctx 窗口与「。」锚都在引擎线程（Collect）算好
+    std::vector<llama_token> ctx_ids = task.ctx_ids;
     bool ctx_ok = (int)ctx_ids.size() >= g_min_tokens;
+    res.ctx_used = task.ctx_used;
+    res.ctx_anchored = task.ctx_anchored;  // W flags=anchor（语料口径标记）
     std::vector<std::vector<llama_token>> cand_ids;
     if (ctx_ok) {
-      // token 域截尾（与同步路径同款：保留尾部 g_max_ctx_tokens 个 token；
-      // ctx_used = 截尾时保留段的 piece 拼接，未截尾 = 全文）
-      if ((int)ctx_ids.size() > g_max_ctx_tokens) {
-        ctx_ids.erase(ctx_ids.begin(),
-                      ctx_ids.end() - g_max_ctx_tokens);
-        res.ctx_used = tokens_piece(ctx_ids);
-      } else {
-        res.ctx_used = task.ctx_norm;
-      }
       for (auto &s : task.cand_texts) {
         auto ids = tokenize(s.c_str());
         if (ids.empty())
@@ -5080,9 +5227,6 @@ static void async_worker_loop() {
       g_async_cv.notify_all();
       continue;
     }
-    bool ctx_anchored = false;
-    ctx_ids = ctx_ids_for_ce(std::move(ctx_ids), &ctx_anchored);  // 1 token 裸单词上文垫「。」锚
-    res.ctx_anchored = ctx_anchored;  // W flags=anchor（语料口径标记）
     bool done = false;
     try {
       done = score_batch(ctx_ids, cand_ids, res.scores, &res.ce3,
@@ -5168,12 +5312,13 @@ static void async_ensure_thread() {
   }
 }
 
-static std::string async_submit(const std::string &ctx_norm,
-                                const std::vector<std::string> &cand_texts,
-                                const std::vector<std::string> &pm_texts,
-                                bool immediate,
-                                const std::vector<std::string> &sent_texts = {}) {
-  if (cand_texts.size() < 2 || ctx_norm.empty())
+static std::string async_submit(
+    const std::string &ctx_norm, const std::vector<std::string> &cand_texts,
+    const std::vector<std::string> &pm_texts, bool immediate,
+    const std::vector<std::string> &sent_texts,
+    const std::vector<llama_token> &ctx_ids, bool ctx_anchored,
+    const std::string &ctx_used) {
+  if (cand_texts.size() < 2 || ctx_norm.empty() || ctx_ids.empty())
     return "";
   async_ensure_thread();
   std::string fp = async_fingerprint(ctx_norm, cand_texts, pm_texts,
@@ -5187,6 +5332,9 @@ static std::string async_submit(const std::string &ctx_norm,
     g_async_task.immediate = immediate;
     g_async_task.fingerprint = fp;
     g_async_task.ctx_norm = ctx_norm;
+    g_async_task.ctx_ids = ctx_ids;
+    g_async_task.ctx_anchored = ctx_anchored;
+    g_async_task.ctx_used = ctx_used;
     g_async_task.cand_texts = cand_texts;
     g_async_task.pm_texts = pm_texts;
     g_async_task.sent_texts = sent_texts;
@@ -5674,9 +5822,19 @@ void LlmRerankTranslation::Collect() {
     std::vector<std::string> sent_tok_list;
     std::vector<char> sent_sel_list;
     {
-      // 上文 token 数检查（与同步版同语义，skip 原因语料兼容）：不足即
-      // ctx_short 跳过，不投递异步任务
-      std::vector<llama_token> ctx_probe = tokenize(ctx.c_str());
+      // 增量前缀窗口（2026-12-02）：应用上文（不含组合区）由 win_ids_for
+      // 维护（锚+追加，cap=32），组合区已确认前缀单独完整追加；ctx_probe
+      // 就是评分实际使用的 ids（含「。」锚），在引擎线程算好交给 worker。
+      std::string conf;
+      if (g_prefix_confirm && engine_ && engine_->context())
+        conf = normalize_ctx(ConfirmedPrefixText(engine_->context()));
+      std::string app_ctx = ctx;
+      if (!conf.empty() && app_ctx.size() >= conf.size() &&
+          app_ctx.compare(app_ctx.size() - conf.size(), conf.size(), conf) == 0)
+        app_ctx.resize(app_ctx.size() - conf.size());
+      bool ctx_anchored = false;
+      std::vector<llama_token> ctx_probe =
+          ctx_ids_with_conf(app_ctx, conf, &ctx_anchored, &ctx_used);
       if (freq_only) {
         // 无上文：CE 不可算 → 融合只剩词频剩余项（β·log1p(eff) +
         // log(uni+1) + CE 偏置）。order 先置层1 序（identity），下方
@@ -5726,7 +5884,9 @@ void LlmRerankTranslation::Collect() {
         const bool inflight = !have_snap && g_async_pending.count(fp) > 0;
         if (!have_snap && !inflight) {
           // immediate：窗口 3-token 在键预算内（150ms）完成即上屏
-          std::string sfp = async_submit(ctx, cand_texts, {}, true, sent_src);
+          std::string sfp =
+              async_submit(ctx, cand_texts, {}, true, sent_src, ctx_probe,
+                           ctx_anchored, ctx_used);
           if (sfp.empty()) {
             wstatus = "skip";
             wskip = "async_failed";  // 任务不成立（理论上文/窗已过守卫）
@@ -7492,17 +7652,42 @@ static void request_prepare(const std::string &raw_ctx) {
     return;
   std::thread([raw_ctx]() {
     std::string ctx = normalize_ctx(raw_ctx);
-    std::vector<llama_token> ctx_ids = tokenize(ctx.c_str());
-    if ((int)ctx_ids.size() < g_min_tokens)
+    // 2026-12-02：窗口经增量前缀状态（与 Collect/OnCommit 同一套口径）；
+    // 光标移动/外部编辑在这里表现为重锚，提交/退格表现为追加/共同前缀。
+    auto ctx_ids = ctx_ids_with_conf(ctx, "");
+    if (ctx_ids.empty())
       return;
-    if ((int)ctx_ids.size() > g_max_ctx_tokens)
-      ctx_ids.erase(ctx_ids.begin(), ctx_ids.end() - g_max_ctx_tokens);
-    ctx_ids = ctx_ids_for_ce(std::move(ctx_ids));  // 与 score 同口径（仅 n=1 垫锚）
 
     // bump request seq so any older in-flight prepare skips itself
     int seq = ++g_prep_seq;
     std::thread([ctx_ids, seq]() { prepare(ctx_ids, seq); }).detach();
   }).detach();
+}
+
+// 提交后预热下一窗（2026-12-02）：应用上文（g_win_app，不含组合区）+ 提交
+// 文本 = 提交后的应用上文；超 cap 时在这里把“重置到末 max_ctx”的 20-token
+// prefill 后台做掉（否则落在下一键的评分路径上）。预测错（外部编辑）由下一
+// 窗的实际上文自动纠正，最多白做一次 prefill。
+static void plan_commit_text(const std::string &commit_text) {
+  if (!g_loaded.load() || g_ctx_cap <= 0)
+    return;
+  std::string add = normalize_ctx(commit_text);
+  if (add.empty())
+    return;
+  std::string app;
+  {
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    if (g_win_app.empty())
+      return;   // 还没有过窗口（首词）：交给下一键
+    app = g_win_app + add;
+  }
+  auto ids = win_ids_for(app);   // 推进状态：增长 / 超 cap 重置到末 max_ctx
+  if (ids.empty())
+    return;
+  int seq = ++g_prep_seq;
+  std::thread([ids, seq]() { prepare(ids, seq); }).detach();
+  log_msg("plan: commit ctx_tok=%d cap=%d seq=%d", (int)ids.size(), g_ctx_cap,
+          seq);
 }
 
 // ============================================================
@@ -7666,6 +7851,9 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
   // 旧成果不受 cancel 影响。
   async_harvest();
   async_cancel();
+  // 提交后立即预热下一窗（2026-12-02 增量前缀）：不等待 TSF 文本刷新——
+  // 应用上文 + 本次提交文本就是提交后的上文；超 cap 的重置在后台完成。
+  plan_commit_text(commit_text);
   // Commit-history fallback accumulation (engine thread):
   // reset-generation sync first (edit keys / window switch invalidate the
   // old accumulation), then append this commit.
