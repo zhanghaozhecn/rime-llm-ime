@@ -1397,7 +1397,7 @@ static const wchar_t* const TIP_CORES =
 // 文案与插件版 $tipBench **逐字一致**
 static const wchar_t* const TIP_BENCH =
     L"线程数实测：加载本机模型实测 4~8 线程的推理延迟，给出推荐值\n"
-    L"（t_cand = 当前「候选数」个 3-token 候选的候选段延迟，预填充不计；\n"
+    L"（t_cand = 标准测试 10 个 4-token 候选（CE2+CE3+CE4）的候选段延迟，预填充不计；\n"
     L"取最优 × 1.05 以内最快的线程数，且不超过物理核）。\n"
     L"本机不足 5 线程时不做实测，直接取最大线程数。\n"
     L"约 30 秒；实测期间请勿打字（后台负载会让延迟失真）。";
@@ -1415,9 +1415,9 @@ static const wchar_t* const TIP_TCS =
 static const wchar_t* const TIP_MODE =
     L"模式（互斥单选；2026-12-03 定案）：\n"
     L"· 字词：只对单个词做 LLM 重排（默认）。\n"
-    L"· 整句：LLM beam 直接生成整句 —— 候选 1 = 整句首选；候选 2 = 整句\n"
-    L"  全自信时显示第二句、否则显示最长自信前缀（可跨多个词，选中只上屏\n"
-    L"  前缀、剩余码继续组合）。编码匹配固定 .{2,}。\n"
+    L"· 整句：LLM beam 直接生成整句 —— 候选 1 = 整句首选；候选 2 = 不全自信\n"
+    L"  时的最长自信前缀（可跨多个词，选中只上屏前缀、剩余码继续组合）；\n"
+    L"  全自信时只显示候选 1（避免两条满句撑宽候选框）。编码匹配固定 .{2,}。\n"
     L"不再需要 ngram/万象词库资产。";
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后每次重排都往用户文件夹的 llm_rerank\\<方案> 子目录写\n"
@@ -2073,11 +2073,11 @@ static void on_download_tick() {
              g_dl_target.c_str());
 }
 
-// ── 线程数实测（2026-10-01 用户定案：起点 4 / 终点 8；2026-11-19 口径改 t_cand）
+// ── 线程数实测（2026-10-01 用户定案：起点 4 / 终点 8；2026-12-03 口径 = 10×4token）
 // 与插件版逐字同源：起 bench_threads.exe（与本程序同目录）子进程，读它逐行
 // flush 的结果文件做进度，结束时弹框给表 + 推荐值，选"是"回填 CPU 线程数输入框
-// （不落盘——仍要点『保存并生效』）。**t_cand = 当前「参与打分的候选数」
-// 个 3-token 候选的候选段延迟**（`--cands`，预填充不计），与生产口径一致。
+// （不落盘——仍要点『保存并生效』）。**t_cand = 标准测试 10 个 4-token 候选
+// （CE2+CE3+CE4）的候选段延迟**（`--cands 10` 固定，预填充不计），与生产口径一致。
 // 推荐规则本体在 bench_threads.exe 的 `[RESULT]` 行内，两版 GUI 都只做
 // 「起进程 → 读结果 → 回填」，规则不会两处漂移。
 // 关窗时结束子进程；异常退出留下的进程由 pid 文件接管（同 curl 的 ④ 规则）。
@@ -2222,7 +2222,7 @@ static void bench_finish(DWORD code) {
   result_field(text, "phys_cores", &phys);
   result_field(text, "cands", &cands);
   std::wstring msg = L"本机实测（t_cand = " + utf8_to_wide(cands) +
-      L" 个 3-token 候选的候选段毫秒数，越小越快）：\r\n\r\n" + bench_table(text) +
+      L" 个 4-token 候选的候选段毫秒数，越小越快）：\r\n\r\n" + bench_table(text) +
       L"\r\n推荐 CPU 线程数 = " + utf8_to_wide(rec) + L"（t_cand " + utf8_to_wide(recms) +
       L" ms；最优 " + utf8_to_wide(bestms) + L" ms @ " + utf8_to_wide(best) +
       L" 线程，物理核 " + utf8_to_wide(phys) + L"）。\r\n\r\n" +
@@ -2290,15 +2290,9 @@ static void on_bench_threads() {
   if (kill_stale_bench())
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"已结束上次遗留的实测进程，由本次接管…");
   DeleteFileW(g_bench_out.c_str());
-  // 候选数 = 界面上「评分候选数」当前值（= ce_cands，默认 10）：
-  // 实测的 t_cand 与用户即将保存的推理规模一致。
-  wchar_t cbuf[32] = L"";
-  GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, cbuf, 32);
-  int nb = _wtoi(cbuf);
-  if (nb < 1) nb = 10;
-  int ncands = nb;
-  if (ncands < 1) ncands = 1;
-  if (ncands > 32) ncands = 32;
+  // 候选数 = 标准测试固定 10 个 4-token 候选（2026-12-03 用户定案；
+  // 与「评分候选数」输入框解耦，保证不同配置下的延迟可比）。
+  const int ncands = 10;
   std::wstring cmd = L"\"" + exe + L"\" --out \"" + g_bench_out + L"\" --trials " +
                      std::to_wstring(kBenchTrials) + L" --cands " +
                      std::to_wstring(ncands) + L" --no-wait \"" + model + L"\"";
@@ -2321,7 +2315,7 @@ static void on_bench_threads() {
   SetTimer(g_hwnd, BENCH_TIMER_ID, 700, NULL);
   EnableWindow(GetDlgItem(g_hwnd, IDC_BENCH), FALSE);
   set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-             L"实测中…（4~%d 线程 × %d 次，t_cand = %d 个候选，约 30 秒，期间请勿打字）",
+             L"实测中…（4~%d 线程 × %d 次，t_cand = %d 个 4-token 候选，约 30 秒，期间请勿打字）",
              cores < 8 ? cores : 8, kBenchTrials, ncands);
 }
 

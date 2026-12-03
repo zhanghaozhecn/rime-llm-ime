@@ -5776,7 +5776,9 @@ void LlmRerankTranslation::Collect() {
         beam_texts.insert(top.text);
         add_path(top.text, top.words);
       }
-      // 候选 2
+      // 候选 2：仅不全自信时给「最长自信前缀」（短于首选句，不额外撑宽候选框）。
+      // 2026-12-03 用户定案：全自信时**只显示候选 1**——长句里再加一条满句
+      // 第二句会把候选框撑得过长。
       an<Candidate> c2;
       std::string c2_text;
       std::vector<rime_llm_beam::Word> c2_words;
@@ -5789,11 +5791,6 @@ void LlmRerankTranslation::Collect() {
         }
         c2_text = beam_res.prefix;
         c2 = add_cand((size_t)beam_res.prefix_end, c2_text, c2_words);
-      } else if (beam_res.sentences.size() >= 2 &&
-                 beam_res.sentences[1].text != top.text) {
-        c2_text = beam_res.sentences[1].text;
-        c2_words = beam_res.sentences[1].words;
-        c2 = add_cand(full_off, c2_text, c2_words);
       }
       if (c2 && c2_text != top.text) {
         beam_cands.push_back(c2);
