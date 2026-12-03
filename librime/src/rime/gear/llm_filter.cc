@@ -389,23 +389,16 @@ static FILE *dyn_dump_file() {
   return fp;
 }
 
-// ── N-gram 组句候选（2026-11-23 整句模式第②段，与插件版同构）─────────
-// 组句器 = llm_ngram.{h,cc}（万象 LTS `.gram` + 万象词库词级 beam，算法与
-// 研究库 eval/tools/sentence_gen_gram.py 同构）。开关 = 方案节
-// `llm_rerank/ngram_group`，**只在整句模式 + 方案输出简体**时生效——
-// 组句词表是简体，纯繁体方案不启用。
-// 资产在用户目录 llm_ngram\（安装器可选下载）；缺失时 60 秒重试一次。
-static bool g_ngram_group = false;        // 生效值（llm_apply_params 计算）
+// ── 输出字形门 ──────────────────────────────────────────────────────
+// 2026-12-03：N-gram 组句已退役（整句模式只保留 LLM beam），组句开关与
+// 引擎/资产/缓存全部删除；g_ngram_group 恒 false 仅作历史引用占位。
+static bool g_ngram_group = false;
 // 输出字形门（2026-11-23 晚修）：filters 里确有 simplifier（且非 s2t 反向）
 // = 方案输出简体。旧判据只认 simplifier/option_name 非空，把朙月这类
 // **无 option_name 的恒转换**方案误判成繁体——真机报障根因（组句静默关闭
 // → 单字前缀确认结构上永不触发）。
 static bool g_simplified_scheme = false;
 static std::string g_simplifier_option;  // simplifier/option_name（空 = 恒转换）
-static std::mutex g_ngram_mu;
-static rime_llm_ngram::Engine *g_ngram_engine = nullptr;
-static std::string g_ngram_sig;
-static std::time_t g_ngram_retry_at = 0;
 struct NgramGenInfo {   // 组句候选的附加信息（对齐 text）
   std::string lead;     // 前导词（beam 分词的第一词）
   int lead_end = 0;     // 前导词覆盖到的 code 偏移
@@ -583,148 +576,9 @@ static void llm_apply_params() {
 
 static void unload_model();  // 定义在后（enabled 关闭/路径变更时卸载，前置声明）
 
-// ------------------------------------------------------------
-// N-gram 组句器：资产路径解析 + 进程内一次加载（engine thread）
-// ------------------------------------------------------------
-static bool ngram_ensure(const std::string &schema_id) {
-  if (g_ngram_engine && g_ngram_engine->ready())
-    return true;
-  const std::time_t now = std::time(nullptr);
-  if (now < g_ngram_retry_at) {
-    log_msg("ngram: skip (retry cooldown)");  // 诊断（2026-11-23 晚）
-    return false;
-  }
-  const std::string user =
-      Service::instance().deployer().user_data_dir.u8string();
-  if (user.empty()) {
-    log_msg("ngram: skip (user_data_dir empty)");  // 诊断（2026-11-23 晚）
-    return false;
-  }
-  const char *ge = getenv("RIME_LLM_NGRAM_PATH");
-  const char *de = getenv("RIME_LLM_NGRAM_DICT");
-  const std::string gram = (ge && *ge)
-                               ? std::string(ge)
-                               : user + "/llm_ngram/wanxiang-lts-zh-hans.gram";
-  const std::string dict =
-      (de && *de) ? std::string(de) : user + "/llm_ngram/dicts";
-  const std::string cache_dir = user + "/llm_rerank/ngram_lex";
-  CreateDirectoryA(cache_dir.c_str(), nullptr);
-  const std::string cache =
-      cache_dir + "/" + (schema_id.empty() ? "unknown" : schema_id) + ".bin";
-  // 万象词库六件（zi/jichu/duoyin/diming/mingren/yiren，自带词频列）
-  const std::vector<std::string> files = {"zi",   "jichu",  "duoyin",
-                                          "diming", "mingren", "yiren"};
-  const std::string sig = gram + "\x1f" + dict + "\x1f" + cache;
-  {
-    std::lock_guard<std::mutex> lk(g_ngram_mu);
-    if (g_ngram_engine && sig == g_ngram_sig && g_ngram_engine->ready())
-      return true;
-    if (!g_ngram_engine)
-      g_ngram_engine = new rime_llm_ngram::Engine();
-    if (!g_ngram_engine->Load(gram, dict, files, "", cache)) {
-      g_ngram_sig.clear();
-      g_ngram_retry_at = now + 60;
-      log_error("ngram assets unavailable (%s) -> group candidates off",
-                g_ngram_engine->error().c_str());
-      return false;
-    }
-    g_ngram_sig = sig;
-  }
-  log_msg("ngram: %s", g_ngram_engine->status().c_str());
-  return true;
-}
-
-static std::vector<rime_llm_ngram::Sentence> ngram_generate(
-    const std::string &code,
-    const std::string &ctx,
-    const std::string &schema_id) {
-  std::vector<rime_llm_ngram::Sentence> out;
-  // 2026-11-24：码串必须是**纯小写字母**——组合区 input 可能含分隔符空格
-  //（rime 音节分隔）或标点时，生成器的码格无意义，且真机怀疑与卡死相关。
-  if (code.empty())
-    return out;
-  for (unsigned char c : code)
-    if (c < 'a' || c > 'z')
-      return out;
-  if (!ngram_ensure(schema_id))
-    return out;
-  rime_llm_ngram::Params p;
-  p.topk = 20;         // 2026-11-24 定案：top-20 供 lead 概率质量（softmax）
-                       // 与显示首选（ngram 序第 1）；beam 本就探索 32，
-                       // 实测 4.0 → 4.1ms/窗（零额外成本）
-  p.beam = 32;         // 生产参数：研究库实测 15ms/句，hit@5 73%/61%
-  p.min_weight = 10.0;
-  p.max_edges = 8;
-  p.max_edges_abbrev = 20;   // 简拼 span 候选帽（青简口径；全拼仍 8）
-  // 启动条件（2026-11-30 用户定案）：音节数少时句子就是词，ngram 不参与
-  // ——交给引擎候选（已含简拼边）+ CE/用户词频融合。默认 5 音节起才组句
-  //（3–4 音节实测 ngram 常把高频词组合排在专名/常用短语之前，如 bjdx →
-  //  比较东西 压 北京大学）；A/B：RIME_LLM_NGRAM_MIN_SYL 覆盖，0=不设门。
-  {
-    static const int kMinSyl = [] {
-      const char *e = getenv("RIME_LLM_NGRAM_MIN_SYL");
-      return (e && *e) ? atoi(e) : 5;
-    }();
-    p.min_syllables = kMinSyl;
-  }
-  p.ctx_tail = 10;
-  rime_llm_ngram::Engine *eng = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(g_ngram_mu);
-    eng = g_ngram_engine;
-  }
-  // 增量组句（2026-11-27）：跨键复用逐码位剪枝 beam，结果与 Generate 逐位
-  // 一致，逐键 4–15ms → ~1–2ms（插件版 cpp/ngram.cpp 同构；A/B 用
-  // RIME_LLM_NGRAM_INCR=0 回全量）。有效性（纯前缀延伸/同上文尾/同参数）
-  // 不满足时内部自动回落全量。
-  // 音节格共享 A/B（2026-12-03）：RIME_LLM_LATTICE=1 时优先使用
-  // script_translator 发布的 SyllableGraph 适配边（规范全拼 + SpellingType）；
-  // 无匹配或关闭时回落组句器自建 spelling 表。全拼/简拼逐位一致、模糊音
-  // 可解率 0→70% 已通过；默认关闭，待真机验证后转正。
-  if (eng) {
-    static const bool k_rime_lattice = [] {
-      const char *e = getenv("RIME_LLM_LATTICE");
-      return e && e[0] != '0';
-    }();
-    if (k_rime_lattice) {
-      auto lat = live_lattice(code);
-      if (lat) {
-        std::vector<rime_llm_ngram::ExternalEdge> ext;
-        ext.reserve(lat->size());
-        for (const auto &le : *lat) {
-          rime_llm_ngram::ExternalEdge x;
-          x.start = static_cast<uint16_t>(le.start);
-          x.end = static_cast<uint16_t>(le.end);
-          x.syllable = le.syllable;
-          // Rime SpellingType → 组句器边类（2026-12-03 成本表）：
-          //   0 kNormalSpelling  → 0 全拼（罚 0）
-          //   1 kFuzzySpelling   → 2 模糊（罚 log 0.5）
-          //   2 kAbbreviation /
-          //   3 kCompletion      → 1 简拼/补全（罚 log 0.1 / 更大的补全语义）
-          //   4/5 ambiguous/invalid → 1（按非全拼处理，不参与全拼剪枝）
-          uint8_t t = 0;
-          if (le.type == 1)
-            t = 2;   // kFuzzySpelling
-          else if (le.type != 0)
-            t = 1;   // 非全拼
-          x.type = t;
-          ext.push_back(std::move(x));
-        }
-        eng->SetExternalLattice(code, ext);
-      } else {
-        eng->ClearExternalLattice();
-      }
-    } else {
-      eng->ClearExternalLattice();
-    }
-  }
-  if (eng)
-    out = eng->GenerateCached(code, ctx, p);
-  if (out.empty())  // 诊断（2026-11-23 晚）：空结果也要可见
-    log_msg("ngram: generate empty code='%s' ctxlen=%zu eng=%d",
-            code.c_str(), ctx.size(), eng ? 1 : 0);
-  return out;
-}
+// 2026-12-03：N-gram 组句器（万象 .gram + 词库）已整体退役——整句模式
+// 只保留 LLM beam。llm_ngram.cc 已从构建移除；本文件只保留 llm_ngram.h
+// 的 Sentence::Word 类型给音节化辅助函数用（显示/Tab 仍需词边界）。
 
 // ============================================================
 // commit-history fallback state (engine thread only: OnCommit sink
@@ -5858,152 +5712,8 @@ void LlmRerankTranslation::Collect() {
     allc.swap(kept);
   }
 
-  if (g_sentence_mode && g_ngram_group && simp_on &&
-      (seg_end_ - seg_start_) >= 3) {
-    // 2026-11-24 修（真机报障"确认第一个词后候选变乱/不再确认"）：
-    // Collect 的 `input_` **本身就是活动段切片**（Apply 已按段边界 substr 过，
-    // 见 LlmRerankTranslation 构造调用），而 seg_start_/seg_end_ 是**原串
-    // 坐标**——此前再 substr 一次 = 双重偏移，Select 后切片变 'i'、生成器
-    // 按错误码出"哦正常"这类垃圾候选。直接用 input_。
-    const std::string &code_g = input_;
-    log_msg("ngram: inject code='%s' seg=[%d,%d) simp_on=%d", code_g.c_str(),
-            (int)seg_start_, (int)seg_end_, (int)simp_on);
-    std::string sid;
-    if (engine_ && engine_->schema())
-      sid = engine_->schema()->schema_id();
-    std::string gctx = ctx_;
-    if (g_prefix_confirm) {
-      std::string conf = ConfirmedPrefixText(engine_->context());
-      if (!conf.empty())
-        gctx += conf;
-    }
-    // 2026-12-01 Phase 2（A/B）：原生 sentence 作为组句/概率源，不再调自研
-    // 引擎。方案键 llm_rerank/native_sent（或 RIME_LLM_NATIVE_SENT）启用。
-    const bool native_sent = g_native_sent;
-    if (native_sent) {
-      for (const auto &c : allc) {
-        const Sentence *s = cand_sentence(c);
-        if (!s || c->start() != seg_start_)
-          continue;
-        const std::string &txt = c->text();
-        if (txt.empty() || gen_info.count(txt))
-          continue;
-        // 与自研引擎同口径：partial（尾部裁剪）句也进 gen_info/概率表，
-        // 只有满覆盖句进 gen_fulls/显示槽。
-        const bool full = c->end() == seg_end_;
-        NgramGenInfo gi;
-        if (!s->components().empty())
-          gi.lead = s->components()[0].text;
-        gi.lead_end = sentence_lead_end(s);
-        gi.score = s->weight();
-        gen_info[txt] = gi;
-        gen_texts.push_back(txt);
-        if (full && gen_fulls.size() < 5) {
-          rime_llm_ngram::Sentence ns;
-          ns.text = txt;
-          ns.score = s->weight();
-          sentence_words(s, &ns.words);
-          gen_fulls.push_back(std::move(ns));
-        }
-        if (full && gen_disp_text.empty())
-          gen_disp_text = txt;
-      }
-      log_msg("ngram: native sent=%zu fulls=%zu disp='%s'", gen_texts.size(),
-              gen_fulls.size(), gen_disp_text.c_str());
-    } else {
-    std::vector<rime_llm_ngram::Sentence> gen =
-        ngram_generate(code_g, gctx, sid);
-    if (!gen.empty()) {
-      std::vector<an<Candidate>> merged;
-      std::map<std::string, char> seen_t;   // 只装"注入/去重"的显示那 1 条
-      std::map<std::string, char> gen_seen; // 组句内部去重（概率表用）
-      bool display_done = false;
-      for (const auto &s : gen) {
-        if (s.text.empty() || gen_seen.count(s.text))
-          continue;
-        gen_seen[s.text] = 1;
-        // 覆盖校验（2026-11-24 + 2026-11-29 裁剪）：裁剪后的句只覆盖完整
-        // 音节前缀，**不进显示**（partial 冒充满覆盖会顶掉引擎候选）；但
-        // 必须进概率表——前缀确认的 lead / 句末音节数靠它。
-        bool covers = !s.words.empty();
-        int prev_end = 0;
-        for (const auto &w : s.words) {
-          if (w.code_end <= prev_end) {
-            covers = false;
-            break;
-          }
-          prev_end = w.code_end;
-        }
-        const bool full = covers && prev_end == (int)code_g.size();
-        NgramGenInfo gi;
-        if (!s.words.empty()) {
-          gi.lead = s.words[0].word;
-          gi.lead_end = s.words[0].code_end;
-        }
-        gi.score = s.score;
-        gen_info[s.text] = gi;
-        gen_texts.push_back(s.text);
-        if (!full) {
-          log_msg("ngram: drop display partial '%s' cover=%d/%d",
-                  s.text.c_str(), prev_end, (int)code_g.size());
-          continue;
-        }
-        if (gen_fulls.size() < 5)
-          gen_fulls.push_back(s);   // 句子 CE 候选（满覆盖，ngram 序）
-        // 2026-11-24 用户报障「象/向/想 等整字从候选里消失」：只把**显示
-        // 置顶的那 1 条**（ngram 序第 1 条满覆盖）注入并登记去重；其余只进
-        // gen_info 供前缀概率。
-        if (!display_done) {
-          display_done = true;
-          gen_disp_text = s.text;
-          seen_t[s.text] = 1;
-          // 组句候选音节化（2026-11-28）：Phrase + 预置 preedit/音节顶点
-          //——修「组合区无音节分隔」与「Tab（音节跳）失效」；关回
-          // RIME_LLM_NGRAM_SYLL=0 即旧裸 SimpleCandidate（对拍用）。
-          if (ngram_syll_on()) {
-            std::vector<size_t> vts;
-            ngram_syll_vertices(code_g, s.words, &vts);
-            std::string pre = ngram_preedit(engine_, code_g, vts);
-            log_msg("ngram: syll verts=%zu pre='%s'", vts.size(),
-                    pre.c_str());
-            merged.push_back(New<NgramGroupPhrase>(
-                seg_start_, seg_end_, s.text, pre, std::move(vts)));
-          } else {
-            merged.push_back(an<Candidate>(new SimpleCandidate(
-                "ngram_group", seg_start_, seg_end_, s.text)));
-          }
-          // [整句词频归因]（2026-11-26）：显示句词路径登记（cap 16 FIFO；
-          // 同窗重复查询会重复登记——OnCommit 从尾向头匹配即得最新）
-          NgPathRec rec;
-          rec.text = s.text;
-          rec.code = code_g;
-          rec.words.reserve(s.words.size());
-          for (const auto &w : s.words)
-            rec.words.emplace_back(w.word, w.code_end);
-          g_ng_paths.push_back(std::move(rec));
-          if (g_ng_paths.size() > 16)
-            g_ng_paths.erase(g_ng_paths.begin());
-        }
-      }
-      for (const auto &c : allc) {
-        // 2026-12-01 Phase 1：grammar 组件启用后 script_translator 会自带一条
-        // 原生 sentence（type=="sentence"）。模式 3/4 已有自研满句注入时丢弃
-        // 原生句，避免同窗两条满句竞争/重复；模式 2 无注入（gen_disp_text 空）
-        // 时保留原生句，由下方唯一句子槽选为显示句。
-        if (!gen_disp_text.empty() && cand_is_sentence(c))
-          continue;
-        if (!seen_t.count(c->text()))
-          merged.push_back(c);
-      }
-      allc.swap(merged);
-    }
-    }  // else (!native_sent)
-  } else if ((seg_end_ - seg_start_) >= 3) {
-    // 诊断（2026-11-23 晚）：组句未注入时给出具体门控值
-    log_msg("ngram: no-inject sent=%d ng=%d simp_on=%d len=%d",
-            (int)g_sentence_mode, (int)g_ngram_group, (int)simp_on,
-            (int)(seg_end_ - seg_start_));
-  }
+  // 2026-12-03：ngram 组句注入块已删（整句模式只保留 LLM beam；旧方案残留
+  // ngram_group 键读取端忽略）。beam 候选在上方已注入 allc。
 
   // 整句模式准入（2026-11-24 用户定案，取代 2026-11-22「满覆盖优先
   // 占满评分窗」）：层1 词频在**等长词 + 子词**里统一取前 max_candidates，
@@ -7953,23 +7663,9 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
     } else if (config->GetBool("llm_rerank/two_code_sentence", &b)) {
       p.has_sentence = true; p.sentence_mode = b;
     }
-    // 前缀自动确认（2026-11-30 恢复独立键）：缺键 = 跟随 ngram_group
-    //（旧方案行为不变）；GUI 四模式写显式 true/false。
-    if (config->GetBool("llm_rerank/prefix_confirm", &b)) {
-      p.has_prefix_confirm = true; p.prefix_confirm = b;
-    }
-    // N-gram 组句候选（2026-11-23 第②段）：开关 + 输出字形门
-    if (config->GetBool("llm_rerank/ngram_group", &b)) {
-      p.has_ngram_group = true; p.ngram_group = b;
-    }
-    // 2026-12-01 Phase 2：原生 sentence 作为组句/概率源（默认关）。
-    if (config->GetBool("llm_rerank/native_sent", &b)) {
-      p.has_native_sent = true; p.native_sent = b;
-    }
-    // 2026-12-01：候选侧动态前缀（默认关；开 = 取代旧 lead 门）。
-    if (config->GetBool("llm_rerank/prefix_dyn", &b)) {
-      p.has_prefix_dyn = true; p.prefix_dyn = b;
-    }
+    // 2026-12-03：前缀自动确认 / N-gram 组句 / native_sent / prefix_dyn 随
+    // 统一整句模式（LLM beam）整体退役——旧方案里的这四个键读取端忽略，
+    // llm_apply_params 恒置 false。保存时由 GUI 写 false。
     // 输出字形门（2026-11-23 晚修）：组句词表 = 万象简体，只在方案输出
     // 简体时注入。判据 = `engine/filters` 里确有 simplifier（排除 s2t 反向
     // 转换）。**不能只看 simplifier/option_name**：朙月 luna_pinyin 的
@@ -8005,7 +7701,7 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
       // rawpfx 已删（2026-11-24：prefix_confirm 并入 ngram_group，pfx 恒随 ng）
       bool raw_sent = false, raw_ng = false;
       config->GetBool("llm_rerank/sentence_mode", &raw_sent);
-      config->GetBool("llm_rerank/ngram_group", &raw_ng);
+      (void)raw_ng;   // ngram_group 已退役，不再读取
       an<ConfigList> fl = config->GetList("engine/filters");
       an<ConfigValue> fv0 = fl ? As<ConfigValue>(fl->GetAt(0)) : nullptr;
       log_msg("gate: sent=%d pfx=%d ngram=%d simp=%d rawsent=%d rawng=%d "

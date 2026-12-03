@@ -4,11 +4,8 @@ aux_source_directory(rime/algo rime_algo_src)
 aux_source_directory(rime/config rime_config_src)
 aux_source_directory(rime/dict rime_dict_src)
 aux_source_directory(rime/gear rime_gears_src)
-# LLM ngram 组句器（2026-11-23 整句模式第②段）：aux_source_directory 是
-# configure 期快照，新增文件必须显式追加（改本行后需重跑一次 cmake configure；
-# scripts\build_rime_inc.bat 直接调 rime.vcxproj，不会触发 ZERO_CHECK）。
-list(APPEND rime_gears_src
-  ${CMAKE_CURRENT_SOURCE_DIR}/rime/gear/llm_ngram.cc)
+# 2026-12-03：N-gram 组句器（llm_ngram.cc）已退役删除——整句模式只保留
+# LLM beam；剩下的 llm_ngram.h 仅提供 Sentence::Word 类型给音节化辅助用。
 aux_source_directory(rime/lever rime_levers_src)
 if(rime_plugins_library)
   aux_source_directory(../plugins rime_plugins_src)
