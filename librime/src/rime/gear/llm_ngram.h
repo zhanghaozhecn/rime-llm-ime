@@ -52,6 +52,17 @@ struct Sentence {
   double score = 0.0;
 };
 
+// 一组外部音节边（2026-12-03）：由 librime 的 SyllableGraph 适配层提供，
+// 让 ngram 与 LLM 共用同一套音节切分（全拼/简拼/模糊音/双拼）。
+// syllable = 规范全拼拼写；type 为组句器边类（0 全拼 / 1 简拼-补全 /
+// 2 模糊），由 llm_filter 从 Rime SpellingType 映射。
+struct ExternalEdge {
+  uint16_t start = 0;
+  uint16_t end = 0;
+  std::string syllable;
+  uint8_t type = 0;
+};
+
 class Engine {
  public:
   Engine();
@@ -86,6 +97,14 @@ class Engine {
   std::vector<Sentence> GenerateCached(const std::string& code,
                                        const std::string& context,
                                        const Params& params);
+
+  // 外部音节格（2026-12-03，RimeLattice 适配）：设置后，下一次
+  // Generate/GenerateCached 在 code 完全一致时改用该格（不再走 BuildGraph）。
+  // 用于源码版把 script_translator 的 SyllableGraph 共享给组句器；插件版
+  // 不调用（保持自建 spelling 表）。edges 的 syllable 为规范全拼。
+  void SetExternalLattice(const std::string& code,
+                          const std::vector<ExternalEdge>& edges);
+  void ClearExternalLattice();
 
 #ifdef NGRAM_DBG
   // 调试：按词文本找音节 ID 序列（仅本地 harness，生产不编译）。

@@ -41,10 +41,20 @@ constexpr char kCacheMagic[8] = {'R', 'L', 'N', 'X', '1', '\0', '\0', '\0'};
 // 缓存 v2（2026-11-30）：词条键从「全拼码串」改为「音节 ID 序列」，保留音节
 // 边界，供音节格（全拼/简拼混合）按音节路径查词。v1 缓存自动失效重建。
 constexpr uint32_t kCacheVersion = 2;
-// 音节边类型罚分（对齐 librime syllabifier：簡拼 log(0.1)、補全 log(0.05)；
-// 一期只做全拼 + 简拼，补全边暂不生成）。
+// 音节边类型罚分（对齐 librime syllabifier：簡拼 log(0.1)、補全 log(0.05)、
+// 模糊 log(0.5)；内部 forms 只产 0/1，模糊类型 2 仅来自 RimeLattice 适配层）。
 constexpr double kAbbrevPenalty = -2.302585092994046;   // log(0.1)
 constexpr double kCompletionPenalty = -2.995732273553991;  // log(0.05)
+constexpr double kFuzzyPenalty = -0.6931471805599453;   // log(0.5)
+// 边类型（SylEdge.type）：0 = 全拼，1 = 简拼/补全（可被全拼路径剪掉），
+// 2 = 模糊（librime 中模糊边免疫全拼剪枝，只按 kFuzzyPenalty 计罚）。
+inline double edge_type_penalty(uint8_t type) {
+  if (type == 0)
+    return 0.0;
+  if (type == 1)
+    return kAbbrevPenalty;
+  return kFuzzyPenalty;
+}
 constexpr size_t kMaxWordSyllables = 8;  // 单条词读音音节数上限（对齐青简 span）
 
 // ── UTF-8 ──────────────────────────────────────────────────────────────
@@ -679,7 +689,7 @@ struct RawEntry {
 // 音节 spelling 形式（输入侧）：同一拼写可对应多个音节（简拼首字母歧义）。
 struct SylForm {
   uint16_t syl = 0;
-  uint8_t type = 0;   // 0 = 全拼（罚 0），1 = 简拼（kAbbrevPenalty）
+  uint8_t type = 0;   // 0 = 全拼（罚 0），1 = 简拼/补全，2 = 模糊
 };
 
 // 音节格的一条边：消费 code[start, end)，落到音节 syl。
@@ -848,6 +858,18 @@ struct Engine::Impl {
   void BuildForms();
   // 输入码 → 音节格（整码全拼可达时只留全拼边）。
   SylGraph BuildGraph(const std::string& code) const;
+  // 外部音节格（2026-12-03）：Rime SyllableGraph 适配层提供，syllable 已映射
+  // 到本引擎的 syl_ids；与 BuildGraph 走同一套 finalize（全拼剪枝/音节统计）。
+  SylGraph BuildExternalGraph(const std::string& code) const;
+  bool ext_valid = false;
+  std::string ext_code;
+  struct ExtEdge {
+    uint16_t start = 0;
+    uint16_t end = 0;
+    uint16_t syl = 0;
+    uint8_t type = 0;
+  };
+  std::vector<ExtEdge> ext_edges;
   std::vector<std::string> TrimPrefixes(const std::string& code,
                                         const SylGraph& graph) const;
   // 音节 ID → 拼写（0 号占位）。forms 由它派生。
@@ -1363,15 +1385,17 @@ SylGraph Engine::Impl::BuildGraph(const std::string& code) const {
     }
   }
 
-  // 镜像 librime：整码存在全拼路径时只保留全拼边（简拼/补全路径被剪掉），
-  // 保证「完全打全拼」的输入与旧版逐位一致；混合/纯简拼才启用缩写边。
+  // 镜像 librime：整码存在「type ≤ 模糊」路径时只保留全拼/模糊边（简拼/补全
+  // 路径被剪掉），保证「完全打全拼」的输入与旧版逐位一致；混合/纯简拼才启用
+  // 缩写边。type 2（模糊）免疫该剪枝（与 librime「fuzzy 不被 normal 剪掉」
+  // 同理），所以 reach 认可 type 0/2，仅移除 type 1。
   std::vector<char> reach(n + 1, 0);
   reach[0] = 1;
   for (int i = 0; i < n; ++i) {
     if (!reach[static_cast<size_t>(i)]) continue;
     for (size_t k = 0; k < g.edges[static_cast<size_t>(i)].size(); ++k) {
       const SylEdge& e = g.edges[static_cast<size_t>(i)][k];
-      if (e.type == 0) reach[e.end] = 1;
+      if (e.type != 1) reach[e.end] = 1;
     }
   }
   if (reach[static_cast<size_t>(n)]) {
@@ -1379,18 +1403,18 @@ SylGraph Engine::Impl::BuildGraph(const std::string& code) const {
     for (size_t i = 0; i <= static_cast<size_t>(n); ++i) {
       std::vector<SylEdge>& es = g.edges[i];
       es.erase(std::remove_if(es.begin(), es.end(),
-                              [](const SylEdge& e) { return e.type != 0; }),
+                              [](const SylEdge& e) { return e.type == 1; }),
                es.end());
     }
   }
 
-  // 是否存在「消费 ≥2 字母的全拼边」：没有 = 整码只能是简拼/单字母音节，
+  // 是否存在「消费 ≥2 字母的全拼/模糊边」：没有 = 整码只能是简拼/单字母音节，
   // 词边可全由首字母索引给出，跳过音节前缀 DFS（纯简拼长码的关键提速）。
   g.has_multi_normal = false;
   for (size_t i = 0; i <= static_cast<size_t>(n); ++i) {
     const std::vector<SylEdge>& es = g.edges[i];
     for (size_t k = 0; k < es.size(); ++k) {
-      if (es[k].type == 0 && es[k].end > i + 1) {
+      if (es[k].type != 1 && es[k].end > i + 1) {
         g.has_multi_normal = true;
         break;
       }
@@ -1401,6 +1425,78 @@ SylGraph Engine::Impl::BuildGraph(const std::string& code) const {
   // 最远可达位置 + 最大/最小音节数（min_syllables 门 / 裁剪用）。
   // 门用**最小**音节数：同一码可能有退化的多音节切分（jintiantq 可切 4 或
   // 6 音节），取最小 = 最贴近用户意图的切分，避免简拼短句被误判成「长句」。
+  std::vector<char> ok(n + 1, 0);
+  std::vector<int> smax(n + 1, -1);
+  std::vector<int> smin(n + 1, 1 << 28);
+  ok[0] = 1;
+  smax[0] = 0;
+  smin[0] = 0;
+  int farthest = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!ok[static_cast<size_t>(i)]) continue;
+    for (size_t k = 0; k < g.edges[static_cast<size_t>(i)].size(); ++k) {
+      const SylEdge& e = g.edges[static_cast<size_t>(i)][k];
+      ok[e.end] = 1;
+      if (smax[static_cast<size_t>(i)] >= 0 &&
+          smax[static_cast<size_t>(i)] + 1 > smax[e.end])
+        smax[e.end] = smax[static_cast<size_t>(i)] + 1;
+      if (smin[static_cast<size_t>(i)] + 1 < smin[e.end])
+        smin[e.end] = smin[static_cast<size_t>(i)] + 1;
+      if (e.end > farthest) farthest = e.end;
+    }
+  }
+  g.farthest = farthest;
+  g.nsyl_max = smax[static_cast<size_t>(farthest)];
+  g.nsyl_min = smin[static_cast<size_t>(farthest)] < (1 << 28)
+                   ? smin[static_cast<size_t>(farthest)]
+                   : 0;
+  return g;
+}
+
+// 外部音节格 → SylGraph（finalize 与 BuildGraph 完全同口径）。
+SylGraph Engine::Impl::BuildExternalGraph(const std::string& code) const {
+  SylGraph g;
+  const int n = static_cast<int>(code.size());
+  g.edges.resize(static_cast<size_t>(n) + 1);
+  if (n <= 0) return g;
+  for (const ExtEdge& e : ext_edges) {
+    if (e.end > static_cast<uint16_t>(n) || e.start >= e.end) continue;
+    g.edges[e.start].push_back({e.end, e.syl, e.type});
+  }
+
+  // 镜像 librime：整码存在「type ≤ 模糊」路径时只保留全拼/模糊边（简拼/补全
+  // 剪掉；模糊免疫，见 BuildGraph 同段注释）。
+  std::vector<char> reach(n + 1, 0);
+  reach[0] = 1;
+  for (int i = 0; i < n; ++i) {
+    if (!reach[static_cast<size_t>(i)]) continue;
+    for (size_t k = 0; k < g.edges[static_cast<size_t>(i)].size(); ++k) {
+      const SylEdge& e = g.edges[static_cast<size_t>(i)][k];
+      if (e.type != 1) reach[e.end] = 1;
+    }
+  }
+  if (reach[static_cast<size_t>(n)]) {
+    g.normal_only = true;
+    for (size_t i = 0; i <= static_cast<size_t>(n); ++i) {
+      std::vector<SylEdge>& es = g.edges[i];
+      es.erase(std::remove_if(es.begin(), es.end(),
+                              [](const SylEdge& e) { return e.type == 1; }),
+               es.end());
+    }
+  }
+
+  g.has_multi_normal = false;
+  for (size_t i = 0; i <= static_cast<size_t>(n); ++i) {
+    const std::vector<SylEdge>& es = g.edges[i];
+    for (size_t k = 0; k < es.size(); ++k) {
+      if (es[k].type != 1 && es[k].end > i + 1) {
+        g.has_multi_normal = true;
+        break;
+      }
+    }
+    if (g.has_multi_normal) break;
+  }
+
   std::vector<char> ok(n + 1, 0);
   std::vector<int> smax(n + 1, -1);
   std::vector<int> smin(n + 1, 1 << 28);
@@ -1740,7 +1836,7 @@ std::vector<Sentence> Engine::Impl::GenerateCore(
               const uint16_t end = it->second[ei].first;
               const uint8_t type = it->second[ei].second;
               ++visits;
-              const double np = pen + (type ? kAbbrevPenalty : 0.0);
+              const double np = pen + edge_type_penalty(type);
               // 精确词序列 = 块首 len == depth+1 的条目（每序列一个 CodeMeta）。
               if (cs[bl.lo].len == depth + 1) {
                 const CodeMeta& m = cs[bl.lo];
@@ -2075,7 +2171,10 @@ std::vector<Sentence> Engine::Generate(const std::string& code,
                                        const Params& p) {
   std::lock_guard<std::mutex> lock(impl_->mu);
   const std::string prev_tail = ContextTail(context, p.ctx_tail);
-  const SylGraph graph = impl_->BuildGraph(code);
+  const SylGraph graph =
+      (impl_->ext_valid && impl_->ext_code == code)
+          ? impl_->BuildExternalGraph(code)
+          : impl_->BuildGraph(code);
   if (p.min_syllables > 0 && graph.nsyl_min < p.min_syllables)
     return std::vector<Sentence>();
   int m_used = 0;
@@ -2121,7 +2220,10 @@ std::vector<Sentence> Engine::GenerateCached(const std::string& code,
   }
 
   const bool trim = NgramTrimOn();
-  const SylGraph graph = impl_->BuildGraph(code);
+  const SylGraph graph =
+      (impl_->ext_valid && impl_->ext_code == code)
+          ? impl_->BuildExternalGraph(code)
+          : impl_->BuildGraph(code);
   const bool gate = params.min_syllables > 0 &&
                     graph.nsyl_min < params.min_syllables;
   std::vector<std::string> prefixes =
@@ -2170,6 +2272,38 @@ std::vector<Sentence> Engine::GenerateCached(const std::string& code,
   impl_->incr_n_last = static_cast<int>(eff.size());
   impl_->incr_m_last = m_used;
   return out;
+}
+
+void Engine::SetExternalLattice(const std::string& code,
+                                const std::vector<ExternalEdge>& edges) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->ext_edges.clear();
+  impl_->ext_edges.reserve(edges.size());
+  // 词表音节 ID → 拼写是 syl_names（常驻）；syl_ids 是构建期反向表，载入后
+  // 已清空，这里临时重建。
+  std::unordered_map<std::string, uint16_t> by_name;
+  by_name.reserve(impl_->syl_names.size());
+  for (size_t i = 1; i < impl_->syl_names.size(); ++i)
+    by_name.emplace(impl_->syl_names[i], static_cast<uint16_t>(i));
+  for (const ExternalEdge& e : edges) {
+    auto it = by_name.find(e.syllable);
+    if (it == by_name.end()) continue;  // 词表无此音节：无词边可用
+    Impl::ExtEdge x;
+    x.start = e.start;
+    x.end = e.end;
+    x.syl = it->second;
+    x.type = e.type;
+    impl_->ext_edges.push_back(x);
+  }
+  impl_->ext_code = code;
+  impl_->ext_valid = true;
+}
+
+void Engine::ClearExternalLattice() {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->ext_valid = false;
+  impl_->ext_edges.clear();
+  impl_->ext_code.clear();
 }
 
 }  // namespace rime_llm_ngram

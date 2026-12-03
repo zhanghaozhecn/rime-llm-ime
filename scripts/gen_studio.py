@@ -180,8 +180,6 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // 但处理器不触发——独立 Setup.exe 正常）。gen 尾部有 case 集合自检。
         case IDC_MODE_WORD:
         case IDC_MODE_SENT:
-        case IDC_MODE_NGRAM:
-        case IDC_MODE_PREFIX:
           on_mode_click(); return 0;
         case IDC_BROWSE: on_browse(); return 0;
         case IDC_BENCH: on_bench_threads(); return 0;

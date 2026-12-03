@@ -50,6 +50,18 @@ void g_llm_user_source_entries(vector<LedgerSrcEntry>* out);
 // 组句音节化（2026-11-30）：把本方案的音节集合发布给 llm_filter——组句候选
 // 的词内音节切分与引擎 syllabifier 同源，不再依赖本机派生的 syll_chars.tsv。
 void g_llm_publish_syllabary(const void* src, const Syllabary& syl);
+// 音节格共享（2026-12-03）：把本方案 syllabifier 的 SyllableGraph 转成
+// (start,end,规范全拼,SpellingType,credibility) 发布给 llm_filter；ngram 与
+// LLM 组句共用同一套全拼/简拼/模糊音/双拼切分。
+struct LlmLatticeEdge {
+  int start;
+  int end;
+  std::string syllable;
+  int type;
+  double credibility;
+};
+void g_llm_publish_lattice(const void* src, const std::string& code,
+                           std::vector<LlmLatticeEdge> edges);
 
 static bool user_source_on() {
   static const bool off = [] {
@@ -125,6 +137,7 @@ class ScriptSyllabifier : public PhraseSyllabifier {
   bool IsCorrection(const Code& code, size_t code_length) const;
 
   const SyllableGraph& syllable_graph() const { return syllable_graph_; }
+  const string& input() const { return input_; }
 
  protected:
   ScriptTranslator* translator_;
@@ -711,9 +724,10 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
   // 组句音节化（2026-11-30）：把本方案音节集合发布给 llm_filter（按主 table
   // 指针去重，换方案/换 dict 才重发）。组句候选的词内切分因此与引擎
   // syllabifier 同源，不再依赖本机派生的 syll_chars.tsv。
+  an<Table> table;
   if (dict) {
     static const void* published = nullptr;
-    an<Table> table = dict->primary_table();
+    table = dict->primary_table();
     if (table && table.get() != published) {
       Syllabary syllabary;
       if (table->GetSyllabary(&syllabary))
@@ -723,6 +737,32 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
   }
   size_t consumed = syllabifier_->BuildSyllableGraph(*dict->prism());
   const auto& syllable_graph = syllabifier_->syllable_graph();
+  // 音节格共享（2026-12-03）：按当前输入把 syllabifier 的 SyllableGraph 发布
+  // 给 llm_filter（组句器/LLM 共用）。只在有 table 且输入非空时发；每条边带
+  // 规范全拼 + SpellingType + credibility。A/B 开关 RIME_LLM_LATTICE=1。
+  // 2026-12-03 起默认开启（统一整句模式依赖 Rime 音节格做全拼/简拼/模糊/
+  // 双拼切分）；RIME_LLM_LATTICE=0 可回退。
+  static const bool k_publish_lattice = [] {
+    const char* e = getenv("RIME_LLM_LATTICE");
+    return !(e && e[0] == '0');
+  }();
+  if (k_publish_lattice && table && !syllabifier_->input().empty()) {
+    std::vector<LlmLatticeEdge> les;
+    for (const auto& v : syllable_graph.edges) {
+      const int start = static_cast<int>(v.first);
+      for (const auto& e : v.second) {
+        const int end = static_cast<int>(e.first);
+        for (const auto& sp : e.second) {
+          std::string syl = table->GetSyllableById(sp.first);
+          if (syl.empty()) continue;
+          les.push_back({start, end, std::move(syl),
+                         static_cast<int>(sp.second.type),
+                         sp.second.credibility});
+        }
+      }
+    }
+    g_llm_publish_lattice(table.get(), syllabifier_->input(), std::move(les));
+  }
   const double t1 = tm ? probe_now_ms() : 0.0;
   bool predict_word = translator_->enable_word_completion() &&
                       start_ + consumed == end_of_input_;
