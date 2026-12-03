@@ -144,6 +144,16 @@ void RimeWithWeaselHandler::Initialize() {
     rime_api->config_close(&config);
   }
   m_last_schema_id.clear();
+
+  // 2026-12-03 启动预热 LLM 模型：llm_filter 的构造函数（引擎组件初始化时）
+  // 在 enabled 时启动异步加载；此前只有首次会话/首次按键才触发，冷启动后
+  // 头几键全部落 skip=model_loading（真机 server 启动 14s 后打字仍如此）。
+  // 这里建一个一次性会话触发默认方案组件构造后立即销毁——不占会话、不处理
+  // 按键；方案未启用 llm_rerank 时构造器自身不会加载。会话表在服务器
+  // dispatch 线程启动前无人并发访问，此处创建是安全的。
+  RimeSessionId warm_id = rime_api->create_session();
+  if (warm_id)
+    rime_api->destroy_session(warm_id);
 }
 
 void RimeWithWeaselHandler::Finalize() {

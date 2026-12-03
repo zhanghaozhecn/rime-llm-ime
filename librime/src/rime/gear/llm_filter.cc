@@ -86,6 +86,21 @@ static const llama_vocab *g_vocab = nullptr;
 static std::mutex g_mutex;
 static std::atomic<bool> g_loaded{false};
 static std::atomic<bool> g_loading{false};
+// 2026-12-03 加载失败与「加载中」区分（真机排查：模型缺失/路径错时每键都落
+// skip=model_loading，语料/面板与正常冷加载无法区分）。失败后 5s 内不再重试
+// （避免每键一次失败落盘/日志）；重试成功即清除。
+static std::atomic<bool> g_load_failed{false};
+static std::atomic<int64_t> g_load_fail_ms{0};
+
+static int64_t steady_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+// 未就绪时的 skip 原因：失败 > 加载中。
+static const char* not_ready_reason() {
+  return g_load_failed.load() ? "model_failed" : "model_loading";
+}
 
 // schema llm_rerank/ section (defaults match the old project):
 //   enabled: true|false — false disables rerank entirely (pass-through)
@@ -2758,6 +2773,11 @@ static void load_model_async() {
   }
   if (g_loaded.load() || g_loading.load())
     return;
+  // 失败冷却（2026-12-03）：模型缺失/路径错时每键都会走到这里重试（llama
+  // 每次都要开文件/建 backend），5s 内只保留失败状态、不再重试。
+  if (g_load_failed.load() && steady_ms() - g_load_fail_ms.load() < 5000)
+    return;
+  g_load_failed.store(false);
   g_loading.store(true);
 
   std::thread([]() {
@@ -2786,7 +2806,9 @@ static void load_model_async() {
 
     g_model = llama_model_load_from_file(g_model_path.c_str(), mparams);
     if (!g_model) {
-      log_error("failed to load model");
+      log_error("failed to load model: %s", g_model_path.c_str());
+      g_load_failed.store(true);
+      g_load_fail_ms.store(steady_ms());
       g_loading.store(false);
       return;
     }
@@ -2822,9 +2844,11 @@ static void load_model_async() {
 
     g_ctx = llama_init_from_model(g_model, cparams);
     if (!g_ctx) {
-      log_error("failed to create context");
+      log_error("failed to create context: %s", g_model_path.c_str());
       llama_model_free(g_model);
       g_model = nullptr;
+      g_load_failed.store(true);
+      g_load_fail_ms.store(steady_ms());
       g_loading.store(false);
       return;
     }
@@ -2900,6 +2924,9 @@ static void unload_model() {
     reset_sent_base_state();
     log_msg("model unloaded");
   }
+  // 下次启用/改路径后立即允许重新尝试（不受失败冷却影响）
+  g_load_failed.store(false);
+  g_load_fail_ms.store(0);
 }
 
 // ============================================================
@@ -5857,8 +5884,9 @@ void LlmRerankTranslation::Collect() {
     window_vec = texts_of(candidates_, 20);
   } else {
     // 未加载/单候选: 引擎原序（行为与两层之前一致）
-    live_send(std::string("S|") + now_hms() + "|" +
-              (allc.size() < 2 ? "few_candidates" : "model_loading") + "|" +
+    const char* reason =
+        allc.size() < 2 ? "few_candidates" : not_ready_reason();
+    live_send(std::string("S|") + now_hms() + "|" + reason + "|" +
               live_esc(input_) + "|" + src_);
     for (size_t i = 0; i < allc.size(); i++) {
       if (i < (size_t)(g_ce_cands > 0 ? g_ce_cands : 10))
@@ -5868,8 +5896,7 @@ void LlmRerankTranslation::Collect() {
     }
     window_vec = texts_of(candidates_, 20);
     write_w(wid, src_, input_, wctx, engine_vec, window_vec, {}, g_user_tick,
-            "skip", allc.size() < 2 ? "few_candidates" : "model_loading",
-            false, "");
+            "skip", reason, false, "");
     w_written = true;
   }
 
@@ -8564,12 +8591,13 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
   }
 
   if (!g_loaded.load()) {
+    const char* reason = not_ready_reason();
     std::string wid = new_event_id("W", g_user_tick);
-    write_w(wid, src, code, ctx, {}, {}, {}, g_user_tick, "skip",
-            "model_loading", false, "");
-    live_send(std::string("S|") + now_hms() + "|model_loading|" +
+    write_w(wid, src, code, ctx, {}, {}, {}, g_user_tick, "skip", reason,
+            false, "");
+    live_send(std::string("S|") + now_hms() + "|" + reason + "|" +
               live_esc(code) + "|" + src);
-    return translation;  // model still loading, keep original order
+    return translation;  // model not ready, keep original order
   }
 
   return New<LlmRerankTranslation>(translation, code, seg_start, seg_end,
