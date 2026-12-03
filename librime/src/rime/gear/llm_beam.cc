@@ -743,7 +743,12 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
             next_out[0].push_back(kv);
           continue;
         }
-        if (dst >= reuse_until && dst < reuse_common && dst <= n) {
+        // 只重放「父位置在冻结区」的转移（src < reuse_until）：这些父假设
+        // 本键不会再被展开，缺少它们会丢路径；src ≥ reuse_until 的转移会被
+        // 本键重新生成，若同时重放就会把同一质量算两遍（logaddexp 膨胀，
+        // 实测 shuiwudaochu 各句 +1~2 nats、首选翻转）。
+        if (src > 0 && src < reuse_until && dst >= reuse_until &&
+            dst < reuse_common && dst <= n) {
           Hyp h;
           h.text = ch.text;
           h.tseq = ch.tseq;
