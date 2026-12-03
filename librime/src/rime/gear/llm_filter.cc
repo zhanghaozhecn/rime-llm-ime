@@ -5702,6 +5702,8 @@ void LlmRerankTranslation::Collect() {
   std::vector<an<Candidate>> beam_cands;
   std::set<std::string> beam_texts;   // 置顶候选文本（不参与 CE/tail）
   rime_llm_beam::Result beam_res;
+  bool beam_ok = false;        // 本键 beam 出了句（含不置顶的短码满覆盖词）
+  bool beam_unpinned = false;  // 短码：LLM 句参与融合，不置顶/不出前缀
   // 2026-12-03 晚：整句模式先取消上一键遗留的 CE 任务，避免与 beam 抢
   // CPU（async 任务槽覆盖式；本键的 CE 在 beam 之后再投递）。
   if (g_sentence_mode)
@@ -5724,6 +5726,7 @@ void LlmRerankTranslation::Collect() {
     const bool ok = rime_llm_beam::Beam::Instance().Run(
         input_, normalize_ctx(ctx_), lat ? &lat_edges : nullptr, &beam_res);
     if (ok && beam_res.ok && !beam_res.sentences.empty()) {
+      beam_ok = true;
       const auto &top = beam_res.sentences[0];
       gen_disp_text = top.text;
       for (const auto &s : beam_res.sentences) {
@@ -5768,39 +5771,71 @@ void LlmRerankTranslation::Collect() {
         g_ng_paths.push_back(std::move(rec));
         if (g_ng_paths.size() > 16) g_ng_paths.erase(g_ng_paths.begin());
       };
-      // 候选 1：LLM 句（满覆盖）
-      const size_t full_off = (size_t)(seg_end_ - seg_start_);
-      auto c1 = add_cand(full_off, top.text, top.words);
-      if (c1) {
-        beam_cands.push_back(c1);
-        beam_texts.insert(top.text);
-        add_path(top.text, top.words);
-      }
-      // 候选 2：仅不全自信时给「最长自信前缀」（短于首选句，不额外撑宽候选框）。
-      // 2026-12-03 用户定案：全自信时**只显示候选 1**——长句里再加一条满句
-      // 第二句会把候选框撑得过长。
-      an<Candidate> c2;
-      std::string c2_text;
-      std::vector<rime_llm_beam::Word> c2_words;
-      if (!beam_res.full_confident && !beam_res.prefix.empty() &&
-          beam_res.prefix_end > 0 &&
-          (size_t)beam_res.prefix_end < full_off) {
-        for (const auto &w : top.words) {
-          if (w.code_end > beam_res.prefix_end) break;
-          c2_words.push_back(w);
+      // 2026-12-03 用户定案（真机短码）：**存在满覆盖词**（覆盖整个活动段、
+      // 非引擎组句/联想）时，LLM 句只作为普通满覆盖候选与它们同台比较融合分，
+      // 不置顶、不出自信前缀——短码本就是词级选择，CE/词频更有发言权，也
+      // 避免同一文本重复置顶。
+      bool has_full_word = false;
+      for (const auto &c : allc) {
+        if (cand_is_sentence(c) || cand_is_completion(c)) continue;
+        if (c->start() == seg_start_ && c->end() == seg_end_) {
+          has_full_word = true;
+          break;
         }
-        c2_text = beam_res.prefix;
-        c2 = add_cand((size_t)beam_res.prefix_end, c2_text, c2_words);
       }
-      if (c2 && c2_text != top.text) {
-        beam_cands.push_back(c2);
-        beam_texts.insert(c2_text);
-        add_path(c2_text, c2_words);
+      const size_t full_off = (size_t)(seg_end_ - seg_start_);
+      if (has_full_word) {
+        beam_unpinned = true;
+        // 同文本（非 sentence）候选已在引擎列表 → 不重复注入；否则补一条，
+        // 让它照常进准入/CE/融合/显示序。
+        bool dup = false;
+        for (const auto &c : allc)
+          if (!cand_is_sentence(c) && c->text() == top.text) {
+            dup = true;
+            break;
+          }
+        if (!dup) {
+          auto c1 = add_cand(full_off, top.text, top.words);
+          if (c1) allc.push_back(c1);
+        }
+        log_msg("beam: sents=%zu top='%s' full=%d unpinned(full_word) %.1fms",
+                beam_res.sentences.size(), top.text.c_str(),
+                beam_res.full_confident ? 1 : 0, beam_res.ms);
+      } else {
+        // 候选 1：LLM 句（满覆盖）
+        auto c1 = add_cand(full_off, top.text, top.words);
+        if (c1) {
+          beam_cands.push_back(c1);
+          beam_texts.insert(top.text);
+          add_path(top.text, top.words);
+        }
+        // 候选 2：仅不全自信时给「最长自信前缀」（短于首选句，不额外撑宽候选框）。
+        // 2026-12-03 用户定案：全自信时**只显示候选 1**——长句里再加一条满句
+        // 第二句会把候选框撑得过长。
+        an<Candidate> c2;
+        std::string c2_text;
+        std::vector<rime_llm_beam::Word> c2_words;
+        if (!beam_res.full_confident && !beam_res.prefix.empty() &&
+            beam_res.prefix_end > 0 &&
+            (size_t)beam_res.prefix_end < full_off) {
+          for (const auto &w : top.words) {
+            if (w.code_end > beam_res.prefix_end) break;
+            c2_words.push_back(w);
+          }
+          c2_text = beam_res.prefix;
+          c2 = add_cand((size_t)beam_res.prefix_end, c2_text, c2_words);
+        }
+        if (c2 && c2_text != top.text) {
+          beam_cands.push_back(c2);
+          beam_texts.insert(c2_text);
+          add_path(c2_text, c2_words);
+        }
+        log_msg("beam: sents=%zu top='%s' full=%d ntok=%d pfx='%s' cands=%zu "
+                "%.1fms",
+                beam_res.sentences.size(), top.text.c_str(),
+                beam_res.full_confident ? 1 : 0, beam_res.n_tokens,
+                beam_res.prefix.c_str(), beam_cands.size(), beam_res.ms);
       }
-      log_msg("beam: sents=%zu top='%s' full=%d ntok=%d pfx='%s' cands=%zu %.1fms",
-              beam_res.sentences.size(), top.text.c_str(),
-              beam_res.full_confident ? 1 : 0, beam_res.n_tokens,
-              beam_res.prefix.c_str(), beam_cands.size(), beam_res.ms);
     }
   }
   if (!beam_cands.empty()) {
@@ -5813,6 +5848,14 @@ void LlmRerankTranslation::Collect() {
       merged.push_back(c);
     }
     allc.swap(merged);
+  } else if (beam_ok) {
+    // 不置顶的 LLM 句（短码满覆盖词）：引擎 sentence 仍让位，其余照常
+    // 进准入/CE/融合/显示序。
+    std::vector<an<Candidate>> kept;
+    kept.reserve(allc.size());
+    for (const auto &c : allc)
+      if (!cand_is_sentence(c)) kept.push_back(c);
+    allc.swap(kept);
   }
 
   if (g_sentence_mode && g_ngram_group && simp_on &&
@@ -7692,7 +7735,7 @@ void LlmRerankTranslation::Collect() {
     //    引擎序。
     // 旧版 sent_ce 关闭时用 gen_texts[0] 把**半句**（jintiantq 的「今天」
     // cover 7/9）抬到首位，压掉引擎满句「今天天气」——已修。
-    if (g_sentence_mode && beam_cands.empty()) {
+    if (g_sentence_mode && beam_cands.empty() && !beam_unpinned) {
       if (!gen_disp_text.empty()) {
         for (const auto &c : allc)
           if (c->text() == gen_disp_text) {
