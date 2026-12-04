@@ -340,6 +340,59 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
 
 ## 已修复（按时间倒序）
 
+### 2026-12-04 · 统一上文规则 + 单 context 统一解码（未发布）
+
+- **统一上文规则**（1000 句万象同源语料实验定案，`probe-scratch/chime_conv`）：
+  上文按 **token** 计数；**字符 ≤1（含空）→ `["。」`**（0 上文开 CE：锚定 CE
+  对不开净 +19，垫「。」再 +1.6pp；beam 句首锚 ±0）；**≥1 token 裸用**
+  （n==1 垫锚规则删除：12L 上锚 vs 裸净 0）；grow-only **cap=32 / floor=20**、
+  光标移动取末 20（CE 侧本就在役，beam 迁移到同一状态机）。饱和点：CE=20
+  token（现役恰在膝点）、beam=64 token（128 无增益）；超长上文（~800 token）
+  CE 崩到 84%。A/B：`RIME_LLM_CTX_UNIFIED=0` 回旧口径。
+- **单 context 统一解码**：词 CE 与 beam 合并到 filter 的一个 `llama_context`
+  （n_ctx 4096 / n_seq_max 256，KV 池 288→192 MiB）。seq 分区：CE [0..63]
+  （ctx seq 0 / worker / 整句基座 19 全不动），beam [64..255]（prefix seq=64，
+  `PruneSeqs` 预算 96 不变）；CE 整池 clear 改分区安全清（顺带修复既有隐患：
+  旧整池 clear 会静默抹掉 seq 19 而不复位 `g_sent_base_ready`）。推理锁统一
+  为 filter 的 `g_mutex`。
+- **前缀交接（Step B）**：整句模式下 beam 不再自行 prefill 上文——filter 的
+  `ensure_ctx_kv` 产出共享 ctx seq（seq 0）与根 logits，beam 根假设直接
+  `seq_cp` 自 seq 0；`RIME_LLM_CTX_UNIFIED=0` 时 beam 走旧字符串路径
+  （自建 `。`+96 字前缀）。
+- **词边界 emit（Step C）**：beam 逐步扩展的每个 token 都是 trie 终端的词级
+  piece 完成项——按路径质量 alpha（`h.total()`，跨路径 logaddexp 合并）收集、
+  (text,start,end) 去重、每 span ≤4、默认 16 条（env `RIME_LLM_SENT_WORDS`），
+  随 `Result.words` 返回并带 `share`（路径质量占末位置桶总质量比）。
+- **OOV 注入候选列表（仅整句模式）**：词典缺词但 beam 搜得到的低频词
+  注入候选列表。beam 侧：单 piece 词 + 沿假设回看拼 2..4 个相邻 piece
+  的多 piece 词（`充电|宝 → 充电宝`，env `RIME_LLM_OOV_PIECES` 默认 2，
+  零额外 decode），池按 (text,start,end) logaddexp 合并、**share 降序**
+  cap 16（每 span ≤4）。filter 在 beam merge 后仲裁：`start==0 ∧
+  覆盖 4–12 字母 ∧ share≥0.02 ∧ 文本健康 ∧ (text,span) 去重 ∧ 每 span
+  ≤2/全局 ≤3 ∧ 多 piece 词非 top1 句文本前缀`，注入词**恒置菜单尾**
+  （不冒泡词典候选）。研究定案：3/4-piece 增量纯片段（wx1000 期望句
+  命中率 0.0%）不值得；2-piece 命中全部 tech 真 OOV 词（脑机接口/
+  光刻机/碳中和/钠电池/算力）；散文语料注入≈片段、被置尾兜底。总开关
+  `RIME_LLM_OOV` 默认开。
+- **短码同台修复（2026-12-04，随 OOV 轮发现）**：unpinned（引擎有满覆盖
+  词）分支未清 `gen_disp_text` → gen_show 把 LLM 句从 window/tail 排除、
+  best_gen 槽跳过 unpinned → **beam 首选词从菜单消失**（充电宝 实证）。
+  修复 = unpinned 分支清空 gen_disp_text；修后 beam 首选词以 span 最长
+  居菜单第 1。
+- **验证**：门 A 行为不变（Q 候选与 beam 行逐位一致、KV −96 MiB、官方
+  `test_ngram_syll` 全过）；门 B（`CTX_UNIFIED` A/B：unified 交接 ext=1 +
+  状态缓存 hits 正常；legacy 16/16 码逐位一致）；字词模式 n0 CE 生效
+  （W 行 ok 无 nofreq）、legacy 字词模式保持 ctx_empty skip；OOV 门 A
+  （`OOV=0` vs `OOV_MAX=0` 永不触发 40/40 逐位一致，剔除耗时列）+ 门 B
+  （30 tech 码逐词验证 + wx1000×300 逐键扫描×3 深度，注入日志经沙箱
+  debug 文件核验）。
+- **待办**：τ 重标（wx1000 逐键连续口径，暂缓——脚本/日志已备
+  `probe-scratch/chime_conv/calib_prefix_tau_wx1000.py`）；插件版移植
+  （含 OOV 注入）；`bin\` 部署 + 真机验证；bench_threads 参数随单
+  context 复核。**seq 池耗尽已修**：长码冷键分配超 192 可用量会触发
+  llama `seq_cp` 断言崩（AllocSeq 无上界）——耗尽返回 −1 + 保序压缩
+  丢弃超限假设（1786 次降级零崩），见 memory。
+
 ### 2026-12-01 · 简拼声母在组合区黏连
 
 - **症状**：新装设备上组合区 `deshijianrangwmshenke` 显示

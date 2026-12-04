@@ -17,6 +17,7 @@
 #define RIME_GEAR_LLM_BEAM_H_
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,19 @@ struct Sentence {
   double score = 0.0;
 };
 
+// 编码约束词候选（2026-12-04 统一解码 Step C；2026-12-04 晚 OOV 注入扩展）：
+// beam 逐步扩展的每个 token 都是 trie 终端的词级 piece 完成项——单 piece
+// 直接成词，另沿假设回看拼 2..`RIME_LLM_OOV_PIECES` 个相邻 piece 成多
+// piece 词（充电|宝 → 充电宝，零额外 decode）；filter 终审后注入候选列表。
+struct WordCand {
+  std::string text;
+  int start = 0;      // 覆盖 code 起点
+  int end = 0;        // 覆盖 code 终点
+  double alpha = 0.0; // 路径质量 h.total()（跨路径 logaddexp 合并）
+  double share = 0.0; // alpha / 末位置桶总质量（0..1；剪枝截尾 → 略偏高）
+  int pieces = 1;     // 构成 piece 数（多 piece = 相邻 token 拼接）
+};
+
 struct Result {
   bool ok = false;
   std::vector<Sentence> sentences;   // 分数降序、文本去重
@@ -51,6 +65,8 @@ struct Result {
   std::string prefix;                // 首选句的最长自信**严格前缀**（可空）
   int prefix_end = 0;                // prefix 覆盖的 code 偏移
   int n_tokens = 0;                  // 首选句 token 数
+  std::vector<WordCand> words;       // 词边界候选（share 降序、(text,start,end)
+                                     // logaddexp 合并、每 span ≤4、cap 16）
   double ms = 0.0;
 };
 
@@ -58,9 +74,14 @@ class Beam {
  public:
   static Beam &Instance();
 
-  // 模型就绪后调用（load_model 线程）。vocab 词表须为 Chime 36,864。
-  bool Init(llama_model *model, const llama_vocab *vocab, int n_threads);
-  // 模型卸载前调用（先于 llama_model_free）。
+  // 模型就绪后调用（load_model 线程）。ext_ctx = filter 的共享 context
+  //（2026-12-04 单 context 合并，beam 分区 seq [64..255]）；ctx_mu =
+  // 推理全局锁（filter 的 g_mutex）。vocab 词表须为 Chime 36,864。
+  bool Init(llama_model *model, const llama_vocab *vocab, int n_threads,
+            llama_context *ext_ctx, std::mutex *ctx_mu);
+  // 模型卸载前调用（先于 llama_model_free）。**调用方必须已持 ctx_mu**
+  //（unload_model 持 g_mutex 调入）；本函数不加锁、不释放 ctx
+  //（ctx 归 filter），只解除引用。
   void Shutdown();
   void ResetCache();
   bool ready() const { return ready_.load(); }
@@ -68,6 +89,14 @@ class Beam {
   // code = 活动段切片；ctx = 归一化上文（不含组合区）。
   // lattice 非空且与 code 同坐标系时使用它，否则按全拼音节集自建。
   bool Run(const std::string &code, const std::string &ctx,
+           const std::vector<LatEdge> *lattice, Result *out);
+
+  // 前缀交接（2026-12-04 Step B，统一上文规则）：ctx_ids = filter 权威
+  // 上下文 token（与词 CE 同一序列，KV 已在共享池 seq 0 上），
+  // root_logits = ctx 末位 logits（filter 的 ensure_ctx_kv 产出）。
+  // beam 不再 prefill 上文——根假设 seq_cp 自 seq 0。
+  bool Run(const std::string &code, const std::vector<uint32_t> &ctx_ids,
+           const std::vector<float> &root_logits,
            const std::vector<LatEdge> *lattice, Result *out);
 
  private:
@@ -79,7 +108,9 @@ class Beam {
   Impl *impl_ = nullptr;
   std::atomic<bool> ready_{false};
 
-  bool RunLocked(const std::string &code, const std::string &ctx,
+  bool RunLocked(const std::string &code,
+                 const std::vector<uint32_t> &prefix_ids,
+                 const std::vector<float> &root_logits, bool ext_prefix,
                  const std::vector<LatEdge> *lattice, Result *out);
 };
 

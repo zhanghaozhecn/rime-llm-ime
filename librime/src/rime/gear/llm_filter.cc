@@ -2826,10 +2826,14 @@ static void load_model_async() {
     }
 
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = g_n_ctx;
+    // 单 context（2026-12-04 Step A）：CE 与 beam 共用此池——n_ctx 4096 /
+    // n_seq_max 256 取 beam 原参数（CE 的 seq 全在 [0..63] 分区，
+    // beam 分区 [64..255]；两池合一省 ~98MB）。g_n_ctx/g_n_seq_max 保留
+    // 为 CE 分区内的行为参数，不再是 context 参数。
+    cparams.n_ctx = 4096;
     cparams.n_threads = g_n_threads;
     cparams.n_threads_batch = g_n_threads;
-    cparams.n_seq_max = g_n_seq_max;
+    cparams.n_seq_max = 256;
     // KV 统一池（2026-11-28，与插件版同构）：llama 默认 kv_unified=false 把
     // 多 seq 批逐序列拆成独立 ubatch，每行独立付一遍全部权重（实测 marginal
     // 9.1ms/行）；unified 后 6.2ms/行（5 线程）、4.5ms/行（8 线程），且 KV
@@ -2878,9 +2882,11 @@ static void load_model_async() {
       }
     }
 
-    // 统一整句模式：beam 只保存模型指针并预建词表/读音 trie（不建
-    // context，字词模式零代价）；词表不是 36,864 时内部自动禁用。
-    rime_llm_beam::Beam::Instance().Init(g_model, g_vocab, g_n_threads);
+    // 统一整句模式：beam 接收共享 context 与全局锁（2026-12-04 单
+    // context 合并，beam 分区 seq [64..255]），并预建词表/读音 trie；
+    // 词表不是 36,864 时内部自动禁用。
+    rime_llm_beam::Beam::Instance().Init(g_model, g_vocab, g_n_threads,
+                                         g_ctx, &g_mutex);
 
     g_loaded_from = g_model_path;  // 供路径变更检测（load_model_async 头部）
     g_loaded.store(true);
@@ -4077,12 +4083,38 @@ static void reset_prefix_state() {
   g_win_ids.clear();
 }
 
+// 统一上文规则（2026-12-04 用户定案，Step B）：上文字符 ≤1（含空）→
+// ["。」；≥1 token 裸用（不垫锚，单 token 原样）。n0 由此开 CE——1000 句
+// 万象同源实验：锚定 CE 对不开 CE 净 +19（修21:坏2），垫「。」再 +1.6pp。
+// A/B：RIME_LLM_CTX_UNIFIED=0 回旧口径（n==1 锚、n0 不算 CE）。
+static bool g_ctx_unified = []() {
+  const char *e = getenv("RIME_LLM_CTX_UNIFIED");
+  return !(e && e[0] == '0');
+}();
+
 // 评分/预解码统一入口：应用上文（不含组合区）+ 组合区已确认前缀（完整追加，
-// 不参与容量策略）；n=1 垫「。」锚（与插件版同构）。anchored 回传本窗是否垫锚。
+// 不参与容量策略）；旧口径 n=1 垫「。」锚（与插件版同构）。anchored 回传
+// 本窗是否垫锚（统一规则恒 false）。
 static std::vector<llama_token> ctx_ids_with_conf(const std::string &app_ctx,
                                                   const std::string &conf,
                                                   bool *anchored = nullptr,
                                                   std::string *ctx_used = nullptr) {
+  if (g_ctx_unified) {
+    auto ids = win_ids_for(app_ctx);
+    if (!conf.empty()) {
+      auto pids = tokenize(conf.c_str());
+      if (!pids.empty()) ids.insert(ids.end(), pids.begin(), pids.end());
+    }
+    if (utf8_chars(tokens_piece(ids).c_str()).size() <= 1) {
+      // n0 / 1 字 → 「。」（句首先验；与 beam 侧统一规则同一条）
+      if (ctx_used) ctx_used->clear();
+      if (anchored) *anchored = false;
+      return tokenize("。");
+    }
+    if (ctx_used) ctx_used->assign(tokens_piece(ids));
+    if (anchored) *anchored = false;
+    return ids;
+  }
   auto ids = win_ids_for(app_ctx);
   if ((int)ids.size() < g_min_tokens && conf.empty()) {
     if (ctx_used) ctx_used->clear();
@@ -4201,6 +4233,8 @@ static double ce_target(const float *logits, int target_id, float m, double lse)
 //   ② 前缀延伸（新 ctx = 旧 prep ctx + 新增 token）→ 只 decode 增量：
 //      前缀软确认后 ctx = 上文 + P，上文部分的 KV 原样保留（§11.8 协同）
 //   ③ 否则全量重建（memory_clear + decode）
+static void invalidate_sent_base();  // 单 context 分区安全清（定义在
+                                     // ensure_sent_base 的静态块之后）
 static const float *ensure_ctx_kv(const std::vector<llama_token> &ctx_ids,
                                   int vs, float &m, double &lse) {
   if (g_prep_ready && ctx_ids == g_prep_ctx && g_seq0_gen == g_prep_gen) {
@@ -4228,8 +4262,19 @@ static const float *ensure_ctx_kv(const std::vector<llama_token> &ctx_ids,
     }
   }
   auto *mem = llama_get_memory(g_ctx);
-  if (mode == 0) llama_memory_clear(mem, false);
-  else if (mode == 2) llama_memory_seq_rm(mem, 0, (llama_pos)from, -1);
+  if (mode == 0) {
+    // 单 context 分区安全（2026-12-04 Step A）：绝不清整池——beam 分区
+    // [64..255] 的 KV 必须存活。只清 CE 分区 [0..63]：seq 0 由下方全量
+    // 重 decode；worker 残留防御性清除；整句基座（seq 19）标记失效、
+    // ensure_sent_base 按需自重建。旧整池 clear 还会静默抹掉 seq 19 而
+    // 不复位 g_sent_base_ready（既有隐患），此处一并修复。
+    llama_memory_seq_rm(mem, 0, -1, -1);
+    for (int sid = 1; sid < 64; sid++)
+      llama_memory_seq_rm(mem, (llama_seq_id)sid, -1, -1);
+    invalidate_sent_base();
+  } else if (mode == 2) {
+    llama_memory_seq_rm(mem, 0, (llama_pos)from, -1);
+  }
   // 增量/收缩是主路径（提交/退格），只在此时留痕
   if (mode != 0)
     log_error("ctx_kv: %s from=%d ctx=%d prep=%d gen=%ld",
@@ -4702,6 +4747,13 @@ static std::vector<float> g_sent_base_logits;
 static float g_sent_base_m = 0;
 static double g_sent_base_lse = 0;
 
+// 分区安全清（2026-12-04 Step A，定义见调用点 ensure_ctx_kv mode 0）：
+// 只复位整句基座的就绪旗标，KV 由调用方的 seq_rm 清除、按需自重建。
+static void invalidate_sent_base() {
+  g_sent_base_ready = false;
+  g_sent_base_ctx.clear();
+}
+
 static const float *ensure_sent_base(const std::vector<llama_token> &ctx_ids,
                                      int vs, float &m, double &lse) {
   if (g_sent_base_ready && ctx_ids == g_sent_base_ctx) {
@@ -4990,6 +5042,41 @@ static int g_sentence_wait_ms = []() {
     return 150;
   int v = atoi(e);
   return v < 0 ? 150 : v;
+}();
+
+// OOV 注入（2026-12-04，仅整句模式）：beam 词边界候选（Chime 词级 piece，
+// 单 piece = 1 token）中挑引擎没有的 (text,span) 注入候选列表——词典缺词
+// 的低频词也能上候选。打分守卫 = beam 侧 share（路径质量占比，剪枝截尾
+// 略偏高）；单 token 候选天然免费（CE1 来自 ctx 行，零额外 decode）。
+// A/B：RIME_LLM_OOV=0 关；RIME_LLM_OOV_MAX 注入上限（0=关）；
+// RIME_LLM_OOV_MIN_SHARE share 门槛。
+static bool g_oov_on = []() {
+  const char *e = getenv("RIME_LLM_OOV");
+  return !(e && e[0] == '0');
+}();
+static int g_oov_max = []() {
+  const char *e = getenv("RIME_LLM_OOV_MAX");
+  if (!e)
+    return 3;
+  int v = atoi(e);
+  return v < 0 ? 3 : (v > 8 ? 8 : v);
+}();
+static double g_oov_min_share = []() {
+  const char *e = getenv("RIME_LLM_OOV_MIN_SHARE");
+  if (!e)
+    return 0.02;
+  double v = atof(e);
+  return (v > 0.0 && v < 1.0) ? v : 0.02;
+}();
+// 覆盖长度上限（字母）：真词极少超 4 音节；更长的多 piece concat 是主导
+// 句的短语片段（如 也就是所谓@0-14），与自信前缀语义重复 = 菜单噪声
+//（2026-12-04 晚门 A 实证）。0 = 不限。
+static int g_oov_max_cov = []() {
+  const char *e = getenv("RIME_LLM_OOV_MAX_COV");
+  if (!e)
+    return 12;
+  int v = atoi(e);
+  return v < 0 ? 12 : v;
 }();
 
 struct AsyncTask {
@@ -5388,7 +5475,11 @@ static std::string async_submit(
     const std::vector<std::string> &sent_texts,
     const std::vector<llama_token> &ctx_ids, bool ctx_anchored,
     const std::string &ctx_used, int ce_steps = 4) {
-  if (cand_texts.size() < 2 || ctx_norm.empty() || ctx_ids.empty())
+  if (cand_texts.size() < 2 || ctx_ids.empty())
+    return "";
+  // 统一规则（2026-12-04）：n0/1 字的 ctx_norm 为空但 ctx_ids=["。」，
+  // CE 照算；旧口径仍按空 ctx_norm 跳过。
+  if (!g_ctx_unified && ctx_norm.empty())
     return "";
   async_ensure_thread();
   std::string fp = async_fingerprint(ctx_norm, cand_texts, pm_texts,
@@ -5604,8 +5695,33 @@ void LlmRerankTranslation::Collect() {
         lat_edges.push_back(std::move(x));
       }
     }
-    const bool ok = rime_llm_beam::Beam::Instance().Run(
-        input_, normalize_ctx(ctx_), lat ? &lat_edges : nullptr, &beam_res);
+    // Step B 前缀交接（统一规则）：beam 与词 CE 共享 seq 0 的上下文 KV 与
+    // 根 logits（消除 beam 的重复 prefill）。ensure 需持 g_mutex，beam
+    // Run 内部自行加锁——两段顺序获取，不嵌套。
+    std::vector<uint32_t> beam_ids;
+    std::vector<float> beam_root;
+    if (g_ctx_unified && g_loaded) {
+      std::lock_guard<std::mutex> lk(g_mutex);
+      auto ids = ctx_ids_with_conf(normalize_ctx(ctx_), "");
+      if (!ids.empty()) {
+        int vs = llama_vocab_n_tokens(g_vocab);
+        float m = 0;
+        double lse = 0;
+        const float *cl = ensure_ctx_kv(ids, vs, m, lse);
+        if (cl) {
+          beam_root.assign(cl, cl + vs);
+          beam_ids.assign(ids.begin(), ids.end());
+        }
+      }
+    }
+    const bool ok =
+        g_ctx_unified && !beam_ids.empty()
+            ? rime_llm_beam::Beam::Instance().Run(
+                  input_, beam_ids, beam_root, lat ? &lat_edges : nullptr,
+                  &beam_res)
+            : rime_llm_beam::Beam::Instance().Run(
+                  input_, normalize_ctx(ctx_), lat ? &lat_edges : nullptr,
+                  &beam_res);
     if (ok && beam_res.ok && !beam_res.sentences.empty()) {
       beam_ok = true;
       const auto &top = beam_res.sentences[0];
@@ -5669,6 +5785,11 @@ void LlmRerankTranslation::Collect() {
         beam_unpinned = true;
         // 同文本（非 sentence）候选已在引擎列表 → 不重复注入；否则补一条，
         // 让它照常进准入/CE/融合/显示序。
+        // 2026-12-04 修：gen_disp_text 必须清空——它进 gen_show 后会把本句
+        // 从 window/tail 都排除、best_gen 槽又跳过 unpinned → LLM 句整个
+        // 不可见（充电宝 实证：beam top=充电宝、engine 无、菜单无）。清空
+        // 后同台语义才成立；pinned 路径照旧排除置顶句。
+        gen_disp_text.clear();
         bool dup = false;
         for (const auto &c : allc)
           if (!cand_is_sentence(c) && c->text() == top.text) {
@@ -5737,6 +5858,119 @@ void LlmRerankTranslation::Collect() {
     for (const auto &c : allc)
       if (!cand_is_sentence(c)) kept.push_back(c);
     allc.swap(kept);
+  }
+
+  // OOV 注入（2026-12-04，仅整句模式）：beam 词边界候选（Chime 词级 piece，
+  // 单 piece = 1 token）里挑引擎没有的 (text,span) 追加进 allc——之后走
+  // 既有管线：单 token 免费进 CE 窗（CE1 来自 ctx 行，零额外 decode）→
+  // 融合 → span 显示序 → 同文本去重。守卫 = share（beam 路径质量占比）+
+  // 文本健康 + (text,span)/文本去重；宁缺毋滥，注入 ≤ RIME_LLM_OOV_MAX。
+  if (g_sentence_mode && g_oov_on && g_oov_max > 0 && beam_ok &&
+      !beam_res.words.empty()) {
+    auto oov_text_ok = [](const std::string &t) {
+      // 纯 3 字节 UTF-8（BMP CJK/全角）：拒 ASCII 混入与奇异 piece
+      if (t.empty() || t.size() % 3 != 0) return false;
+      for (unsigned char ch : t)
+        if (ch < 0x80) return false;
+      return true;
+    };
+    // 排序：覆盖长度降序 → share 降序 → alpha 降序（OOV 价值按覆盖组织）
+    std::vector<const rime_llm_beam::WordCand *> pool;
+    pool.reserve(beam_res.words.size());
+    for (const auto &w : beam_res.words) pool.push_back(&w);
+    std::stable_sort(
+        pool.begin(), pool.end(), [](const rime_llm_beam::WordCand *a,
+                                     const rime_llm_beam::WordCand *b) {
+          const int ca = a->end - a->start, cb = b->end - b->start;
+          if (ca != cb) return ca > cb;
+          if (a->share != b->share) return a->share > b->share;
+          return a->alpha > b->alpha;
+        });
+    std::set<std::string> have, seen_text;
+    for (const auto &c : allc)
+      have.insert(c->text() + "\x1f" + std::to_string(c->start()) + "\x1f" +
+                  std::to_string(c->end()));
+    // 多 piece 拒注门（2026-12-04 晚研究定案）：主导句路径的短语前缀
+    // concat（进行各种 ⊂ 进行各种操作…）share≈0.99 顶满所有门，wx1000
+    // 实测 664 对注入期望句命中率仅 0.3%——多 piece 词若是 top1 句的
+    // 文本前缀 = 片段非词，拒注；真 OOV 词与 top 句不同构（充电宝 vs
+    // 充电报）不受影响。单 piece 不受限（人工 类真词保留）。
+    const std::string top1 = beam_res.sentences.empty()
+                                 ? std::string()
+                                 : beam_res.sentences[0].text;
+    int injected = 0, span_fail = 0, share_fail = 0, text_fail = 0,
+        dup_fail = 0, span_dup = 0, frag_fail = 0;
+    std::string dbg;
+    // 同 span 注入 ≤2（LM 对同音词排不出真词——chongdianbao 实证 充电宝
+    // 排在 充电八/充电拔 之后，靠数量让它进菜单由用户选）；
+    std::map<std::string, int> span_inj;
+    for (const auto *w : pool) {
+      if (injected >= g_oov_max) break;
+      // 只注从段首出发的词：引擎候选恒为 [0,k) 前缀 span，去重只在
+      // start==0 有意义；中段 span 引擎没有候选、真实 UX 也不可选
+      //（提交前缀后段落重启、span 归零）——放过只会注入单字噪声
+      //（2026-12-04 扫描实证：民/系/卡 等全被中段放行）。cov≥4 字母
+      //（≥2 全拼音节）再挡简拼缩写边的 1–2 字母碎片。
+      if (w->start != 0 || w->end - w->start < 4) {
+        span_fail++;
+        continue;
+      }
+      if (g_oov_max_cov > 0 && w->end - w->start > g_oov_max_cov) {
+        span_fail++;
+        continue;
+      }
+      if (w->share < g_oov_min_share) {
+        share_fail++;
+        continue;
+      }
+      if (!oov_text_ok(w->text)) {
+        text_fail++;
+        continue;
+      }
+      if (w->pieces >= 2 && top1.size() >= w->text.size() &&
+          top1.compare(0, w->text.size(), w->text) == 0) {
+        frag_fail++;
+        continue;  // 主导句的短语前缀片段（非词）
+      }
+      if (!seen_text.insert(w->text).second) {
+        dup_fail++;
+        continue;  // 同文本只注最强档
+      }
+      const int abs_s = (int)seg_start_ + w->start;
+      const int abs_e = (int)seg_start_ + w->end;
+      if (abs_s < seg_start_ || abs_e > seg_end_ || abs_e <= abs_s) {
+        span_dup++;
+        continue;
+      }
+      std::string key = w->text + "\x1f" + std::to_string(abs_s) + "\x1f" +
+                        std::to_string(abs_e);
+      if (!have.insert(std::move(key)).second) {
+        dup_fail++;
+        continue;  // 引擎已有同 (text,span)
+      }
+      const std::string sin_key = std::to_string(w->start) + "\x1f" +
+                                  std::to_string(w->end);
+      if (span_inj[sin_key] >= 2) {
+        span_dup++;
+        continue;
+      }
+      span_inj[sin_key]++;
+      allc.push_back(an<Candidate>(
+          new SimpleCandidate("llm_oov", abs_s, abs_e, w->text)));
+      char ob[64];
+      snprintf(ob, sizeof(ob), "%s@%d-%d:%.3f", w->text.c_str(), w->start,
+               w->end, w->share);
+      if (!dbg.empty()) dbg += "|";
+      dbg += ob;
+      injected++;
+    }
+    if (injected)
+      log_msg("oov: inject %d [%s] code=%s", injected, dbg.c_str(),
+              input_.c_str());
+    else if (!pool.empty())
+      log_msg("oov: none code=%s n=%zu s=%d sh=%d t=%d f=%d d=%d sd=%d",
+              input_.c_str(), pool.size(), span_fail, share_fail, text_fail,
+              frag_fail, dup_fail, span_dup);
   }
 
   // 2026-12-03：ngram 组句注入块已删（整句模式只保留 LLM beam；旧方案残留
@@ -5915,7 +6149,9 @@ void LlmRerankTranslation::Collect() {
     // rerank with LLM (ctx_ computed by LlmFilter::Apply: TSF context
     // text, or commit history fallback when TSF is unavailable)
     std::string ctx = normalize_ctx(ctx_);
-    freq_only = ctx.empty();
+    // 统一规则（2026-12-04）：n0/1 字 → ["。」（ctx_ids_with_conf unified
+    // 分支），CE 照算——不再 freq_only。
+    freq_only = ctx.empty() && !g_ctx_unified;
 
     // reset 代次（编辑键/切窗）：只用于调试事件（插件版由 processor 在编辑键
     // 回调记 reset 行；源码版无 lua 层，在下次 Collect 见到代次变化时补记，
@@ -7528,6 +7764,23 @@ void LlmRerankTranslation::Collect() {
         if (!beam_texts.count(c->text())) seq.push_back(c);
       for (auto &c : tail)
         if (!beam_texts.count(c->text())) seq.push_back(c);
+      // OOV 注入词不参与 span 排序、恒置菜单尾（2026-12-04 晚定案）：
+      // 多 piece 片段/同音变体的 share 天然顶格，span 降序会把它们顶到
+      // 菜单上部冒泡词典候选；置尾后词典候选永不位移，真 OOV 词翻页
+      // 可达（≤ RIME_LLM_OOV_MAX 条）。
+      std::vector<an<Candidate>> oov_tail;
+      {
+        size_t w = 0;
+        for (size_t i = 0; i < seq.size(); i++) {
+          if (seq[i]->type() == "llm_oov") {
+            oov_tail.push_back(seq[i]);
+            continue;
+          }
+          if (w != i) seq[w] = std::move(seq[i]);
+          w++;
+        }
+        seq.resize(w);
+      }
       // 单字块内再按整读层分两段（对齐 seq）
       std::vector<char> tier1(seq.size(), 0);   // 1 = 前缀简拼 / 纠错
       {
@@ -7579,6 +7832,8 @@ void LlmRerankTranslation::Collect() {
       });
       for (size_t i : di)
         out.push_back(seq[i]);
+      for (auto &c : oov_tail)
+        out.push_back(c);
     } else {
       for (auto &c : candidates_)
         out.push_back(c);
@@ -8579,7 +8834,9 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
     // 2026-12-03 统一整句模式：LLM beam 自带「。，」锚/上文前缀，空上文照常
     // 出句（freq_only 只影响引擎候选的 CE 融合）。
     const bool freq_only_ok = g_sentence_mode;
-    if (!freq_only_ok) {
+    // 统一规则（2026-12-04）：0/1 字 → ["。」（ctx_ids_with_conf 的
+    // unified 分支产出），CE 照算——不再按空上文跳过。
+    if (!freq_only_ok && !g_ctx_unified) {
       // 常开语料：满码但无上文的 skip 事件（W 行，status=skip）
       std::string wid = new_event_id("W", g_user_tick);
       write_w(wid, src, code, "", {}, {}, {}, g_user_tick, "skip", "ctx_empty",

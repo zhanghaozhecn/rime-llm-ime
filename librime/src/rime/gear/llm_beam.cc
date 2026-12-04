@@ -28,6 +28,12 @@ constexpr int kMaxSurfSpan = 6; // 贪心分词单 token 最大字数
 // beam 逐候选 seq 上限 = llama LLAMA_MAX_SEQ（硬上限 256，不能调大）。
 // 长码的 parent seq 累积由 PruneSeqs 按预算裁剪（2026-12-03 长句断言修）。
 constexpr int kMaxSeqs = 256;
+// 单 context 分区（2026-12-04 Step A）：beam 与词 CE 共用 filter 的一个
+// llama_context（n_ctx 4096 / n_seq_max 256）。CE 分区 [0..63]（ctx seq 0、
+// worker 行 1..、整句基座 19——全部维持现值不动），beam 分区 [64..255]：
+// prefix seq = kSeqBase，假设行 AllocSeq 从 kSeqBase+1 起。容量 192 ≥
+// PruneSeqs 预算 96 + 本键新分配余量。
+constexpr int kSeqBase = 64;
 
 struct TrieNode {
   std::unordered_map<std::string, int> child;
@@ -81,7 +87,7 @@ struct CacheState {
 struct BeamCache {
   bool valid = false;
   std::string code;
-  std::string ctx;
+  std::vector<uint32_t> ctx_ids;  // 上文键（Step B：统一为 token 序列比较）
   int beam = 0;
   std::vector<std::vector<std::pair<int, CacheHyp>>> out;
   // (位置, 文本) → 该位置已 decode 完 pending 的状态（末 16 个位置）
@@ -206,10 +212,11 @@ struct Beam::Impl {
   int beam = 8;
   float conf_tau = 0.99f;  // 前缀概率质量阈值（>0）；<0 = 回退边距规则
   float conf_delta = 3.0f; // 边距规则阈值（调试用）
-  int ctx_size = 4096;
-  llama_context *ctx = nullptr;
-
-  std::mutex mu;
+  int ctx_size = 4096;  // 已废弃（Step A 后 n_ctx 归 filter 的共享 context）
+  int sent_words = 16;  // 词边界 emit 上限（RIME_LLM_SENT_WORDS，0=关）
+  int oov_pieces = 2;   // 多 piece 拼词最大 piece 数（RIME_LLM_OOV_PIECES）
+  llama_context *ctx = nullptr;  // 外部共享 context（filter 持有，非本侧所有）
+  std::mutex *ctx_mu = nullptr;  // 推理全局锁 = filter 的 g_mutex
   std::vector<int> free_seqs;
   std::vector<char> seq_inuse;
   int max_seq = 1;
@@ -223,6 +230,11 @@ struct Beam::Impl {
       id = free_seqs.back();
       free_seqs.pop_back();
     } else {
+      // 池耗尽防护（2026-12-04）：长码冷键单键可分配 >192 可用量（16×6+
+      // 8×(n−6)，n≥22 即超）——旧实现无上界，id ≥ 256 直接触发 llama
+      // seq_to_stream 断言崩溃（wx1000 逐键标定实测 chuagzaoch）。返回
+      // -1，由调用方丢弃该假设（优雅降级）。
+      if (max_seq >= kMaxSeqs) return -1;
       id = max_seq++;
       if ((int)seq_inuse.size() <= id) seq_inuse.resize(id + 1, 0);
     }
@@ -231,18 +243,23 @@ struct Beam::Impl {
   }
 
   void ReleaseSeq(int id) {
-    if (id <= 0 || id >= (int)seq_inuse.size() || !seq_inuse[id]) return;
+    if (id <= kSeqBase || id >= (int)seq_inuse.size() || !seq_inuse[id]) return;
     seq_inuse[id] = 0;
     llama_memory_seq_rm(mem(), (llama_seq_id)id, -1, -1);
     free_seqs.push_back(id);
   }
 
   void ResetSeqAlloc() {
-    llama_memory_clear(mem(), false);
+    // 单 context 分区安全（2026-12-04 Step A）：绝不清整池——CE 分区
+    // [0..kSeqBase) 里 seq 0（ctx）的 KV 必须存活。只释放 beam 分区
+    // [kSeqBase, max_seq)（含旧 prefix seq）。
+    for (int id = kSeqBase; id < (int)seq_inuse.size(); id++)
+      if (seq_inuse[id])
+        llama_memory_seq_rm(mem(), (llama_seq_id)id, -1, -1);
     free_seqs.clear();
-    seq_inuse.assign(1, 0);
-    seq_inuse[0] = 1;
-    max_seq = 1;
+    seq_inuse.assign(kSeqBase + 1, 0);
+    seq_inuse[kSeqBase] = 1;  // prefix seq 常驻
+    max_seq = kSeqBase + 1;
   }
 
   // 缓存全量入边后，保留的 parent seq 会随码长累积（每位置 ≤ beam 个），
@@ -257,7 +274,7 @@ struct Beam::Impl {
     // 状态缓存里的 KV 必须保活（下一键直接复用，不再 decode）
     for (auto &st : states) {
       int s = st.second.seq;
-      if (s > 0 && s < max_seq) keep.insert(s);
+      if (s > kSeqBase && s < max_seq) keep.insert(s);
     }
     struct Ref {
       int src;
@@ -269,7 +286,7 @@ struct Beam::Impl {
     for (size_t s = 0; s < out.size(); s++)
       for (size_t i = 0; i < out[s].size(); i++) {
         int q = out[s][i].second.parent_seq;
-        if (q > 0 && q < max_seq)
+        if (q > kSeqBase && q < max_seq)
           refs.push_back({(int)s, out[s][i].first, i, q});
       }
     std::sort(refs.begin(), refs.end(), [](const Ref &a, const Ref &b) {
@@ -284,32 +301,12 @@ struct Beam::Impl {
       }
       keep.insert(r.seq);
     }
-    for (int id = 1; id < max_seq; id++)
+    for (int id = kSeqBase + 1; id < max_seq; id++)
       if (!keep.count(id)) ReleaseSeq(id);
   }
 
-  bool EnsureCtx() {
-    if (ctx) return true;
-    if (!model) return false;
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = ctx_size;
-    cp.n_batch = 2048;
-    cp.n_threads = n_threads;
-    cp.n_threads_batch = n_threads;
-    cp.n_seq_max = kMaxSeqs;
-    cp.kv_unified = true;
-    ctx = llama_init_from_model(model, cp);
-    if (!ctx) {
-      beam_log("beam: context create failed");
-      return false;
-    }
-    free_seqs.clear();
-    seq_inuse.assign(1, 0);
-    seq_inuse[0] = 1;
-    max_seq = 1;
-    beam_log("beam: ctx ready n_ctx=%d threads=%d", ctx_size, n_threads);
-    return true;
-  }
+  // EnsureCtx 已随单 context 合并移除（2026-12-04 Step A）：ctx 由
+  // Beam::Init 从 filter 接收，Run 直接检查 s.ctx。
 
   std::vector<uint32_t> Tokenize(const std::string &text) const {
     std::vector<std::string> ch;
@@ -386,8 +383,9 @@ Beam &Beam::Instance() {
   return inst;
 }
 
-bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads) {
-  if (!model || !vocab) return false;
+bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
+                llama_context *ext_ctx, std::mutex *ctx_mu) {
+  if (!model || !vocab || !ext_ctx || !ctx_mu) return false;
   const int nv = llama_vocab_n_tokens(vocab);
   if (nv != 36864) {
     beam_log("beam: vocab %d != 36864, disabled", nv);
@@ -396,18 +394,26 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads) {
   }
   if (!impl_) impl_ = new Impl();
   Impl &s = *impl_;
-  std::lock_guard<std::mutex> lk(s.mu);
-  if (s.ctx) {
-    llama_free(s.ctx);
-    s.ctx = nullptr;
-  }
+  std::lock_guard<std::mutex> lk(*ctx_mu);
+  // 单 context（2026-12-04 Step A）：不再自建 context，接收 filter 的
+  // 共享 ctx 与全局锁；ctx 的释放归 filter（llama_free(g_ctx)）。
+  s.ctx = ext_ctx;
+  s.ctx_mu = ctx_mu;
   s.cache = BeamCache{};
   s.model = model;
   s.vocab = vocab;
   s.n_vocab = nv;
   s.n_threads = n_threads > 0 ? n_threads : 4;
   s.beam = env_int("RIME_LLM_SENT_BEAM", 8, 1, 32);
-  s.ctx_size = env_int("RIME_LLM_SENT_CTX", 4096, 1024, 8192);
+  s.sent_words = env_int("RIME_LLM_SENT_WORDS", 16, 0, 64);
+  // 多 piece 词（2026-12-04 晚，用户定案：2-piece 为主，3/4 实测定）：
+  // 扩展循环沿假设回看拼词的最大 piece 数（1 = 仅单 piece，旧行为）。
+  s.oov_pieces = env_int("RIME_LLM_OOV_PIECES", 2, 1, 4);
+  // seq 分区分配器：beam 分区 [kSeqBase..255]，prefix seq = kSeqBase 常驻。
+  s.free_seqs.clear();
+  s.seq_inuse.assign(kSeqBase + 1, 0);
+  s.seq_inuse[kSeqBase] = 1;
+  s.max_seq = kSeqBase + 1;
   {
     // 自信阈值 = 前缀在 beam 活性假设中的概率质量占比（0..1）。
     // 2026-12-03 标定（wiki176，空上文）：τ=0.8 → 覆盖 135、精度 98.52%
@@ -504,11 +510,10 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads) {
 void Beam::Shutdown() {
   if (!impl_) return;
   Impl &s = *impl_;
-  std::lock_guard<std::mutex> lk(s.mu);
-  if (s.ctx) {
-    llama_free(s.ctx);
-    s.ctx = nullptr;
-  }
+  // 单 context（Step A）：调用方（unload_model）已持 g_mutex，本函数
+  // **不再加锁**、也不再 llama_free——ctx 由 filter 释放，这里只解除引用。
+  s.ctx = nullptr;
+  s.ctx_mu = nullptr;
   s.cache = BeamCache{};
   s.model = nullptr;
   s.vocab = nullptr;
@@ -523,7 +528,8 @@ void Beam::Shutdown() {
 void Beam::ResetCache() {
   if (!impl_) return;
   Impl &s = *impl_;
-  std::lock_guard<std::mutex> lk(s.mu);
+  if (!s.ctx_mu) return;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
   if (s.ctx) s.ResetSeqAlloc();
   s.cache = BeamCache{};
 }
@@ -532,23 +538,41 @@ bool Beam::Run(const std::string &code, const std::string &ctx,
                const std::vector<LatEdge> *lattice, Result *out) {
   if (!ready_ || !impl_ || !out) return false;
   Impl &s = *impl_;
-  std::lock_guard<std::mutex> lk(s.mu);
-  if (!s.EnsureCtx()) return false;
-  return RunLocked(code, ctx, lattice, out);
+  if (!s.ctx || !s.ctx_mu) return false;
+  // 全局推理锁 = filter 的 g_mutex（单 context 串行纪律）。调用方
+  // （filter sentence-mode 路径）此刻不得持锁。
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  auto pfx = s.BuildPrefixIds(ctx);
+  return RunLocked(code, pfx, {}, false, lattice, out);
 }
 
-bool Beam::RunLocked(const std::string &code, const std::string &ctx,
-                     const std::vector<LatEdge> *lattice, Result *out) {
+bool Beam::Run(const std::string &code, const std::vector<uint32_t> &ctx_ids,
+               const std::vector<float> &root_logits,
+               const std::vector<LatEdge> *lattice, Result *out) {
+  if (!ready_ || !impl_ || !out) return false;
+  Impl &s = *impl_;
+  if (!s.ctx || !s.ctx_mu) return false;
+  // 前缀交接（Step B）：ctx_ids 必须与根 logits 同源（filter 的
+  // ensure_ctx_kv 已把 KV 落在共享池 seq 0 上）。
+  if (ctx_ids.empty() || (int)root_logits.size() != s.n_vocab) return false;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  return RunLocked(code, ctx_ids, root_logits, true, lattice, out);
+}
+
+bool Beam::RunLocked(const std::string &code,
+                     const std::vector<uint32_t> &prefix_ids,
+                     const std::vector<float> &root_logits_in,
+                     bool ext_prefix, const std::vector<LatEdge> *lattice,
+                     Result *out) {
   Impl &s = *impl_;
   const int n = (int)code.size();
   if (n == 0) return false;
-  beam_log("beam: enter code='%s' n=%d lat=%d", code.c_str(), n,
-           lattice ? (int)lattice->size() : -1);
+  beam_log("beam: enter code='%s' n=%d lat=%d ext=%d", code.c_str(), n,
+           lattice ? (int)lattice->size() : -1, ext_prefix ? 1 : 0);
   const auto t_start = std::chrono::steady_clock::now();
 
   llama_memory_t mem = s.mem();
 
-  const std::vector<uint32_t> prefix_ids = s.BuildPrefixIds(ctx);
   const int prefix_len = (int)prefix_ids.size();
 
   // ── 音节格（外部 RimeLattice 优先，缺失回退全拼音节集）──
@@ -696,7 +720,7 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
   int reuse_until = 0;
   int reuse_common = 0;
   BeamCache &cache = s.cache;
-  if (cache.valid && cache.ctx == ctx && cache.beam == s.beam &&
+  if (cache.valid && cache.ctx_ids == prefix_ids && cache.beam == s.beam &&
       !cache.out.empty()) {
     const std::string &old = cache.code;
     const bool append =
@@ -735,30 +759,41 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
     if (no_reuse) reused = false;
   }
 
-  std::vector<float> root_logits;
+  // 根 logits：ext_prefix（Step B 前缀交接）= filter 的 ensure_ctx_kv
+  // 产出（KV 已在共享池 seq 0 上，这里不再 prefill）；legacy = 自 decode
+  // prefix 到 seq kSeqBase 后读取。reused 时统一走 cache.root_logits。
+  std::vector<float> root_own;
+  const std::vector<float> *rootp = &root_logits_in;
   if (!reused) {
     cache = BeamCache{};
     s.ResetSeqAlloc();
-    llama_batch b = llama_batch_init((int)prefix_ids.size(), 0, 1);
-    for (size_t i = 0; i < prefix_ids.size(); i++) {
-      b.token[i] = prefix_ids[i];
-      b.pos[i] = (llama_pos)i;
-      b.n_seq_id[i] = 1;
-      b.seq_id[i][0] = 0;
-      b.logits[i] = (i + 1 == prefix_ids.size()) ? 1 : 0;
-    }
-    b.n_tokens = (int)prefix_ids.size();
-    if (llama_decode(s.ctx, b) != 0) {
-      beam_log("beam: prefix decode failed prefix_len=%d", prefix_len);
+    if (ext_prefix) {
+      // 前缀交接：不下发本键用不到的根 logits 时也要落 cache，供下一键
+      // reused 复用（cache.root_logits）。
+      cache.root_logits = root_logits_in;
+    } else {
+      llama_batch b = llama_batch_init((int)prefix_ids.size(), 0, 1);
+      for (size_t i = 0; i < prefix_ids.size(); i++) {
+        b.token[i] = prefix_ids[i];
+        b.pos[i] = (llama_pos)i;
+        b.n_seq_id[i] = 1;
+        b.seq_id[i][0] = (llama_seq_id)kSeqBase;
+        b.logits[i] = (i + 1 == prefix_ids.size()) ? 1 : 0;
+      }
+      b.n_tokens = (int)prefix_ids.size();
+      if (llama_decode(s.ctx, b) != 0) {
+        beam_log("beam: prefix decode failed prefix_len=%d", prefix_len);
+        llama_batch_free(b);
+        return false;
+      }
       llama_batch_free(b);
-      return false;
+      root_own.assign((size_t)s.n_vocab, 0.0f);
+      const float *lg = llama_get_logits_ith(s.ctx, prefix_len - 1);
+      if (!lg) return false;
+      std::memcpy(root_own.data(), lg, sizeof(float) * (size_t)s.n_vocab);
+      cache.root_logits = root_own;
+      rootp = &root_own;
     }
-    llama_batch_free(b);
-    root_logits.assign((size_t)s.n_vocab, 0.0f);
-    const float *lg = llama_get_logits_ith(s.ctx, prefix_len - 1);
-    if (!lg) return false;
-    std::memcpy(root_logits.data(), lg, sizeof(float) * (size_t)s.n_vocab);
-    cache.root_logits = root_logits;
   }
 
   std::vector<std::vector<Hyp>> buckets((size_t)n + 1);
@@ -766,6 +801,9 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
   // 置信用：每个位置的活性前缀快照（text, 合并后 lm），剪枝后记录
   std::vector<std::vector<std::pair<std::string, double>>> pos_hyps(
       (size_t)n + 1);
+  // OOV 词 share 分母（2026-12-04）：每个位置桶在 merge+prune 后的活性
+  // 质量合计（logaddexp of h.total()）——share = 词 alpha / pos_total[end]。
+  std::vector<double> pos_total((size_t)n + 1, -INFINITY);
   // 增量：冻结区（< reuse_until）的位置快照直接复用上一轮——这些位置的
   // 活性假设本键不再重算，缺了会让早期 token 边界的 p_j=0、自信前缀变短。
   if (reused && cache.pos_hyps.size() > (size_t)reuse_until) {
@@ -842,9 +880,17 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
       if (e.end == 10) e510++;
     beam_log("dbg n=10 edges5=%zu to10=%d ru=%d reused=%d root_sz=%zu",
              edges[5].size(), e510, reuse_until, (int)reused,
-             reused ? cache.root_logits.size() : root_logits.size());
+             reused ? cache.root_logits.size() : rootp->size());
   }
-  const std::vector<float> &rl = reused ? cache.root_logits : root_logits;
+  const std::vector<float> &rl = reused ? cache.root_logits : *rootp;
+  // 词边界 emit（2026-12-04 统一解码 Step C）：假设每步的 token 都是 trie
+  // 终端的词级 piece 完成项，按路径质量 alpha（= h.total()，含繁体/通道罚）
+  // 收集——OOV 注入的池原料，fill 时跨路径 logaddexp 合并并算 share。
+  std::vector<WordCand> word_cands;
+  auto emit_word = [&](const SEdge &e, int wstart, double alpha) {
+    if (s.sent_words <= 0) return;
+    word_cands.push_back({s.tok_text[(size_t)e.tid], wstart, e.end, alpha, 0.0});
+  };
   if (!rl.empty() && !edges[0].empty()) {
     float best = -INFINITY;
     for (const auto &e : edges[0]) {
@@ -882,7 +928,9 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
       h.tseq.push_back(e.tid);
       h.pend.push_back(e.end);
       h.pdelta.push_back(delta);
-      h.parent_seq = 0;
+      // 根假设的 KV 父：ext_prefix（Step B）= 共享池 seq 0（filter ctx，
+      // KV 已就绪）；legacy = 本分区 prefix seq kSeqBase（上方自 decode）。
+      h.parent_seq = ext_prefix ? 0 : kSeqBase;
       h.pending = e.tid;
       h.ntok = prefix_len + 1;
       h.lm = lp;
@@ -890,6 +938,7 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
       h.best_path_total = lp + e.chan;
       h.src_pos = 0;
       buckets[(size_t)e.end].push_back(std::move(h));
+      emit_word(e, 0, (double)(lp + e.chan));
     }
   }
 
@@ -992,25 +1041,52 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
       auto &snap = pos_hyps[(size_t)pos];
       snap.reserve(active.size());
       for (const auto &h : active) snap.push_back({h.text, h.lm});
+      // OOV share 分母：merge+prune 后活性质量合计（seq 压缩截断前取，
+      // 质量口径不受分配容量影响）；剪枝 floor 截尾 → share 略偏高。
+      double mx = -INFINITY;
+      for (const auto &h : active) mx = (std::max)(mx, h.total());
+      double se = 0.0;
+      for (const auto &h : active) se += std::exp(h.total() - mx);
+      pos_total[(size_t)pos] = mx + std::log((std::max)(se, 1e-300));
     }
 
-    const int m = (int)active.size();
+    int m = (int)active.size();  // seq 分配压缩后可能变小（池耗尽丢弃）
     std::vector<int> seq((size_t)m, -1);
     std::vector<int> logit_row((size_t)m, -1);
     std::vector<const float *> rowptr((size_t)m, nullptr);
     int total_rows = 0;
-    for (int i = 0; i < m; i++) {
-      if (active[(size_t)i].state_seq >= 0) {
-        // 状态缓存命中：KV 与 logits 都沿用上一轮，零 decode
-        seq[(size_t)i] = active[(size_t)i].state_seq;
-        rowptr[(size_t)i] = active[(size_t)i].state_logits->data();
-        continue;
+    // seq 分配（保序压缩）：池耗尽（AllocSeq=-1）时丢弃该假设——分数降序
+    // 遍历保证先丢低分项，优雅降级替代 llama seq_cp 断言崩溃（2026-12-04）。
+    int seq_exhausted = 0;
+    {
+      int w = 0;
+      for (int i = 0; i < m; i++) {
+        if (active[(size_t)i].state_seq >= 0) {
+          // 状态缓存命中：KV 与 logits 都沿用上一轮，零 decode
+          seq[(size_t)w] = active[(size_t)i].state_seq;
+          rowptr[(size_t)w] = active[(size_t)i].state_logits->data();
+          if (w != i) active[(size_t)w] = std::move(active[(size_t)i]);
+          w++;
+          continue;
+        }
+        int sq = s.AllocSeq();
+        if (sq < 0) {
+          seq_exhausted++;
+          continue;
+        }
+        seq[(size_t)w] = sq;
+        if (active[(size_t)i].parent_seq >= 0)
+          total_rows += 1;
+        else
+          total_rows += prefix_len + (int)active[(size_t)i].tseq.size();
+        if (w != i) active[(size_t)w] = std::move(active[(size_t)i]);
+        w++;
       }
-      seq[(size_t)i] = s.AllocSeq();
-      if (active[(size_t)i].parent_seq >= 0)
-        total_rows += 1;
-      else
-        total_rows += prefix_len + (int)active[(size_t)i].tseq.size();
+      if (seq_exhausted)
+        beam_log("beam: seq pool exhausted, dropped %d hyps at pos=%d",
+                 seq_exhausted, pos);
+      m = w;
+      active.resize((size_t)w);  // 同步压缩（contrib/扩展循环按 active.size() 走）
     }
     llama_batch b = llama_batch_init(total_rows > 0 ? total_rows : 1, 0, 1);
     b.n_tokens = 0;
@@ -1173,6 +1249,64 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
         out->sentences.push_back(std::move(sent));
       }
       out->n_tokens = (int)top.tseq.size();
+      out->words.clear();
+      if (s.sent_words > 0 && !word_cands.empty()) {
+        // OOV 池（2026-12-04 晚，多 piece）：① 按 (text,start,end) logaddexp
+        // 合并 alpha（同一词可由多条路径/多种切分到达——充电|宝 与 充|电宝
+        // 拼出同文本自动合一）；② share = alpha / pos_total[end] 全量先算；
+        // ③ **cap 按 share 降序**——raw alpha 随 token 数累积变负，跨 span
+        // 比较系统性偏短词，share 才是跨 span 可比量（多 piece 拼词不被挤
+        // 掉）；④ 每 span ≤4 防单 span 独占（OOV 价值按覆盖长度组织）。
+        std::unordered_map<std::string, int> wmerge;
+        std::vector<WordCand> merged;
+        merged.reserve(word_cands.size());
+        for (auto &w : word_cands) {
+          std::string key = w.text;
+          key += "\x1f";
+          key += std::to_string(w.start);
+          key += "\x1f";
+          key += std::to_string(w.end);
+          auto it = wmerge.find(key);
+          if (it == wmerge.end()) {
+            wmerge.emplace(std::move(key), (int)merged.size());
+            merged.push_back(std::move(w));
+          } else {
+            WordCand &ex = merged[(size_t)it->second];
+            const double a = ex.alpha, b = w.alpha;
+            const double mx = (std::max)(a, b);
+            ex.alpha = mx + std::log(std::exp(a - mx) + std::exp(b - mx));
+          }
+        }
+        for (auto &w : merged) {
+          const double pt = (w.end >= 0 && w.end <= n)
+                                ? pos_total[(size_t)w.end]
+                                : -INFINITY;
+          w.share = (pt > -1e299 && w.alpha > pt - 700.0)
+                        ? std::exp(w.alpha - pt)
+                        : 0.0;
+          if (w.share > 1.0) w.share = 1.0;
+        }
+        std::sort(merged.begin(), merged.end(),
+                  [](const WordCand &a, const WordCand &b) {
+                    if (a.share != b.share) return a.share > b.share;
+                    if (a.end != b.end) return a.end > b.end;  // 覆盖长者优先
+                    if (a.alpha != b.alpha) return a.alpha > b.alpha;
+                    return a.text < b.text;
+                  });
+        std::unordered_map<std::string, int> span_cnt;
+        for (const auto &w : merged) {
+          if ((int)out->words.size() >= s.sent_words) break;
+          std::string skey = std::to_string(w.start);
+          skey += "\x1f";
+          skey += std::to_string(w.end);
+          auto sc = span_cnt.find(skey);
+          if (sc == span_cnt.end())
+            sc = span_cnt.emplace(std::move(skey), 0).first;
+          if (sc->second >= 4) continue;
+          sc->second++;
+          out->words.push_back(w);
+        }
+      }
       out->full_confident =
           s.conf_tau > 0.0f ? (!pj.empty() && p_full >= s.conf_tau)
                             : (conf_steps == (int)top.tseq.size());
@@ -1209,7 +1343,7 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
                     .count();
       cache.valid = true;
       cache.code = code;
-      cache.ctx = ctx;
+      cache.ctx_ids = prefix_ids;
       cache.beam = s.beam;
       cache.out = std::move(next_out);
       cache.states = std::move(new_states);
@@ -1228,6 +1362,18 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
                out->sentences.empty() ? "" : out->sentences[0].text.c_str(),
                conf_steps, out->n_tokens, out->prefix.c_str(), p_full, dbg_rows,
                dbg_hits, dbg_miss, dbuf, out->ms);
+      if (!out->words.empty()) {
+        std::string ws;
+        for (size_t i = 0; i < out->words.size() && i < 8; i++) {
+          char wb[96];
+          snprintf(wb, sizeof(wb), "%s@%d-%d:%.3f", out->words[i].text.c_str(),
+                   out->words[i].start, out->words[i].end,
+                   out->words[i].share);
+          if (i) ws += "|";
+          ws += wb;
+        }
+        beam_log("beam: words n=%zu [%s]", out->words.size(), ws.c_str());
+      }
       return true;
     }
 
@@ -1278,7 +1424,29 @@ bool Beam::RunLocked(const std::string &code, const std::string &ctx,
         h.chan = active[(size_t)i].chan + e.chan;
         h.best_path_total = h.lm + h.chan;
         h.src_pos = pos;
+        // alpha = h.total()（h.lm+h.chan，经父路径累积）——h 下一行即 move，
+        // 先按父假设显式算好（2026-12-04 OOV：步内分 → 路径质量）。
+        const double walpha = active[(size_t)i].lm + (double)step_lp +
+                              active[(size_t)i].chan + (double)e.chan;
+        // 多 piece 词（2026-12-04 晚，用户定案 2-piece 为主）：沿假设回看
+        // 1..N-1 个父 token 拼接成词——「span 限定的 beam 自身 k-best 路径」
+        // （memory §6 原定案），零额外 decode；同一假设各深度共享 alpha/
+        // share，(text,start,end) 在 fill 时合并。h 此处尚未 move。
+        if (s.oov_pieces > 1 && s.sent_words > 0) {
+          const int m2 = (int)h.tseq.size();
+          for (int p = 2; p <= s.oov_pieces; p++) {
+            const int b = m2 - p;
+            if (b < 0) break;
+            const int wstart = (b == 0) ? 0 : h.pend[(size_t)(b - 1)];
+            std::string wt;
+            for (int j = b; j < m2; j++)
+              wt += s.tok_text[(size_t)h.tseq[(size_t)j]];
+            word_cands.push_back(
+                {std::move(wt), wstart, e.end, walpha, 0.0, p});
+          }
+        }
         buckets[(size_t)e.end].push_back(std::move(h));
+        emit_word(e, pos, walpha);
       }
     }
   }
