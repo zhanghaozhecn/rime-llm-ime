@@ -581,7 +581,14 @@ static void llm_apply_params() {
   // 保持定义处 true，排障改代码重编
   g_min_tokens = s.has_min_tokens ? s.min_tokens : 1;
   g_max_ctx_tokens = s.has_max_tokens ? s.max_tokens : 20;
-  g_ce_cands = s.has_ce_cands ? s.ce_cands : 10;
+  // ce_cands 语义（2026-12-05 深夜用户定案）：**默认值随模式**——整句 6 /
+  // 字词 10（方案缺键时按模式取默认；延迟 A/B 归因见
+  // memory/latency-ab-20261205.md：整句每键全量付 beam+CE，默认档 10→6
+  // 全拼 −15%）；显式配置照用（免费候选不计入 N，另行为窗）；内部硬
+  // 限制 [1,16]（与插件版/GUI 同构），不写死 6 或 10 在代码里。
+  g_ce_cands = s.has_ce_cands ? s.ce_cands : (g_sentence_mode ? 6 : 10);
+  if (g_ce_cands < 1) g_ce_cands = 1;
+  if (g_ce_cands > 16) g_ce_cands = 16;
   g_n_threads = s.has_cpu_cores ? s.cpu_cores : 4;
   // cap threads at hardware cores: 低核机器不应超订（变慢 + 每线程额外内存）
   unsigned hw = std::thread::hardware_concurrency();
@@ -4513,7 +4520,9 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
                         std::vector<std::array<double, 5>> *ce3_out = nullptr,
                         bool *prep_hit_out = nullptr,
                         const std::atomic<long> *cancel_gen = nullptr,
-                        long my_gen = 0, int ce_steps = 4) {
+                        long my_gen = 0, int ce_steps = 4,
+                        const std::vector<rime_llm_beam::Result::PathRow>
+                            *beam_paths = nullptr) {
   scores_out.assign(cands.size(), -1e10);
   if (ce3_out)  // 五分量初值 NaN（缺 token / 失败位 → 调试端显示空）
     ce3_out->assign(cands.size(), {NAN, NAN, NAN, NAN, NAN});
@@ -4540,9 +4549,39 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
   int ctx_len = (int)ctx_ids.size();
   int vs = llama_vocab_n_tokens(g_vocab);
 
-  // group candidates by token count
+  // 免费行扩容（2026-12-05）：token 序列 = beam 终态路径**前缀**的候选，
+  // CE 分量直接取 beam 导出值（beam 侧按 ce_target 同式折算的绝对 CE，
+  // 见 llm_beam.cc 行归一化），不进 step2/3/4 decode 行计划——beam 已为
+  // 这些行付过 decode。beam 与本函数的 ubatch 形状不同 → 数值低位浮点差
+  // （KV 内容相同），融合序不受影响。字词模式 paths 空 = 原行为。
+  std::vector<int> beam_hit(n_cands, -1);
+  int n_beam_free = 0;
+  if (beam_paths) {
+    for (int i = 0; i < n_cands; i++) {
+      const auto &t = cands[(size_t)i];
+      if (t.empty()) continue;
+      for (size_t p = 0; p < beam_paths->size(); p++) {
+        const auto &pr = (*beam_paths)[p];
+        if ((int)t.size() > (int)pr.tids.size()) continue;
+        bool eq = true;
+        for (size_t k = 0; k < t.size(); k++) {
+          if (pr.tids[k] != (int)t[k]) {
+            eq = false;
+            break;
+          }
+        }
+        if (eq) {
+          beam_hit[(size_t)i] = (int)p;
+          break;
+        }
+      }
+    }
+  }
+  // group candidates by token count（beam 前缀免费候选不进行计划）
   std::vector<int> idx2, idx3;
   for (int i = 0; i < n_cands; i++) {
+    if (beam_hit[(size_t)i] >= 0)
+      continue;
     if (cands[i].size() >= 2)
       idx2.push_back(i);
     if (cands[i].size() >= 3)
@@ -4580,6 +4619,25 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
   auto ts_ce1_1 = std::chrono::high_resolution_clock::now();
   double ms_ce1 =
       std::chrono::duration<double, std::milli>(ts_ce1_1 - ts_ce1_0).count();
+
+  // beam 前缀候选覆盖 CE1（并补 CE2+ 分量）——放在 Step1 之后统一覆盖
+  for (int i = 0; i < n_cands; i++) {
+    if (beam_hit[(size_t)i] < 0) continue;
+    const auto &pr =
+        (*beam_paths)[(size_t)beam_hit[(size_t)i]];
+    const int nt = (int)cands[(size_t)i].size();
+    const int use = (std::min)(nt, ce_steps);
+    double cs = 0.0;
+    for (int k = 0; k < use; k++) {
+      cs += kCeW[k] * pr.ces[(size_t)k];
+      if (ce3_out && k < 4) (*ce3_out)[(size_t)i][k] = pr.ces[(size_t)k];
+    }
+    ce_sum[(size_t)i] = cs;
+    n_beam_free++;
+  }
+  log_msg("beam_rows: free=%d/%d paths=%zu rows2=%d rows3=%d", n_beam_free,
+          n_cands, beam_paths ? beam_paths->size() : 0, M, K);
+
 
   // 中断检查（Step2 前）：此时未分配 worker seq，无 KV 泄漏
   if (cancelled())
@@ -4768,7 +4826,8 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
     std::vector<int> idx4;
     if (ce_steps >= 4)
       for (int i = 0; i < n_cands; i++)
-        if ((int)cands[i].size() >= 4) idx4.push_back(i);
+        if (beam_hit[(size_t)i] < 0 && (int)cands[i].size() >= 4)
+          idx4.push_back(i);
     if (!idx4.empty() && step3_ok) {
       if (cancelled()) {
         auto *mem0 = llama_get_memory(g_ctx);
@@ -5233,11 +5292,13 @@ static int g_sentence_wait_ms = []() {
 // 单 piece = 1 token）中挑引擎没有的 (text,span) 注入候选列表——词典缺词
 // 的低频词也能上候选。打分守卫 = beam 侧 share（路径质量占比，剪枝截尾
 // 略偏高）；单 token 候选天然免费（CE1 来自 ctx 行，零额外 decode）。
-// A/B：RIME_LLM_OOV=0 关；RIME_LLM_OOV_MAX 注入上限（0=关）；
-// RIME_LLM_OOV_MIN_SHARE share 门槛。
+// **默认关（2026-12-05 用户定案）**：OOV 更适合自带分词的字词模式——待办
+// = 造词规则仿 rime encoder + 字词模式短 beam（重做后另开，注入仲裁/
+// share 池等零件保留待复用）。A/B 实验 RIME_LLM_OOV=1 强制开；
+// RIME_LLM_OOV_MAX 注入上限（0=关）；RIME_LLM_OOV_MIN_SHARE share 门槛。
 static bool g_oov_on = []() {
   const char *e = getenv("RIME_LLM_OOV");
-  return !(e && e[0] == '0');
+  return e && e[0] == '1';
 }();
 static int g_oov_max = []() {
   const char *e = getenv("RIME_LLM_OOV_MAX");
@@ -5283,6 +5344,10 @@ struct AsyncTask {
   // 与词级评分同任务、共用 ctx prep；仅显示重排用。
   std::vector<std::string> sent_texts;
   int ce_steps = 4;   // 4 = CE1-4（字词）；3 = CE1-3（整句，省一层 decode）
+  // 免费行扩容（2026-12-05）：beam 终态路径快照（提交时从 beam_res.paths
+  // 拷贝，worker 侧无竞态）——score_batch 对「token 序列 = 某路径前缀」的
+  // 候选取导出 CE、不进 decode 行计划。字词模式无 beam = 空。
+  std::vector<rime_llm_beam::Result::PathRow> beam_paths;
   std::chrono::steady_clock::time_point enq_at;
 };
 static AsyncTask g_async_task;
@@ -5424,12 +5489,29 @@ static std::map<std::string, AsyncPending> g_async_pending;
 // 原始评分快照——语义与同步版逐位一致。
 static std::map<std::string, AsyncRes> g_async_cache;
 
+// 评分快照可用性（2026-12-05 半残窗守卫）：全哨兵（无任何 > -1e9 的分）
+// = 模型加载交接期评分失败——融合会退化层1序（freq_only 形态），W 记 ok
+// 会污染评测口径。视同无快照：整窗 skip 透传（score_failed）、不进缓存。
+static bool async_res_usable(const AsyncRes &r) {
+  for (double s : r.scores)
+    if (s > -1e9) return true;
+  return false;
+}
+
 // 挂账回填：补写 W ok + P 行。final = 窗内候选融合重排（文本域现算，与
 // 同步版融合公式逐位一致；eff/uni/CE 偏置 为微秒级内存查询；账本 tick 与
 // 提交时刻的漂移 ≤1 词提交，v1 接受——D/L/C 明细行省略，W final 序已够
 // 评测）。
 static void async_write_pending(const AsyncPending &pend,
                                 const AsyncRes &snap) {
+  // 半残窗守卫（2026-12-05）：全哨兵 = 加载交接期评分失败 → 整窗 skip
+  // 透传，不写 ok（W 记 ok 的退化层1序窗会污染评测统计）。
+  if (!async_res_usable(snap)) {
+    write_w(pend.wid, pend.src, pend.code, pend.wctx, pend.engine_vec,
+            pend.window_vec, {}, pend.tick, "skip", "score_failed", false,
+            "");
+    return;
+  }
   std::map<std::string, double> cb_tbl;
   bool cb_on = ce_bias_table(&cb_tbl);
   double min_valid = 0.0;
@@ -5572,7 +5654,7 @@ static void async_worker_loop() {
     try {
       done = score_batch(ctx_ids, cand_ids, res.scores, &res.ce3,
                          &res.prep_hit, &g_async_gen, task.gen,
-                         task.ce_steps);
+                         task.ce_steps, &task.beam_paths);
     } catch (...) {
       log_error("exception in async score_batch");
     }
@@ -5659,7 +5741,8 @@ static std::string async_submit(
     const std::vector<std::string> &pm_texts, bool immediate,
     const std::vector<std::string> &sent_texts,
     const std::vector<llama_token> &ctx_ids, bool ctx_anchored,
-    const std::string &ctx_used, int ce_steps = 4) {
+    const std::string &ctx_used, int ce_steps = 4,
+    std::vector<rime_llm_beam::Result::PathRow> beam_paths = {}) {
   if (cand_texts.size() < 2 || ctx_ids.empty())
     return "";
   // 统一规则（2026-12-04）：n0/1 字的 ctx_norm 为空但 ctx_ids=["。」，
@@ -5685,6 +5768,7 @@ static std::string async_submit(
     g_async_task.ce_steps = ce_steps;
     g_async_task.pm_texts = pm_texts;
     g_async_task.sent_texts = sent_texts;
+    g_async_task.beam_paths = std::move(beam_paths);
     g_async_task.enq_at = std::chrono::steady_clock::now();
   }
   g_async_cv.notify_all();
@@ -5735,7 +5819,8 @@ static void async_harvest() {
   {
     AsyncRes old;
     if (async_poll(old)) {
-      g_async_cache[old.fingerprint] = old;
+      if (async_res_usable(old))
+        g_async_cache[old.fingerprint] = old;  // 半残结果不进缓存
       auto pit = g_async_pending.find(old.fingerprint);
       if (pit != g_async_pending.end()) {
         async_write_pending(pit->second, old);
@@ -6483,8 +6568,12 @@ void LlmRerankTranslation::Collect() {
         bool have_snap = false;
         auto cit = g_async_cache.find(fp);
         if (cit != g_async_cache.end()) {
-          snap = cit->second;
-          have_snap = true;
+          if (async_res_usable(cit->second)) {
+            snap = cit->second;
+            have_snap = true;
+          } else {
+            g_async_cache.erase(cit);  // 半残快照：弃用（同指纹可重新评分）
+          }
         }
         // 同指纹任务已在飞（挂账中）：不重复投递——连打时每键覆盖任务槽
         // 会让评分永远算不完。继续显示层 1 序，等结果落地后由刷新链/
@@ -6494,7 +6583,8 @@ void LlmRerankTranslation::Collect() {
           // immediate：窗口 3-token 在键预算内（150ms）完成即上屏
           std::string sfp =
               async_submit(ctx, cand_texts, {}, true, sent_src, ctx_probe,
-                           ctx_anchored, ctx_used, sent_on ? 3 : 4);
+                           ctx_anchored, ctx_used, sent_on ? 3 : 4,
+                           beam_res.paths);
           if (sfp.empty()) {
             wstatus = "skip";
             wskip = "async_failed";  // 任务不成立（理论上文/窗已过守卫）
@@ -6504,11 +6594,19 @@ void LlmRerankTranslation::Collect() {
             AsyncRes res;
             const int wait_ms = sent_on ? g_sentence_wait_ms : 250;
             if (async_wait(sfp, wait_ms, res)) {
-              g_async_cache[sfp] = res;
-              if (g_async_cache.size() > 16)
-                g_async_cache.clear();
-              snap = res;
-              have_snap = true;
+              if (async_res_usable(res)) {
+                g_async_cache[sfp] = res;
+                if (g_async_cache.size() > 16)
+                  g_async_cache.clear();
+                snap = res;
+                have_snap = true;
+              } else {
+                // 半残窗（2026-12-05）：整窗 skip 透传，不写 ok
+                wstatus = "skip";
+                wskip = "score_failed";
+                live_send(std::string("S|") + now_hms() + "|score_failed|" +
+                          live_esc(input_) + "|" + src_);
+              }
             } else if (sent_on) {
               // 整句模式预算内未完成：回退挂账 pending（本轮层 1 序），
               // 评分结果由后续 Collect 的收割点补写语料（W ok /

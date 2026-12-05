@@ -89,8 +89,11 @@ struct Params {
   // freq_beta 已删（2026-11-05 标定产物退出用户配置面 → β=12 内置常数，两版统一；
 // v3 2026-11-06 六维联合标定：β12/τ400；用户 bigram 项 2026-11-08 退役，
 // 融合项只剩累计 Unigram log(0.5·p1)）
-  int ce_cands = 10;   // 2026-12-03：层1序前 N 个候选算完整 CE1-4（旧键
+  int ce_cands = 10;   // 计算候选数：默认随模式（整句 6 / 字词 10，2026-12-05
+                       // 用户定案；parse 后缺键按模式回填）——内部硬上限 16，
+                       // 显式配置照用，不写死在运行期（旧键
                        // ce_budget/max_candidates 仅兼容读取，不再映射语义）
+  bool has_ce_cands = false;
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
 };
@@ -315,12 +318,18 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.has_prefix_confirm = true;
     }
     else if (key == "max_tokens") g_p.max_tokens = atoi(val.c_str());
-    else if (key == "ce_cands") g_p.ce_cands = atoi(val.c_str());
+    else if (key == "ce_cands") {
+      g_p.ce_cands = atoi(val.c_str());
+      g_p.has_ce_cands = true;
+    }
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") g_p.cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") g_p.debug_fusion = (val == "true");
     else if (key == "model_path") g_p.model_path = utf8_to_wide(val);
   }
+  // 计算候选数默认随模式（2026-12-05 用户定案）：整句 6 / 字词 10——
+  // 仅方案**缺键**时按模式回填；显式配置照用（内部硬上限 16，保存时钳）。
+  if (!g_p.has_ce_cands && g_p.sentence_mode) g_p.ce_cands = 6;
   return true;
 }
 
@@ -1161,6 +1170,17 @@ static void set_ui_mode(int m) {
 static void on_mode_click() {
   int m = ui_mode();
   HWND pat = GetDlgItem(g_hwnd, IDC_CODE_PAT);
+  // 计算候选数默认随模式（2026-12-05）：整句 6 / 字词 10——仅当前框值
+  // 等于另一模式的默认（或空/非法）时才切，不覆盖用户显式配置的其它值。
+  {
+    wchar_t cb[64] = {0};
+    GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, cb, 64);
+    int cur = (int)wcstol(cb, NULL, 10);
+    int want = (m >= 1) ? 6 : 10;
+    int other_default = (m >= 1) ? 10 : 6;
+    if (cur == other_default || cur == 0)
+      SetDlgItemTextW(g_hwnd, IDC_MAX_CAND, std::to_wstring(want).c_str());
+  }
   if (m >= 1) {
     if (g_pat_before_sent.empty()) {
       wchar_t buf[512] = {0};
@@ -1189,6 +1209,10 @@ static void ui_to_params() {
     GetDlgItemTextW(g_hwnd, r.id, buf, 64);
     *r.v = (int)wcstol(buf, NULL, 10);
   }
+  // 计算候选数内部硬限制（2026-12-05）：[1, 16]——默认随模式（整句 6 /
+  // 字词 10），显式值照用，超限保存时钳回（框内显示待重读后同步）。
+  if (g_p.ce_cands < 1) g_p.ce_cands = 1;
+  if (g_p.ce_cands > 16) g_p.ce_cands = 16;
   // 编码匹配正则（原样收，不做数值解析；空串 = 不限制）。
   // 正则语法本身是 ASCII，按 ASCII 收窄即可（中文只在注释里，不入模式）
   GetDlgItemTextW(g_hwnd, IDC_CODE_PAT, buf, 512);
