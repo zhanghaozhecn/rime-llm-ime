@@ -493,7 +493,8 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
   - **诊断日志**（llm_filter.cc 窗装配处，未提交）：`admit: idx12 =`（层1 前 12
     带 s1 分）+ `admit: EXCL gen_show/beam_texts/sentence '词'` +
     `admit: TAIL-EXCL`——复发时一键定位排除环节。
-  - **修复轮（2026-12-05 傍晚，已部署未发版，bin 态 server）**：用户报障的
+  - **修复轮（2026-12-05 傍晚；随 v2026.12.05-3 发版，ime `bdddfde`+`e126401`
+    +tag，插件 `5c48764`）**：用户报障的
     三件事全部定性并修复，真机 4 用例全过（wo→我 / faxian→发现 /
     jinxingdaziceshi→进行打字测试 / hou→后）：
     - **`<unk>` 根因 = 段显词面，不是候选本身**：生僻字/emoji/扩展区字不在
@@ -522,9 +523,11 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
       加 **ENG-TOP 保底**（引擎首位非 sentence/completion 候选必进评分窗，
       窗满超员 1 软席——保证 CE 永远看得到引擎首选；两版同构）。层1 衰减
       本身保留（新鲜度语义），CE + 保底组合覆盖该缺陷类。
-  - **当前态**：dll `7fcc018`（= 诊断版 + seg unk 三重守卫 + 垃圾候选过滤 +
-    ENG-TOP 保底）+ Studio `b77679b3` 部署 bin，server 无 env 重启（OOV
-    注入/自信前缀恢复默认开；`RIME_LLM_CTX_UNIFIED=0` 已随重启消失）。
+  - **当前态（= v2026.12.05-3 发布态，setup 11,274,671 B，Release 回读
+    MATCH，04工具只留 12.05-3）**：dll `7fcc018`（= 诊断版 + seg unk 三重
+    守卫 + 垃圾候选过滤 + ENG-TOP 保底）+ Studio `b77679b3` 部署 bin，
+    server 无 env 重启（OOV 注入/自信前缀恢复默认开；
+    `RIME_LLM_CTX_UNIFIED=0` 已随重启消失）。
     回归：插件冒烟 beam_filter 13/13 + dict_lex 9/9 + lua_filter 过；门 A
     （旧 vs 新 dll，luna 沙箱 10 码 Q 行剔耗时列）逐位一致 PASS；官方
     `test_ngram_syll` 过（今天天气 CAND/TAB/CMT 全对）。
