@@ -10,8 +10,9 @@
 //   右列【调试】= WeaselLLMDebug.cpp 原协议栈/数据模型逐行保留，坐标重排
 //              为纵向堆叠（网格 6 列宽度不动，2026-11-21 修正分列删除）：状态行+暂停/置顶/清空 →
 //              信息行 → 上文行 → 候选网格(250 高) → 合并流(188：推理项 ◆
-//              可点开详情 + 灰字日志行，两块合一 2026-11-17) → 句子 CE 表
-//              (180：2026-11-30 独立三列区) → 页脚。符号改名避开设置页同名：
+//              可点开详情 + 灰字日志行，两块合一 2026-11-17) → 整句模式区
+//              (180：2026-12-05 协议 v9 三列 槽位/文本/置信，B 行驱动——
+//              原句子 CE 两列随 T 行退役) → 页脚。符号改名避开设置页同名：
 //              IDC_STATUS→IDC_DSTATUS、set_status→dbg_status、g_font*→
 //              d_font*、TIMER_DRAIN→DBG_TIMER_ID=5（原 1 与下载定时器
 //              DL_TIMER_ID 冲突）；
@@ -2394,8 +2395,8 @@ static void close_with_confirm(HWND h) {
 #define IDC_STREAM 2008  // 合并流：推理项 + 日志（2026-11-17 定案——原 IDC_HIST/
                          // IDC_EVT 两块合一；◆ 行可点开详情、灰字日志行不可点开）
 #define IDC_FOOT   2010
-#define IDC_SENT   2013  // 句子 CE 表（2026-11-30：独立区域；2026-12-01 两列）
-#define IDC_SENTLBL 2014 // 句子 CE 区标题
+#define IDC_SENT   2013  // 整句模式区（2026-12-04 v9：原句子 CE 两列退役，B 行驱动三列）
+#define IDC_SENTLBL 2014 // 整句模式区标题
 #define DBG_TIMER_ID 5
 static const wchar_t *kPipeName = L"\\\\.\\pipe\\rime_llm_live";
 
@@ -2428,6 +2429,8 @@ struct Row {
   // eng/s1/cerank/fin 协议保留但窗口不再单列展示（行序=最终序，见 # 列）
   std::wstring eng, word, s1, ce, eff, uni, fused, full, cerank, fin, win;
   std::wstring ce1, ce2, ce3;  // CE 三分量（未乘权重）
+  std::wstring ce4, tailw;     // v9: 第四分量原始 CE / 尾长项（NAN→空）
+  std::wstring type;           // v9: 候选类型（llm_oov = OOV 注入词）
   std::wstring fb, u1;         // 衰减词频分 β·log1p(eff) / 累计词频分 log p1
   std::wstring pf;             // v5: 旧修正分 λ（负分幅度, 0=未命中）
   std::wstring sdelta;         // v6: 有符号 CE 偏置（+200/+100/-5/0）
@@ -2435,14 +2438,20 @@ struct Row {
   bool win0 = false;  // 尾窗透传（灰字）
 };
 // 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / CE（总 CE = 逐 token 求和）
+// ——12.03 句子 CE 退役后 T 行不再发送；区域改由 B 行（BeamRow）驱动
 struct SentRow {
   std::wstring seg, sum, csv;
   bool sel = false;   // 当前显示置顶的组句
+};
+// 整句模式区行（协议 v9 B 行，2026-12-04）：槽位 / 文本 / 置信
+struct BeamRow {
+  std::wstring slot, text, conf;
 };
 struct Inv {
   std::wstring t, input, cache, src, ctx, tick, ms, ready, prep, ctxused;
   std::vector<Row> rows;
   std::vector<SentRow> sent;
+  std::vector<BeamRow> beam;  // v9: 整句模式区（B 行）
   int seq = 0;   // 推理序号：合并流行经它关联回本调用（2026-11-17）
 };
 static std::deque<Inv> g_invs;          // 最近 50 次调用（新的在尾）
@@ -2609,6 +2618,7 @@ static void measure_widths(const Inv &inv, ColW &w) {
     if (num_of(r.ce1, v)) w.ce_c = mx(w.ce_c, (int)f1(v).size());
     if (num_of(r.ce2, v)) w.ce_c = mx(w.ce_c, (int)f1(v).size());
     if (num_of(r.ce3, v)) w.ce_c = mx(w.ce_c, (int)f1(v).size());
+    if (num_of(r.ce4, v)) w.ce_c = mx(w.ce_c, (int)f1(v).size());
     if (num_of(r.fb, v)) w.fb_l = mx(w.fb_l, (int)f1(v).size());
     if (num_of(r.eff, v)) w.fb_e = mx(w.fb_e, (int)f1(v).size());
     if (num_of(r.u1, v)) w.u1_l = mx(w.u1_l, (int)f1(v).size());
@@ -2630,18 +2640,18 @@ static std::wstring bias_proc(const Row &r, int wl) {
   return padl(f1(sd), wl);
 }
 
-// CE 格：加权 CE 与三分量（2026-11-28 用户定案：偏置拆出独立列
+// CE 格：加权 CE 与分量（2026-11-28 用户定案：偏置拆出独立列
 // 「CE偏置」后，本格恢复纯 CE——不再折修正值、不再追公式尾项）：
 //   -34.7 = -(14.0 + 1.1·10.1 + 0.6·7.6)
 // 验算式 = 总分 = CE格 + 衰减词频分 + 累计词频分 + CE偏置。
 // 无 CE 分（尾窗/无法表示）→ 格保持 "—"。
 // 公式排版（2026-11-21 用户定案）：'=' 与 '+' 两边各留一个空格。
 // 生产语义 = ce = -(Σ kCeW·分量)（分量是原始交叉熵、正值；分值取负号
-// 进融合），故等号右为带负号的括号和。ce2/ce3 带 kCeW 权重前缀
-// （系数 = librime 标定内置常数 1.10/0.60，显示 1.1/0.6——第二位小数
-// 不显示，与数据 1 位小数一致；2026-11-14 随默认模型 0.5B 重标定，
-// 旧 1.05/0.45 为 0.8B v3 值）；ce1 权重恒 1 → 前缀不显示
-// （2026-11-12 用户定案）；分量缺（无分/未参与）的项整项省略。
+// 进融合），故等号右为带负号的括号和。ce2/ce3/ce4 带 kCeW 权重前缀
+// （系数 = librime 标定内置常数 1.10/0.60/0.45——2026-12-03 CE1-4 口径，
+// 旧三分量显示补齐 ce4；ce1 权重恒 1 → 前缀不显示）；尾长项
+// 0.20·max(0,n-ce_steps)（v9 tailw，非 0 时追显）；分量缺（无分/未参与）
+// 的项整项省略。
 static std::wstring ce_proc(const Row &r, int wl, int wc) {
   double ce;
   if (!num_of(r.ce, ce)) return L"—";
@@ -2651,7 +2661,10 @@ static std::wstring ce_proc(const Row &r, int wl, int wc) {
   const struct {
     const wchar_t *w;  // nullptr = 权重恒 1，不显前缀
     const std::wstring *raw;
-  } t3[3] = {{nullptr, &r.ce1}, {L"1.1", &r.ce2}, {L"0.6", &r.ce3}};
+  } t3[4] = {{nullptr, &r.ce1},
+             {L"1.1", &r.ce2},
+             {L"0.6", &r.ce3},
+             {L"0.45", &r.ce4}};
   for (auto &x : t3) {
     double v;
     if (!num_of(*x.raw, v)) continue;
@@ -2664,8 +2677,16 @@ static std::wstring ce_proc(const Row &r, int wl, int wc) {
     t += padl(f1(v), wc);
     any = true;
   }
+  if (any) t += L")";
+  double tw;
+  if (num_of(r.tailw, tw) && tw != 0.0) {
+    wchar_t b[48];
+    swprintf(b, 48, L" + 尾%s", f1(tw).c_str());
+    t += b;
+    any = true;
+  }
   if (!any) return lead;  // 旧协议无分量 → 只显分数
-  return t + L")";
+  return t;
 }
 
 // 衰减词频分格：β·log1p(eff)，β=14 内置常数
@@ -2700,9 +2721,11 @@ static std::wstring fused_proc(const Row &r, int wl) {
 }
 
 // 词列文本：token 边界段显（v7 seg，如 cm/ak；单 token 词服务端原样发）
-// 优先，空（旧发送端/尾窗）回退原词
-static const std::wstring &word_txt(const Row &r) {
-  return r.seg.empty() ? r.word : r.seg;
+// 优先，空（旧发送端/尾窗）回退原词；v9 OOV 注入词加 ◇ 前缀
+static std::wstring word_txt(const Row &r) {
+  std::wstring base = r.seg.empty() ? r.word : r.seg;
+  if (r.type == L"llm_oov") return L"◇" + base;
+  return base;
 }
 
 static void fill_grid(const Inv &inv) {
@@ -2720,13 +2743,16 @@ static void fill_grid(const Inv &inv) {
     it.pszText = nb;
     it.lParam = (LPARAM)(r.win0 ? 1 : 0);
     int at = ListView_InsertItem(h_grid, &it);
+    std::wstring wtxt = word_txt(r);  // v9 ◇ 标记 → 返回值；必须落局部——
+    // cells[] 存 c_str()，内联 word_txt(r).c_str() 会悬垂（临时亡 → 词列
+    // 整列空白，2026-12-04 烟雾实测）
     std::wstring fu_txt = fused_proc(r, w.fu_l);
     std::wstring ce_txt = ce_proc(r, w.ce_l, w.ce_c);
     std::wstring fb_txt = fb_proc(r, w.fb_l, w.fb_e);
     std::wstring u1_txt = u1_proc(r, w.u1_l, w.uni);
     std::wstring sd_txt = bias_proc(r, w.sd_l);
     struct { int col; const wchar_t *t; } cells[] = {
-        {1, word_txt(r).c_str()},
+        {1, wtxt.c_str()},
         {2, fu_txt.c_str()},
         {3, fb_txt.c_str()},
         {4, u1_txt.c_str()},
@@ -2763,30 +2789,30 @@ static std::wstring ce_sum_expr(const SentRow &r) {
   return f1(sum) + L" = " + t;
 }
 
-// 句子 CE 表（2026-11-30 用户定案：与词 CE 分开；2026-12-01 合并为两列，
-// CE 列内容 = 总 CE = 求和式；sel=1 加 ▶）
+// 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——12.03 句子 CE 退役
+// 后 T 行不再发送，区域改由 B 行驱动：候选1 = beam 首选句 + pfull 置信
+// （全自信标 ✓）；候选2 = 自信前缀@end。旧 T 行解析保留但不再驱动显示）
 static void fill_sent(const Inv &inv) {
   ListView_DeleteAllItems(h_sent);
-  if (inv.sent.empty()) {
+  if (inv.beam.empty()) {
     LVITEMW it = {};
     it.mask = LVIF_TEXT;
     it.iItem = 0;
-    it.pszText = (LPWSTR)L"（本窗无句子 CE）";
+    it.pszText = (LPWSTR)L"（本窗无整句模式输出）";
     int at = ListView_InsertItem(h_sent, &it);
     ListView_SetItemText(h_sent, at, 1, (LPWSTR)L"—");
     return;
   }
   int i = 0;
-  for (auto &s : inv.sent) {
-    std::wstring seg = s.sel ? (L"▶ " + s.seg) : s.seg;
-    std::wstring expr = ce_sum_expr(s);
+  for (auto &b : inv.beam) {
     LVITEMW it = {};
     it.mask = LVIF_TEXT | LVIF_PARAM;
     it.iItem = i;
-    it.pszText = (LPWSTR)seg.c_str();
-    it.lParam = (LPARAM)(s.sel ? 1 : 0);
+    it.pszText = (LPWSTR)b.slot.c_str();
+    it.lParam = (LPARAM)(b.slot == L"候选1" ? 1 : 0);
     int at = ListView_InsertItem(h_sent, &it);
-    ListView_SetItemText(h_sent, at, 1, (LPWSTR)expr.c_str());
+    ListView_SetItemText(h_sent, at, 1, (LPWSTR)b.text.c_str());
+    ListView_SetItemText(h_sent, at, 2, (LPWSTR)b.conf.c_str());
     i++;
   }
 }
@@ -3002,6 +3028,12 @@ static void handle_line(const std::string &line) {
       r.sdelta = u8w(f[18]);
     if (f.size() > 19)  // 协议 v7：token 边界段显（单token词原样；空=显示原词）
       r.seg = u8w(f[19]);
+    if (f.size() > 20)  // 协议 v9：ce4 第四分量原始 CE（NAN→空）
+      r.ce4 = u8w(f[20]);
+    if (f.size() > 21)  // v9：尾长项 0.20·max(0,n-ce_steps)（NAN→空）
+      r.tailw = u8w(f[21]);
+    if (f.size() > 22)  // v9：候选类型（llm_oov = OOV 注入词）
+      r.type = u8w(f[22]);
     g_invs.back().rows.push_back(std::move(r));
     if (!g_paused) {
       if (g_view == (int)g_invs.size() - 1) update_current();
@@ -3010,13 +3042,31 @@ static void handle_line(const std::string &line) {
     return;
   }
   if (f[0] == "T" && f.size() >= 5 && !g_invs.empty()) {
-    // 协议 v8（2026-11-30）：句子 CE 行——挂在当前窗（最后一条 L）
+    // 协议 v8（2026-11-30）：句子 CE 行——挂在当前窗（最后一条 L）。
+    // 12.03 句子 CE 退役 → T 行不再发送；解析保留供旧 DLL 对拍。
     SentRow s;
     s.seg = u8w(f[3]);
     s.sum = u8w(f[4]);
     if (f.size() > 5) s.csv = u8w(f[5]);
     s.sel = (f.size() > 6 && f[6] == "1");
     g_invs.back().sent.push_back(std::move(s));
+    if (!g_paused && g_view == (int)g_invs.size() - 1) update_current();
+    return;
+  }
+  if (f[0] == "B" && f.size() >= 8 && !g_invs.empty()) {
+    // 协议 v9（2026-12-04）：整句模式 beam 摘要——挂在当前窗（最后一条 L）
+    BeamRow b;
+    b.slot = L"候选1";
+    b.text = u8w(f[3]);
+    b.conf = L"pfull=" + u8w(f[4]) + (f[5] == "1" ? L" ✓自信" : L"");
+    g_invs.back().beam.push_back(std::move(b));
+    if (!u8w(f[6]).empty()) {
+      BeamRow p;
+      p.slot = L"候选2";
+      p.text = u8w(f[6]) + L"@0-" + u8w(f[7]);
+      p.conf = L"自信前缀";
+      g_invs.back().beam.push_back(std::move(p));
+    }
     if (!g_paused && g_view == (int)g_invs.size() - 1) update_current();
     return;
   }
@@ -3156,10 +3206,10 @@ static void dbg_make_ui() {
                         LBS_HASSTRINGS,
                     652, 360, 888, 188, IDC_STREAM, d_font);
   SendMessageW(h_stream, LB_SETITEMHEIGHT, 0, (LPARAM)ts(18));
-  // 句子 CE 区（2026-11-30 用户定案）：与词 CE 分开独立显示；2026-12-01
-  // 合并为两列——Ngram 组句 / CE（内容 = 总 CE = 逐 token 求和式）。
-  // 数据 = 协议 v8 T 行；打字测试框已按用户定案取消。
-  mk_ctl(L"STATIC", L"句子 CE（Ngram 组句 · CE：总 CE = 求和式）", SS_LEFT,
+  // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——T 行不再发送；
+  // 改三列 槽位/文本/置信，数据 = 协议 v9 B 行：候选1 = beam 首选句 +
+  // pfull、候选2 = 自信前缀）。
+  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 候选2 = 自信前缀）", SS_LEFT,
          652, 552, 888, 16, IDC_SENTLBL, d_font_hint);
   h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
                                       LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
@@ -3168,7 +3218,7 @@ static void dbg_make_ui() {
       h_sent, LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
   {
     struct { const wchar_t *t; int w; } scols[] = {
-        {L"组句", 446}, {L"CE", 440}};
+        {L"槽位", 90}, {L"文本", 500}, {L"置信", 296}};
     LVCOLUMNW scol = {};
     scol.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
     for (int i = 0; i < (int)(sizeof(scols) / sizeof(scols[0])); i++) {

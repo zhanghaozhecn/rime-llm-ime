@@ -3531,6 +3531,19 @@ static bool cand_is_sentence(const an<Candidate> &c) {
   return false;
 }
 
+// 垃圾候选文本守卫（2026-12-05）：字面 "<unk>"（SPM unk 词面）与 U+FFFD
+// 替换符永不是合法候选——进评分窗占免费席、进菜单显脏。收集期丢弃，
+// debug 留痕（引擎若真产出此类候选，日志可见、语料 engine_top 不再被污染）。
+static bool cand_text_garbage(const std::string &t) {
+  if (t.empty())
+    return false;
+  if (t.find("<unk>") != std::string::npos)
+    return true;
+  if (t.find("\xEF\xBF\xBD") != std::string::npos)  // U+FFFD
+    return true;
+  return false;
+}
+
 // 原生 sentence 取真身（uniquified/shadow 展开）；非 sentence 返回空。
 static const Sentence *cand_sentence(const an<Candidate> &c) {
   if (!c)
@@ -4298,7 +4311,22 @@ static std::string token_seg_display(const std::vector<llama_token> &ids) {
   char buf[256];
   int remain = 0;  // 当前字符还差的续字节数（0 = 处于字符边界）
   for (auto id : ids) {
+    // 特殊词面守卫（2026-12-05 真机 <unk> 词列根因）：unk/控制/自定义
+    // token 的 piece = 词面名（字面 "<unk>" 等，token_to_piece special=true
+    // 原样拷 token_text），不是候选文本的还原——段显"拼接还原原词"的
+    // 铁律被破坏。生僻字/扩展区字不在 Chime 词表 → tokenize 记 unk id →
+    // 词列显示 <unk> 而真菜单显示真字。任何一枚出现 → 整段段显作废
+    //（返回空串 → 查看器回落显示原词，word_txt 的空 seg 约定）。
+    if (g_vocab && (llama_vocab_get_attr(g_vocab, id) &
+                    (LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_CONTROL |
+                     LLAMA_TOKEN_ATTR_USER_DEFINED)))
+      return std::string();
     int n = llama_token_to_piece(g_vocab, id, buf, sizeof(buf), 0, true);
+    // 词面名直查（2026-12-05 真机复验补）：Chime GGUF 的 unk（id 1）**属性
+    // 位没标**（UNKNOWN/CONTROL 都不在 → 上一条 attr 守卫漏过），token_to_piece
+    // 照样吐字面 "<unk>"——按词面直查兜底。
+    if (n >= 5 && memcmp(buf, "<unk>", 5) == 0)
+      return std::string();
     for (int k = 0; k < n; k++) {
       unsigned char b = (unsigned char)buf[k];
       cur += (char)b;
@@ -5794,8 +5822,14 @@ void LlmRerankTranslation::Collect() {
     auto cand = translation_->Peek();
     if (!cand)
       break;
-    allc.push_back(cand);
     translation_->Next();
+    // 垃圾候选守卫（2026-12-05）：字面 <unk>/U+FFFD 不入池（先 Next 再
+    // 判——丢弃不能挡住游标前进，否则下一轮 Peek 恒同一枚）。
+    if (cand_text_garbage(cand->text())) {
+      log_msg("admit: DROP garbage '%s'", cand->text().c_str());
+      continue;
+    }
+    allc.push_back(cand);
   }
   // engine_top 用引擎原序（组句注入前捕获；语料 W 的 engine_top 字段口径不变）
   std::vector<std::string> engine_vec = texts_of(allc, 10);
@@ -6220,12 +6254,18 @@ void LlmRerankTranslation::Collect() {
       size_t n_win = 0;
       for (size_t k = 0; k < idx.size() && n_win < n_ce; k++) {
         size_t c = idx[k];
-        if (!gen_show.empty() && allc[c]->text() == gen_show)
+        if (!gen_show.empty() && allc[c]->text() == gen_show) {
+          log_msg("admit: EXCL gen_show '%s'", allc[c]->text().c_str());
           continue;
-        if (beam_texts.count(allc[c]->text()))
+        }
+        if (beam_texts.count(allc[c]->text())) {
+          log_msg("admit: EXCL beam_texts '%s'", allc[c]->text().c_str());
           continue;   // LLM 句/前缀固定置顶，不参与 CE
-        if (sent_on && cand_is_sentence(allc[c]))
+        }
+        if (sent_on && cand_is_sentence(allc[c])) {
+          log_msg("admit: EXCL sentence '%s'", allc[c]->text().c_str());
           continue;
+        }
         in_win[c] = true;
         n_win++;
       }
@@ -6262,10 +6302,37 @@ void LlmRerankTranslation::Collect() {
         if (free)
           in_win[c] = true;
       }
+      // 引擎序保底（2026-12-05 层1 衰减实证后加）：引擎首位非 sentence/
+      // completion 候选必进评分窗。层1 eff 400s 时间常数 35 分钟衰到 ≈0
+      //（真机实测 我 eff1.9@11:51 → ≈0@16:12），s1 序会让新提交的错词
+      //（握 eff=1 → s1≈10）把久未打的高频词挤出前 N——空席外的免费通道
+      // 只救 1-token 候选，多 token 首选仍会沉尾。窗满即超员 1 席
+      //（与免费候选一样是软预算；CE 行多为共享前缀，增量 decode ≈0）。
+      // CE 算出后引擎首选的排序交给 CE（我 vs 握 的 case CE 完胜）。
+      if (!engine_vec.empty() && !engine_vec[0].empty()) {
+        for (size_t c = 0; c < allc.size(); c++) {
+          if (allc[c]->text() != engine_vec[0])
+            continue;
+          if (beam_texts.count(allc[c]->text()))
+            break;   // 置顶候选已在窗前，无需保底
+          if (sent_on && cand_is_sentence(allc[c]))
+            continue;   // 同文本的 sentence 包装跳过（找普通词条）
+          if (cand_is_completion(allc[c]))
+            continue;
+          if (!in_win[c]) {
+            in_win[c] = true;
+            log_msg("admit: ENG-TOP '%s' 保底进窗", allc[c]->text().c_str());
+          }
+          break;
+        }
+      }
       for (size_t k = 0; k < idx.size(); k++) {
         size_t c = idx[k];
-        if (beam_texts.count(allc[c]->text()))
+        if (beam_texts.count(allc[c]->text())) {
+          log_msg("admit: TAIL-EXCL beam_texts '%s'",
+                  allc[c]->text().c_str());
           continue;   // 置顶候选不进窗/尾块（显示端单独拼在最前）
+        }
         if (in_win[c]) {
           candidates_.push_back(allc[c]);
           s1_head.push_back(s1[c]);
@@ -6273,6 +6340,17 @@ void LlmRerankTranslation::Collect() {
         } else if (gen_show.empty() || allc[c]->text() != gen_show) {
           tail.push_back(allc[c]);   // 窗外候选：层1 序透传
         }
+      }
+      // 诊断（2026-12-05 吞候选调查）：层1 前 12 的 idx 序与 s1 分
+      {
+        std::string dbg = "admit: idx12 =";
+        for (size_t k = 0; k < idx.size() && k < 12; k++) {
+          char b[96];
+          snprintf(b, sizeof(b), " %s(%.2f)", allc[idx[k]]->text().c_str(),
+                   k < s1.size() ? s1[idx[k]] : -999.0);
+          dbg += b;
+        }
+        log_msg("%s", dbg.c_str());
       }
     }
     // 语料 W 的 window 字段 = 层1/TCS 准入后、重排前的评分窗（原序）。

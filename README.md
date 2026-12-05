@@ -478,6 +478,60 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
   修——此前只取第一条可切分码形）→ 逐字读音穷举合成多字词读音（每字
   按权重降序 ≤4 条、组合 top-8、kComboCap 保险丝）→ 取不到读音的字
   **编码空着**（该字不进组句路径，仍可作引擎候选参与融合）。
+- **雾凇真机故障调查（2026-12-05 下午；用户报 `<unk>` 候选 + 无组句 + 高频词
+  消失）**。排查链与结论：
+  - **万象残留清理**（luna 报障第一轮）：`%APPDATA%\Rime\luna_pinyin.custom.yaml`
+    还挂着 ngram 时代 patch（`translator/dictionary: wanxiang` + octagram
+    grammar），而 wanxiang.dict.yaml 早已删除——script_translator 靠 build 里
+    73MB 旧 table.bin 半坏死撑着。已删：custom patch（内容备份
+    probe-scratch）+ wanxiang.table/prism/reverse.bin + wanxiang.userdb。
+  - **真机自动化打字框架**（`ice_stress.py`，参考 stress_jianpin）：tsf 宿主 +
+    confirm_ime（corpus 重定向 rime_ice）+ 组合态 PIL 截图 + 空格提交读回 +
+    W 行对比。**教训：ZCode 自身是前台时不能跑 SendInput**（打字会进本会话）。
+  - **A/B 判决**：`llm_rerank.enabled: false` 后 `wo→我` 立即恢复 =
+    **「我」被 llm_filter 的窗装配吞**；engine_top 有「我」、window/final 无。
+  - **诊断日志**（llm_filter.cc 窗装配处，未提交）：`admit: idx12 =`（层1 前 12
+    带 s1 分）+ `admit: EXCL gen_show/beam_texts/sentence '词'` +
+    `admit: TAIL-EXCL`——复发时一键定位排除环节。
+  - **修复轮（2026-12-05 傍晚，已部署未发版，bin 态 server）**：用户报障的
+    三件事全部定性并修复，真机 4 用例全过（wo→我 / faxian→发现 /
+    jinxingdaziceshi→进行打字测试 / hou→后）：
+    - **`<unk>` 根因 = 段显词面，不是候选本身**：生僻字/emoji/扩展区字不在
+      Chime 词表 → `tokenize()` 记 unk id → `token_seg_display` 用
+      `llama_token_to_piece(special=true)` 渲染 → SPM 特殊 token 按词面名
+      原样输出字面 `<unk>` → C 行 seg 字段污染 → Studio 词列（seg 优先）
+      显示 `<unk>`；真实菜单显示的是真字。**修**（两版同构）：
+      `token_seg_display` 三重守卫——attr 位（UNKNOWN/CONTROL/USER_DEFINED）
+      → 整段作废返回空（查看器回落显示原词）+ **词面直查 `"<unk>"` 兜底**
+      （Chime GGUF 的 unk id 1 **属性位没标**，attr 守卫漏过，真机复验实测
+      27 行 seg=`<unk>` 后补）；另加收集期垃圾候选守卫（字面 `<unk>`/
+      U+FFFD 文本不入池，debug 留痕）。验证：旧 dll 27 行 seg=`<unk>` →
+      新 dll 0 行，Studio 网格 𬭤/🐵/🐒 显示真字。
+    - **Studio 无组句 = 壳未接 v9**：`gen_studio.py` 的列宽锚还是句子 CE
+      两列（`组句/CE`）——v9 改三列后重跑生成器会 FATAL，⑪ 轮漏改。**修**：
+      生成器锚换 `{槽位,90},{文本,676},{置信,300}` → Studio 888 宽压到
+      90/500/296，重生成 + 重编 `WeaselLLMStudio.exe`（`b77679b3`，409,088 B）
+      ——整句模式区三列（槽位/文本/置信，候选1 = beam 句 + pfull 绿行、
+      候选2 = 自信前缀@end）已在真机验证（hou 窗：候选1 = 后 pfull=0.832）。
+    - **「wo 无我」复发实证 + 引擎序保底**：生产 server 曾带
+      `RIME_LLM_CTX_UNIFIED=0` 跑在 freq_only 态（11:04 起两段时段）——
+      空上文窗不算 CE，层1 `eff=dee·exp(-Δ/400s)`（35 分钟 ≈0）独走：
+      我 eff1.9@11:51 → ≈0@16:12，新提交的 握（eff=1 → s1≈10）压过 我
+      （仅剩 cum 项 ≈1.1）→ 我 沉出前 20。**修**：① server 重启不带 env
+      （统一上文恢复：空上文 → 「。」锚 → CE 照算，我 完胜）；② admission
+      加 **ENG-TOP 保底**（引擎首位非 sentence/completion 候选必进评分窗，
+      窗满超员 1 软席——保证 CE 永远看得到引擎首选；两版同构）。层1 衰减
+      本身保留（新鲜度语义），CE + 保底组合覆盖该缺陷类。
+  - **当前态**：dll `7fcc018`（= 诊断版 + seg unk 三重守卫 + 垃圾候选过滤 +
+    ENG-TOP 保底）+ Studio `b77679b3` 部署 bin，server 无 env 重启（OOV
+    注入/自信前缀恢复默认开；`RIME_LLM_CTX_UNIFIED=0` 已随重启消失）。
+    回归：插件冒烟 beam_filter 13/13 + dict_lex 9/9 + lua_filter 过；门 A
+    （旧 vs 新 dll，luna 沙箱 10 码 Q 行剔耗时列）逐位一致 PASS；官方
+    `test_ngram_syll` 过（今天天气 CAND/TAB/CMT 全对）。
+  - **注意**：报障时 Studio 的词表 = **实时 CE 评分表**（C 行管道快照），
+    不是候选框——两者的区分是本轮排障的关键教训。unk-token 候选（生僻字）
+    的 CE1 来自 ctx 行，排序中性偏高（hou 窗 🐵🐒𬭤 在 3–5 位）——显示
+    已修，排序是否要压一档待用户手感反馈。
 - **待办清单（2026-12-04 晚整理；分类按「先阻塞后优化」）**：
   - **真机验证（用户）**：① luna 生产回归（本轮发版 dll 上日常打字）；
     ② OOV 注入手感（充电宝类场景、菜单尾翻页可达）；③ terra 地球拼音
