@@ -326,21 +326,31 @@ bool Derive(const std::string &dict_path,
     if (chars.empty() || chars.size() > kMaxSyls) continue;
 
     // ① 词级读音（优先；词码连写/空格分隔均可，先剥空格再按每字
-    // 读音切分成音节序列）。
+    // 读音切分成音节序列）。多音词 = 词典多码形——**全部码形都取**
+    //（2026-12-05 用户定案：多音字词需要多个读音都取），同读音去重；
+    // 条数保险 kTokenCap（词典多码形词罕见超过）。
     std::vector<std::vector<std::string>> readings;
     bool from_word = false;
     auto wit = d.words.find(t);
     if (wit != d.words.end()) {
+      std::unordered_set<std::string> seen;
       for (const auto &r : wit->second) {
+        if (readings.size() >= kTokenCap) break;
         std::string code_flat;
         code_flat.reserve(r.code.size());
         for (char c : r.code)
           if (c != ' ') code_flat.push_back(c);
         std::vector<std::string> seq;
         if (split_word_code(d, &memo, code_flat, chars, 0, 0, &seq)) {
-          readings.push_back(std::move(seq));
-          from_word = true;
-          break;
+          std::string key;
+          for (const auto &s : seq) {
+            if (!key.empty()) key.push_back(' ');
+            key += s;
+          }
+          if (seen.insert(std::move(key)).second) {
+            readings.push_back(std::move(seq));
+            from_word = true;
+          }
         }
       }
     }
@@ -432,8 +442,10 @@ bool Derive(const std::string &dict_path,
 
 namespace {
 
+// v2 = 词目多码形全取（2026-12-05：多音词多个读音都取）——旧 v1 缓存
+// 的推导结果按旧逻辑生成，magic 失配自动全量重推导。
 constexpr char kCacheMagic[12] = {'R', 'L', 'L', 'M', 'B', 'L',
-                                  'E', 'X', 'v', '1', '\0', '\0'};
+                                  'E', 'X', 'v', '2', '\0', '\0'};
 
 bool wr(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n; }
 bool rd(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n; }
