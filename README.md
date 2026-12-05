@@ -531,6 +531,60 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
     回归：插件冒烟 beam_filter 13/13 + dict_lex 9/9 + lua_filter 过；门 A
     （旧 vs 新 dll，luna 沙箱 10 码 Q 行剔耗时列）逐位一致 PASS；官方
     `test_ngram_syll` 过（今天天气 CAND/TAB/CMT 全对）。
+  - **延迟修复轮（2026-12-05 晚；未发布，已部署 bin）**：用户报「整句体感
+    延迟大、最初模拟 Chime 时没这么大」→ 每键延迟 A/B 归因（探针 = 每键
+    枚举前 10 候选；`memory/latency-ab-20261205.md`）：**LLM 评分占
+    98–99%**（全拼雾凇 ~110ms/键 vs luna ~104、引擎态两方案都 ≤3.5ms——
+    **与雾凇/luna 词典差异无关**；简拼最贵 ~156ms/键、末键 ~270）。体感
+    上去的真因 = 12.03-1 起整句模式每键刷新全量付 beam+CE（字词模式时代
+    只有 ~60ms/键）。四改动（两版同构，源码 dll `1e5954f2`）：
+    - **ce_cands 默认随模式**（用户定案，非写死钳制）：整句默认 **6** /
+      字词默认 **10**——方案缺键时按模式取默认，显式配置照用；内部硬
+      限制 [1,16]；免费候选不计入 N。GUI 同语义（Setup/Studio/插件安装
+      器：缺键回填 + 切模式自动换默认〔当前值等于另一模式默认才换〕+
+      保存钳 [1,16]，gen_studio 重生成通过）。复测（现役雾凇）：全拼
+      110.6 → **94.4ms/键（−15%）**、p50 98.1→82.1；简拼 155.9 → 145.9
+      （简拼大头是 beam 音节格，CE 占比小）。生产 rime_ice / luna_pinyin
+      方案节（源 + 编译产物）已写 `ce_cands: 6`。
+    - **整句 OOV 关闭**（用户定案：OOV 更适合自带分词的字词模式）：
+      `RIME_LLM_OOV` 默认改「=1 才开」；注入仲裁/share 池等零件保留待
+      复用。**待办 = 字词模式 OOV 重做**（造词规则仿 rime encoder +
+      字词模式短 beam）。
+    - **模型加载期半残窗守卫**：AsyncRes 全哨兵（C 行 ce=-inf）= 模型加载
+      交接期评分失败 → 整窗 skip 透传（`score_failed`）、不进评分缓存、
+      挂账回填写 skip 行不写 ok（防层1序退化窗污染评测口径）。
+    - **dict-lex import_tables 分卷**（雾凇类「零配置换表」缺口闭合）：
+      主 dict 头部 `import_tables` 逐卷解析（相对主 dict 目录、缺
+      `.dict.yaml` 后缀自动补、条目行内注释剥离、`columns:` 头语义——
+      tencent 卷 = 两列自动注音无码列整卷跳过）；任一卷缺失 → 推导失败
+      保持编译期表（宁缺毋滥）；缓存 v3（各卷 mtime/size 入键）。
+      雾凇实测：derive covered 23,634/24,891（1.6s）→ 判据 keep（零
+      扰动），缓存 472KB。
+    - 验证：字词门 A（luna `sentence_mode: false` 沙箱，旧 `7fcc018b` vs
+      新 `1e5954f2`，40 码 Q 行剔耗时列）逐位一致 PASS；插件冒烟
+      beam_filter 13/13 + dict_lex 9/9 + lua_filter 过；整句 ce=6 后
+      长码抽查候选质量正常（当时规模很小）。已部署 bin（rime.dll
+      `cc9afd89` + Setup `f8011435` + Studio `65162cce`）+ server 无 env
+      重启。
+    - **免费行扩容（2026-12-05 深夜，用户定案；同轮追加）**：beam 终态
+      假设导出（token 路径 + 每步**绝对 CE**）——词候选 token 序列为某条
+      beam 路径前缀时，score_batch 零 decode 取 CE、该候选不进行计划。
+      数值口径关键：beam 的 `kLogZ=12.521881` 是**常数**（官方 snlm 校准
+      值，只用于搜索排序），导出 CE 必须按 `ce_target` 同式（动态行 lse）
+      折算——beam decode 行时顺带算 (max, logΣexp)（截尾 exp，~40µs/行）。
+      A/B `RIME_LLM_BEAM_ROWS=0`。确定性验证（行数指标，墙钟受 ZCode 后台
+      CPU 竞争噪声 ±15ms 不可用）：同码表 off/on/off/on 交错，rows2
+      96.5 → 83.5 / 6 码 session（**−21% decode 行**，每窗 3.5–4.2 个免费
+      候选），候选序逐位一致（63 P 行 on/off 前 10 全同）。插件版同构
+      （`g_last_beam_paths` 快照链）。部署 dll `d656c7e4` + 插件
+      `0f79f9f3`。
+    - **Chime 官方候选排序对照（同日调研）**：官方 Route A = beam 8 +
+      Stage-1 `core.imedict` 满覆盖候选按**同一贝叶斯目标重打分融合**
+      （评分 `logit(t) − snlm_log_z`，纯 LM；ClosedSentence 右边界标点
+      closure 权重 1.05；同表面多分词 logaddexp 边缘化）——**无用户词频
+      个人化**。我们的研究（wiki 60k 四格同窗）：纯 CE 4.75% vs
+      **CE+词频融合 3.29%**（引擎序 17.98%、纯词频 10.27%）——混合正是
+      我们的架构优势，官方管线留出了这个空间。
   - **注意**：报障时 Studio 的词表 = **实时 CE 评分表**（C 行管道快照），
     不是候选框——两者的区分是本轮排障的关键教训。unk-token 候选（生僻字）
     的 CE1 来自 ctx 行，排序中性偏高（hou 窗 🐵🐒𬭤 在 3–5 位）——显示
@@ -545,6 +599,9 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
   - **质量归因**：带调 top1 70% 的 miss 归因（30 码样本扩到 100；组合
     cap 8 挤出真调组合 vs 多字词推导质量）；吴语延迟拆分（引擎大词库 +
     simplifier opencc vs beam，逐键冷/热口径）。
+  - **字词模式 OOV 重做（2026-12-05 用户定案待办）**：造词规则仿 rime
+    encoder + 字词模式短 beam（整句 OOV 已关闭，注入仲裁/share 池零件
+    保留待复用）。
   - **后续实验**：形码方案端到端（推导读音自带码块边界 → 自建音节格，
     无需 script_translator 的 table_translator 形码）；推导 cap 8→4 的
     延迟/覆盖权衡（可选）；方言整句质量上限评估（普通话 LM 受方言拼
