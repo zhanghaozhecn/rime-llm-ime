@@ -208,6 +208,10 @@ struct Beam::Impl {
   std::vector<TrieNode> trie;
   std::unordered_set<std::string> syls;
   int max_syl = 6;
+  // 编译期基准读音（2026-12-04，Init 解析 llm_pinyin_table.h 留存）：
+  // tid → 读音列表（读音 = 音节序列），词典推导（llm_dict_lex）的投影
+  // 过滤基准。ApplyLex 换表不动它。
+  std::vector<std::vector<std::vector<std::string>>> base_readings;
   int closure_ids[4] = {-1, -1, -1, -1};
   int beam = 8;
   float conf_tau = 0.99f;  // 前缀概率质量阈值（>0）；<0 = 回退边距规则
@@ -223,6 +227,33 @@ struct Beam::Impl {
   BeamCache cache;
 
   llama_memory_t mem() { return llama_get_memory(ctx); }
+
+  // 由 (tid, 音节序列) 条目重建 trie / syls / max_syl（Init 与 ApplyLex
+  // 共用；2026-12-04 词典读音表换表）。不动 base_readings / tok_*。
+  void BuildTrie(
+      const std::vector<std::pair<int, std::vector<std::string>>> &entries) {
+    trie.clear();
+    trie.push_back(TrieNode{});
+    syls.clear();
+    max_syl = 1;
+    for (const auto &ent : entries) {
+      int node = 0;
+      for (const auto &syl : ent.second) {
+        syls.insert(syl);
+        if ((int)syl.size() > max_syl) max_syl = (int)syl.size();
+        auto it = trie[(size_t)node].child.find(syl);
+        if (it == trie[(size_t)node].child.end()) {
+          int nxt = (int)trie.size();
+          trie[(size_t)node].child.emplace(syl, nxt);
+          trie.push_back(TrieNode{});
+          node = nxt;
+        } else {
+          node = it->second;
+        }
+      }
+      trie[(size_t)node].tids.push_back((uint32_t)ent.first);
+    }
+  }
 
   int AllocSeq() {
     int id;
@@ -446,11 +477,12 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
     if (id >= 0 && id < nv) s.trad[(size_t)id] = 1;
   }
 
-  s.trie.clear();
-  s.trie.push_back(TrieNode{});
-  s.syls.clear();
-  s.max_syl = 1;
-  auto add_line = [&s](const char *line, size_t len) {
+  // 编译期读音表解析（2026-12-04 重构）：先收 (tid, 音节序列) 条目，
+  // 再统一建 trie——Init 与 ApplyLex（词典推导读音表换表）共用同一
+  // BuildTrie；基准读音留存 base_readings 供词典推导投影过滤。
+  std::vector<std::pair<int, std::vector<std::string>>> base_entries;
+  s.base_readings.assign((size_t)nv, {});
+  auto add_line = [&](const char *line, size_t len) {
     // tid \t reading_index \t syl1 syl2 ...
     size_t p1 = 0;
     while (p1 < len && line[p1] != '\t') p1++;
@@ -460,28 +492,17 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
     if (p2 >= len) return;
     long tid = strtol(std::string(line, p1).c_str(), nullptr, 10);
     if (tid < 0 || tid >= (long)s.n_vocab) return;
-    int node = 0;
+    std::vector<std::string> seq;
     size_t i = p2 + 1;
     while (i < len) {
       size_t j = i;
       while (j < len && line[j] != ' ') j++;
-      if (j > i) {
-        std::string syl(line + i, j - i);
-        s.syls.insert(syl);
-        if ((int)syl.size() > s.max_syl) s.max_syl = (int)syl.size();
-        auto it = s.trie[(size_t)node].child.find(syl);
-        if (it == s.trie[(size_t)node].child.end()) {
-          int nxt = (int)s.trie.size();
-          s.trie[(size_t)node].child.emplace(syl, nxt);
-          s.trie.push_back(TrieNode{});
-          node = nxt;
-        } else {
-          node = it->second;
-        }
-      }
+      if (j > i) seq.emplace_back(line + i, j - i);
       i = j + 1;
     }
-    s.trie[(size_t)node].tids.push_back((uint32_t)tid);
+    if (seq.empty()) return;
+    s.base_readings[(size_t)tid].push_back(seq);
+    base_entries.emplace_back((int)tid, std::move(seq));
   };
   for (int ci = 0; ci < kRimeBeamPinyinChunkCount; ci++) {
     const char *p = kRimeBeamPinyinChunks[ci];
@@ -493,6 +514,9 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
       p = nl + 1;
     }
   }
+  s.BuildTrie(base_entries);
+  base_entries.clear();
+  base_entries.shrink_to_fit();
 
   const char *cl[4] = {"。", "，", "？", "！"};
   for (int i = 0; i < 4; i++) {
@@ -520,6 +544,7 @@ void Beam::Shutdown() {
   s.tok_text.clear();
   s.tok_id.clear();
   s.trad.clear();
+  s.base_readings.clear();
   s.trie.clear();
   s.syls.clear();
   ready_ = false;
@@ -532,6 +557,51 @@ void Beam::ResetCache() {
   std::lock_guard<std::mutex> lk(*s.ctx_mu);
   if (s.ctx) s.ResetSeqAlloc();
   s.cache = BeamCache{};
+}
+
+void Beam::SnapshotForLex(
+    std::vector<std::string> *texts,
+    std::vector<std::vector<std::vector<std::string>>> *base) {
+  if (!impl_ || !texts || !base) return;
+  Impl &s = *impl_;
+  if (!s.ctx_mu) {  // 未接线（未 Init）：尽力拷贝，不持锁
+    *texts = s.tok_text;
+    *base = s.base_readings;
+    return;
+  }
+  // 短持 ctx 锁拷贝（词表面 ~2MB + 基准读音 ~3MB，一次性）。
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  *texts = s.tok_text;
+  *base = s.base_readings;
+}
+
+bool Beam::ApplyLex(const std::vector<LexEntry> &entries) {
+  if (!impl_ || !ready_.load() || entries.empty()) return false;
+  Impl &s = *impl_;
+  if (!s.ctx || !s.ctx_mu) return false;
+  // ① 锁外重建 trie（纯 CPU；推导表几万~几十万条，几十 ms）。临时
+  // Impl 只为复用 BuildTrie，llama 指针全空不触碰。
+  std::vector<std::pair<int, std::vector<std::string>>> flat;
+  flat.reserve(entries.size());
+  for (const auto &e : entries) {
+    if (e.tid < 0 || e.tid >= s.n_vocab || e.syls.empty()) continue;
+    flat.emplace_back(e.tid, e.syls);
+  }
+  if (flat.empty()) return false;
+  Impl tmp;
+  tmp.BuildTrie(flat);
+  if (tmp.trie.empty() || tmp.trie[0].child.empty()) return false;
+  // ② 锁内换表 + 重置增量状态缓存（KV seq 复用 / pos_hyps 快照跨读音
+  // 表不可信；prefix seq 在 beam 分区，ResetSeqAlloc 连它一起清）。
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  s.trie = std::move(tmp.trie);
+  s.syls = std::move(tmp.syls);
+  s.max_syl = tmp.max_syl;
+  s.cache = BeamCache{};
+  s.ResetSeqAlloc();
+  beam_log("lex: applied entries=%d trie_nodes=%d syls=%d max_syl=%d",
+           (int)flat.size(), (int)s.trie.size(), (int)s.syls.size(), s.max_syl);
+  return true;
 }
 
 bool Beam::Run(const std::string &code, const std::string &ctx,
@@ -663,9 +733,22 @@ bool Beam::RunLocked(const std::string &code,
         stack.push_back({e.end, it->second, 1, edge_penalty(e.type)});
     }
     std::unordered_map<uint64_t, float> best;
+    // 状态记忆化（2026-12-04 词典读音表）：同一 (trie 节点, code 位置)
+    // 经多条调号组合路径到达——pen 沿路径单调累加，低 pen 的重复状态对
+    // (tid,end)→max(chan) 无增益，直接剪（否则 4^n 调组合把 walk 炸到
+    // 秒级，实测 terra 换表后逐键 2.3s → 剪后回落）。
+    std::unordered_map<uint64_t, float> visited;
     while (!stack.empty()) {
       St x = stack.back();
       stack.pop_back();
+      uint64_t vk = ((uint64_t)x.node << 32) | (uint32_t)x.cur;
+      auto vit = visited.find(vk);
+      if (vit != visited.end()) {
+        if (x.pen <= vit->second) continue;
+        vit->second = x.pen;
+      } else {
+        visited.emplace(vk, x.pen);
+      }
       for (uint32_t tid : s.trie[(size_t)x.node].tids) {
         float c = x.pen;
         if (s.trad[(size_t)tid]) c -= 4.80f;
@@ -1338,6 +1421,7 @@ bool Beam::RunLocked(const std::string &code,
         }
       }
       out->ok = !out->sentences.empty();
+      out->pfull = p_full;  // 调试 GUI B 行（2026-12-04 协议 v9）
       out->ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_start)
                     .count();

@@ -340,7 +340,7 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
 
 ## 已修复（按时间倒序）
 
-### 2026-12-04 · 统一上文规则 + 单 context 统一解码（未发布）
+### 2026-12-04 · 统一解码 + OOV 注入 + 方案词典自动读音推导（未发布）
 
 - **统一上文规则**（1000 句万象同源语料实验定案，`probe-scratch/chime_conv`）：
   上文按 **token** 计数；**字符 ≤1（含空）→ `["。」`**（0 上文开 CE：锚定 CE
@@ -379,6 +379,29 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
   best_gen 槽跳过 unpinned → **beam 首选词从菜单消失**（充电宝 实证）。
   修复 = unpinned 分支清空 gen_disp_text；修后 beam 首选词以 span 最长
   居菜单第 1。
+- **方案词典自动读音推导（2026-12-04 晚，未发布；带调/方言/形码整句
+  全自动，方案使用者零配置）**：带调拼音（地球拼音）/方言拼音/固定码
+  形码方案的 canonical 音节与编译期无调全拼表对不上 → beam `unreachable`
+  整句不可用。新组件 `gear/llm_dict_lex.{h,cc}`：整句模式首键从方案
+  `script_translator` 词典（`translator/dictionary` → user/shared 目录的
+  `<dict>.dict.yaml`）推导 Chime token 读音表换上——dict.yaml TSV 段解析
+  （`...` 标记、CRLF 兼容、权重「97%」格式；**词码带空格**（terra 53,606
+  行 `bo4 hua4`）与连写都兼容）→ 简→繁桥 `llm_s2t_table.h`（生成器
+  `gen_s2t_table.py`，OpenCC STCharacters 2,843 条，运行期零依赖）→
+  token 读音推导：词目精确读音（切分回溯）> 逐字组合（权重乘积降序
+  cap 8；**简繁读音并集**——简体字在 CC-CEDICT 系词典常只有罕见读
+  （体=bèn4），常用读挂繁体词条（體=ti3），必须并集否则最常用词全灭）
+  → 带调拼音用 Chime 无调基准读音做投影过滤（组合的无调投影 ∈ 该
+  token 基准读音集，防组合爆炸+去错组合）。`Beam::ApplyLex` 换表：
+  trie 锁外重建、ctx 锁内换指针 + 重置增量状态缓存；`SnapshotForLex`
+  供推导源快照。**自动判据**（换表）：非字母码 ∨ 带调码占比 ≥1% ∨
+  推导音节逸出编译期音节集 ≥10%——luna 类无调全拼自动 keep（零扰动）；
+  A/B `RIME_LLM_DICT_LEX=0` 关 / `=1` 强制。缓存
+  `llm_rerank/<方案>/beam_lex.bin`（键 = dict 路径+mtime+size+词表尺寸；
+  terra 801 KB，重启秒加载）。beam 边生成 walk 加 (节点,位置) 状态
+  记忆化（pen 单调 ⇒ 低 pen 重复状态剪除；4^n 调组合兜底）。形码彩蛋：
+  推导读音自带码块边界 → 自建音节格对 table_translator 形码方案也成立
+  （无需 script_translator；留待后续实验）。
 - **验证**：门 A 行为不变（Q 候选与 beam 行逐位一致、KV −96 MiB、官方
   `test_ngram_syll` 全过）；门 B（`CTX_UNIFIED` A/B：unified 交接 ext=1 +
   状态缓存 hits 正常；legacy 16/16 码逐位一致）；字词模式 n0 CE 生效
@@ -386,12 +409,60 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
   （`OOV=0` vs `OOV_MAX=0` 永不触发 40/40 逐位一致，剔除耗时列）+ 门 B
   （30 tech 码逐词验证 + wx1000×300 逐键扫描×3 深度，注入日志经沙箱
   debug 文件核验）。
-- **待办**：τ 重标（wx1000 逐键连续口径，暂缓——脚本/日志已备
-  `probe-scratch/chime_conv/calib_prefix_tau_wx1000.py`）；插件版移植
-  （含 OOV 注入）；`bin\` 部署 + 真机验证；bench_threads 参数随单
-  context 复核。**seq 池耗尽已修**：长码冷键分配超 192 可用量会触发
-  llama `seq_cp` 断言崩（AllocSeq 无上界）——耗尽返回 −1 + 保序压缩
-  丢弃超限假设（1786 次降级零崩），见 memory。
+- **词典读音推导实验（地球拼音 terra_pinyin，`terra_probe.py`）**：
+  推导覆盖 24,762/24,891 CJK token（99.5%，entries 36,034，词目命中
+  913，推导 98ms/首键）；**带调打法**（xlit 1234→`- / < \`，wx1000 前
+  30 句）top1 70%、unreachable 0（换表前 94% 不可达、top1 3%）；无调
+  打法（wx1000 前 100 句）top1 85%、unreachable 4/2,853（换表前 41%）；
+  延迟 ~64–72ms/键（整串 t2/码长口径）；luna 无扰门（干净沙箱
+  `gate_lex_luna2.py`，`DICT_LEX=0` vs 自动 40 码 Q 行逐位一致）+ 官方
+  `test_ngram_syll` 过。**坑**：旧 unify_sandbox 的 custom patch
+  （wanxiang 词典 + octagram grammar）引入组句候选冷启动时序噪声
+  （候选 45↔191 漂移）干扰判读——lex 门必须用干净沙箱；探针一律**串行**
+  （三 rime 实例并发 14 线程曾致整机死机一次）。
+- **吴语方案验证 + 生产部署（同日晚，rime-wugniu `wugniu_lopha` 上海
+  吳語老派）**：吴拼纯字母无调/词码带空格/繁体词目 → 走「异体系无调
+  字母码」判据（unknown_syls_frac=0.85 触发）。沙箱推导 covered
+  24,737/24,891（**99.4%**，s2t 桥对吴语繁体词典同样高覆盖）、entries
+  38,732、beam **unreachable 8/383（2.1%）**；候选 = 吴拼约束下普通话
+  词与吴语词典词并存（`meqchij`→默契、`tzonfeqciteq`→總弗見得，吴语词
+  「弗」直接命中）。beam 单键 p50 84ms（比全拼 74ms 高 13%：trie 路径
+  1.55×——文白异读+组合；音节少→同音更挤；探针冷键口径），整串
+  p50 ~1.2s ≈ 100–160ms/键（含引擎大词库+simplifier opencc，占比未拆）。
+  **部署编译坑**：方案不进 schema_list 就**静默不编译**（无 table.bin、
+  零候选、零 ERROR）。已按用户流程部署生产（两 yaml → `%APPDATA%\Rime`
+  + schema_list 追加 + 方案加 llm_filter/llm_rerank 节 + `/deploy` +
+  server 重启）——F4 可切「上海吳語」，待真机体验。
+- **切方案自动还原（2026-12-04 深夜补，插件移植时发现的生产边界）**：
+  F4 切方案共享一个 Beam 单例——wugniu/terra 换表后切回 luna 类无调
+  方案（判据不过 = kept），旧逻辑会把方言读音表留在 luna 上（beam 整句
+  不可用）。修复 = `apply_dict_lex` 记 `g_lex_applied_dict`（已换表来源），
+  kept 分支检测到已换表即 `restore_builtin_lex()`（SnapshotForLex 基准
+  读音逐条重建 → ApplyLex）；模型卸载同步清状态。插件版同构修复。
+- **插件版同步（2026-12-04 深夜，用户指示）**：`rime-llm-rerank`
+  `8d1e95f` 一轮拿齐——单 context 统一解码 / 统一上文规则 / Step B
+  前缀交接 / OOV 注入（Lua 仲裁）/ 方案词典自动读音推导（`llm.dict_lex`
+  桥 + 同文件 llm_dict_lex/s2t 桥）/ walk 记忆化 / seq 耗尽降级。冒烟
+  smoke_beam_filter 13/13、parity 增量 vs 全量逐位一致、smoke_dict_lex
+  9/9（luna kept、terra applied 带调码出句、缓存命中、luna 还原、
+  wugniu applied `meqchij→默契`）。已知边界：插件无 RimeLattice，
+  带调方案调键打法（`- / < \`）需 speller 改数字调才可达 beam。
+- **待办清单（2026-12-04 晚整理；分类按「先阻塞后优化」）**：
+  - **真机验证（用户）**：① luna 生产回归（本轮发版 dll 上日常打字）；
+    ② OOV 注入手感（充电宝类场景、菜单尾翻页可达）；③ terra 地球拼音
+    带调/无调打法（沙箱已验，真机未试）；④ 吴语「上海吳語」整句质量
+    （F4 切换即用；延迟与候选质量感受）；⑤ luna ↔ 吴语 F4 互切后的
+    luna 整句（验证自动还原）。
+  - ~~**移植**：插件版一轮拿齐~~（**2026-12-04 深夜完成**，见上）。
+  - **质量归因**：带调 top1 70% 的 miss 归因（30 码样本扩到 100；组合
+    cap 8 挤出真调组合 vs 多字词推导质量）；吴语延迟拆分（引擎大词库 +
+    simplifier opencc vs beam，逐键冷/热口径）。
+  - **后续实验**：形码方案端到端（推导读音自带码块边界 → 自建音节格，
+    无需 script_translator 的 table_translator 形码）；推导 cap 8→4 的
+    延迟/覆盖权衡（可选）；方言整句质量上限评估（普通话 LM 受方言拼
+    约束的 OOD 边界）。
+  - **暂缓**：τ 重标（wx1000 逐键连续口径，脚本已备
+    `probe-scratch/chime_conv/calib_prefix_tau_wx1000.py`）。
 
 ### 2026-12-01 · 简拼声母在组合区黏连
 

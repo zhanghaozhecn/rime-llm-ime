@@ -65,9 +65,17 @@ struct Result {
   std::string prefix;                // 首选句的最长自信**严格前缀**（可空）
   int prefix_end = 0;                // prefix 覆盖的 code 偏移
   int n_tokens = 0;                  // 首选句 token 数
+  double pfull = 0.0;                // 整句置信 p_末（调试 GUI B 行，2026-12-04）
   std::vector<WordCand> words;       // 词边界候选（share 降序、(text,start,end)
                                      // logaddexp 合并、每 span ≤4、cap 16）
   double ms = 0.0;
+};
+
+// 词典读音表条目（2026-12-04 llm_dict_lex 推导产物）：token id → 音节
+// 序列读音（方案词典 canonical 码，如 terra 的 zhong1；形码 = 2 码块）。
+struct LexEntry {
+  int tid = 0;
+  std::vector<std::string> syls;  // 音节序列（trie 路径 = 逐音节子节点）
 };
 
 class Beam {
@@ -98,6 +106,17 @@ class Beam {
   bool Run(const std::string &code, const std::vector<uint32_t> &ctx_ids,
            const std::vector<float> &root_logits,
            const std::vector<LatEdge> *lattice, Result *out);
+
+  // 词典读音推导源快照（2026-12-04，llm_dict_lex 消费）：token 表面 +
+  // 编译期基准读音（tid → 读音列表，读音 = 音节序列）。内部短持 ctx 锁
+  // 拷贝（约几 MB，一次性）。
+  void SnapshotForLex(std::vector<std::string> *texts,
+                      std::vector<std::vector<std::vector<std::string>>> *base);
+  // 换词典读音表（llm_dict_lex 推导产物，2026-12-04）：trie 在锁外重建
+  //（纯 CPU，几十 ms），ctx 锁内换指针 + 重置增量状态缓存（KV seq 复用/
+  // pos_hyps 快照跨读音表不可信）。失败（空表/未就绪）返回 false，现表
+  // 保持不变。
+  bool ApplyLex(const std::vector<LexEntry> &entries);
 
  private:
   Beam() = default;

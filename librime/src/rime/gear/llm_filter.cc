@@ -20,6 +20,7 @@
   // 2026-12-01 候选侧动态前缀门（生成）
 #include <rime/gear/llm_ngram.h>
 #include <rime/gear/llm_beam.h>           // 统一整句模式：LLM beam（2026-12-03）
+#include <rime/gear/llm_dict_lex.h>       // 方案词典自动读音推导（2026-12-04）
 #include <rime/gear/translator_commons.h>  // 组句候选音节化：Phrase/Spans/Projection（2026-11-28）
 #include <rime/dict/reverse_lookup_dictionary.h>  // A5 反查表（2026-11-27）
 #include <rime/candidate.h>
@@ -1448,6 +1449,152 @@ static bool llm_state_file_path_for(const std::string &sid,
                                     const char *filename, char *path,
                                     size_t n) {
   return llm_file_path_ex(filename, path, n, true, sid);
+}
+
+// ── 词典读音表自动换表（2026-12-04，整句模式首键一次性）──
+// 带调拼音 / 方言拼音 / 固定码形码方案：方案词典码形 ≠ 无调全拼时，从
+// script_translator 词典（<dict>.dict.yaml）自动推导 beam 读音表换上，
+// 方案使用者零配置。无调拼音词典（luna 类）保持编译期表（零扰动）。
+// 本进程每方案至多走一遍（成败都不重试，防每键风暴）；推导 + 缓存读写
+// 在 llm_dict_lex，换表在 Beam::ApplyLex（trie 锁外建、锁内换）。
+// A/B：RIME_LLM_DICT_LEX=0 关、=1 强制换（含无调词典，实验用）。
+static std::mutex g_lex_mu;
+static std::string g_lex_done_sig;
+// 当前已换上的词典读音表来源（空 = 编译期基准表）。同一进程 F4 切方案
+// 共享一个 Beam 单例：wugniu/terra 换表后切回 luna 类无调方案（判据不过
+// = kept），必须还原编译期表，否则 luna 的 beam 用着方言读音表整句不可用。
+static std::string g_lex_applied_dict;
+
+// 由 SnapshotForLex 的基准读音构造还原条目（Init 建表即每读音一条 trie
+// 路径，还原逐条重建）。
+static bool restore_builtin_lex() {
+  std::vector<std::string> texts;
+  std::vector<std::vector<std::vector<std::string>>> base;
+  rime_llm_beam::Beam::Instance().SnapshotForLex(&texts, &base);
+  std::vector<rime_llm_beam::LexEntry> entries;
+  for (size_t tid = 0; tid < base.size(); tid++) {
+    for (const auto &syls : base[tid]) {
+      rime_llm_beam::LexEntry e;
+      e.tid = (int)tid;
+      e.syls = syls;
+      entries.push_back(std::move(e));
+    }
+  }
+  return rime_llm_beam::Beam::Instance().ApplyLex(entries);
+}
+
+static void apply_dict_lex(Engine *engine) {
+  static const int k_mode = []() {
+    const char *e = getenv("RIME_LLM_DICT_LEX");
+    if (!e || !*e) return -1;  // -1 = 自动
+    return e[0] == '0' ? 0 : (e[0] == '1' ? 1 : -1);
+  }();
+  if (k_mode == 0) return;
+  if (!g_loaded.load() || !engine || !engine->schema()) {
+    log_msg("lex: gate loaded=%d engine=%d", (int)g_loaded.load(),
+            engine ? 1 : 0);
+    return;
+  }
+  Config *config = engine->schema()->config();
+  std::string dict_name;
+  if (!config || !config->GetString("translator/dictionary", &dict_name) ||
+      dict_name.empty()) {
+    log_msg("lex: no translator/dictionary in schema config");
+    return;
+  }
+  const std::string sig =
+      llm_schema_dir_name() + "\x1f" + dict_name;
+  {
+    std::lock_guard<std::mutex> lk(g_lex_mu);
+    if (g_lex_done_sig == sig) return;
+    g_lex_done_sig = sig;  // 占位
+  }
+  // 定位词典源：user dir → shared data dir（部署词典常驻共享目录）。
+  const RimeApi *api = rime_get_api();
+  std::string dict_path;
+  if (api && api->get_user_data_dir && api->get_user_data_dir()[0]) {
+    std::string cand =
+        std::string(api->get_user_data_dir()) + "\\" + dict_name + ".dict.yaml";
+    if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES)
+      dict_path = cand;
+  }
+  if (dict_path.empty() && api && api->get_shared_data_dir &&
+      api->get_shared_data_dir()[0]) {
+    std::string cand =
+        std::string(api->get_shared_data_dir()) + "\\" + dict_name +
+        ".dict.yaml";
+    if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES)
+      dict_path = cand;
+  }
+  if (dict_path.empty()) {
+    log_msg("lex: dict source not found (%s) -> keep builtin lex",
+            dict_name.c_str());
+    return;
+  }
+  char cpath[MAX_PATH];
+  cpath[0] = '\0';
+  llm_file_path("beam_lex.bin", cpath, sizeof(cpath));
+
+  rime_llm_dict_lex::LexResult res;
+  // 期望词表尺寸（缓存键之一；换模型自动失效）。
+  unsigned nv_expect = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    nv_expect = g_vocab ? (unsigned)llama_vocab_n_tokens(g_vocab) : 0;
+  }
+  bool ok = cpath[0] && nv_expect &&
+            rime_llm_dict_lex::LoadCache(cpath, dict_path, nv_expect, &res);
+  if (!ok) {
+    // 推导源快照（短持锁拷贝）；推导与建 trie 都在推理锁外。
+    std::vector<std::string> texts;
+    std::vector<std::vector<std::vector<std::string>>> base;
+    rime_llm_beam::Beam::Instance().SnapshotForLex(&texts, &base);
+    ok = rime_llm_dict_lex::Derive(dict_path, texts, base, &res);
+    if (ok && cpath[0]) rime_llm_dict_lex::SaveCache(cpath, res);
+  }
+  if (!ok) {
+    log_msg("lex: derive failed (%s) -> keep builtin lex", dict_path.c_str());
+    return;
+  }
+  // 自动换表判据（2026-12-04）：非字母码（异形码）∨ 显著带调（terra 类）
+  // ∨ 推导音节大量逸出编译期音节集（形码/方言异体系）→ 换表；否则（luna
+  // 类无调全拼）保持编译期表，零扰动。
+  const bool need = !res.alpha_codes || res.toned_frac >= 0.01 ||
+                    res.unknown_syls_frac >= 0.1;
+  if (k_mode < 0 && !need) {
+    // 判据不过（luna 类无调全拼）。若此前换过别方案的词典读音表（F4 切回），
+    // 这里必须还原编译期表——Beam 单例跨方案共存。
+    std::lock_guard<std::mutex> lk(g_lex_mu);
+    if (!g_lex_applied_dict.empty()) {
+      if (restore_builtin_lex()) {
+        log_msg("lex: builtin restored (was %s)",
+                g_lex_applied_dict.c_str());
+        g_lex_applied_dict.clear();
+      } else {
+        log_msg("lex: builtin restore failed (was %s)",
+                g_lex_applied_dict.c_str());
+      }
+    } else {
+      log_msg("lex: builtin lex kept (%s) covered=%d/%d toned=%.2f "
+              "unknown_syls=%.2f %.0fms; RIME_LLM_DICT_LEX=1 to force",
+              dict_name.c_str(), res.covered, res.cjk_tokens, res.toned_frac,
+              res.unknown_syls_frac, res.seconds * 1000.0);
+    }
+    return;
+  }
+  if (rime_llm_beam::Beam::Instance().ApplyLex(res.entries)) {
+    {
+      std::lock_guard<std::mutex> lk(g_lex_mu);
+      g_lex_applied_dict = dict_name;
+    }
+    log_msg("lex: applied dict=%s covered=%d/%d word=%d entries=%zu "
+            "alpha=%d toned=%.2f unknown_syls=%.2f %.0fms",
+            dict_name.c_str(), res.covered, res.cjk_tokens, res.word_hits,
+            res.entries.size(), (int)res.alpha_codes, res.toned_frac,
+            res.unknown_syls_frac, res.seconds * 1000.0);
+  } else {
+    log_msg("lex: apply rejected (%s) -> keep builtin lex", dict_name.c_str());
+  }
 }
 
 // user_ledger.tsv 路径 (RIME 用户目录 llm_rerank 子目录; 与日志同目录解析)。
@@ -2921,6 +3068,11 @@ static void unload_model() {
     }
     g_vocab = nullptr;
     g_tok_greedy = false;
+    // 换表状态随 Beam 一起失效（新 Beam = 编译期基准表）
+    {
+      std::lock_guard<std::mutex> lk(g_lex_mu);
+      g_lex_applied_dict.clear();
+    }
     g_pieces.clear();
     g_loaded.store(false);
     g_prep_ready = false;
@@ -4330,13 +4482,13 @@ static const float *ensure_ctx_kv(const std::vector<llama_token> &ctx_ids,
 static bool score_batch(const std::vector<llama_token> &ctx_ids,
                         const std::vector<std::vector<llama_token>> &cands,
                         std::vector<double> &scores_out,
-                        std::vector<std::array<double, 3>> *ce3_out = nullptr,
+                        std::vector<std::array<double, 5>> *ce3_out = nullptr,
                         bool *prep_hit_out = nullptr,
                         const std::atomic<long> *cancel_gen = nullptr,
                         long my_gen = 0, int ce_steps = 4) {
   scores_out.assign(cands.size(), -1e10);
-  if (ce3_out)  // 三分量初值 NaN（缺 token / 失败位 → 调试端显示空）
-    ce3_out->assign(cands.size(), {NAN, NAN, NAN});
+  if (ce3_out)  // 五分量初值 NaN（缺 token / 失败位 → 调试端显示空）
+    ce3_out->assign(cands.size(), {NAN, NAN, NAN, NAN, NAN});
   if (prep_hit_out)
     *prep_hit_out = false;
   int n_cands = (int)cands.size();
@@ -4474,7 +4626,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
         if (!cl || !l) {
           for (int ci : r2_cands[u]) ce_sum[ci] = -1e10;
           if (ce3_out)
-            for (int ci : r2_cands[u]) (*ce3_out)[ci] = {NAN, NAN, NAN};
+            for (int ci : r2_cands[u]) (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
           continue;
         }
         const float rm = (float)cl[0];    // float max 的 double 精确投影
@@ -4490,7 +4642,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
       for (int ci : idx2)
         ce_sum[ci] = -1e10;
       if (ce3_out)
-        for (int ci : idx2) (*ce3_out)[ci] = {NAN, NAN, NAN};
+        for (int ci : idx2) (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
       // B7（2026-11-21）：改 log_error（force 写 X 行）——原 log_msg 被
       // debug_fusion 门控，debug 关时推理失败零痕迹，用户无从排查
       log_error("step2 decode failed");
@@ -4550,7 +4702,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
         if (!cl || !l) {
           for (int ci : rows3[v].cands) ce_sum[ci] = -1e10;
           if (ce3_out)
-            for (int ci : rows3[v].cands) (*ce3_out)[ci] = {NAN, NAN, NAN};
+            for (int ci : rows3[v].cands) (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
           continue;
         }
         const float rm = (float)cl[0];
@@ -4567,7 +4719,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
         for (int ci : r.cands) ce_sum[ci] = -1e10;
       if (ce3_out)
         for (auto &r : rows3)
-          for (int ci : r.cands) (*ce3_out)[ci] = {NAN, NAN, NAN};
+          for (int ci : r.cands) (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
       // B7（2026-11-21）：同 step2——失败日志改 force（X|scope=error）
       log_error("step3 decode failed");
       g_prep_ready = false;  // 同 Step2：失败自愈
@@ -4667,6 +4819,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
             for (int ci : rows4[w].cands) {
               double c4 = -((double)(l[cands[ci][3]] - rm) - rlse);
               ce_sum[ci] += kCeW[3] * c4;
+              if (ce3_out) (*ce3_out)[ci][3] = c4;  // 调试展开（协议 v9 ce4）
             }
           }
         } else {
@@ -4690,7 +4843,11 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
   for (int i = 0; i < n_cands; i++) {
     if (ce_sum[i] <= -1e9) continue;
     const int nt = (int)cands[i].size();
-    if (nt > ce_steps) ce_sum[i] += kCeTailW * (double)(nt - ce_steps);
+    if (nt > ce_steps) {
+      const double tw = kCeTailW * (double)(nt - ce_steps);
+      ce_sum[i] += tw;
+      if (ce3_out) (*ce3_out)[i][4] = tw;  // 调试展开（协议 v9 尾长项）
+    }
   }
 
   // worker 序列 KV 清理（2026-09-04 修"推理自停"根因，与插件版同步）：
@@ -4822,14 +4979,14 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
                              const std::vector<std::vector<llama_token>> &cands,
                              std::vector<double> &sum_out,
                              std::vector<int> &ntok_out,
-                             std::vector<std::array<double, 3>> *ce3_out,
+                             std::vector<std::array<double, 5>> *ce3_out,
                              int max_tokens = 48,
                              std::vector<std::vector<double>> *tok_out = nullptr) {
   int n = (int)cands.size();
   sum_out.assign(n, 0.0);
   ntok_out.assign(n, 0);
   if (ce3_out)
-    ce3_out->assign(n, {NAN, NAN, NAN});
+    ce3_out->assign(n, {NAN, NAN, NAN, NAN, NAN});
   if (tok_out)
     tok_out->assign(n, {});
   if (n == 0 || n > g_n_seq_max - 1 || ctx_ids.empty())
@@ -5110,7 +5267,7 @@ struct AsyncRes {
   std::vector<std::string> cand_texts;
   std::vector<std::string> pm_texts;
   std::vector<double> scores;   // 提交序（= 提交时 candidates_ 的序）
-  std::vector<std::array<double, 3>> ce3;
+  std::vector<std::array<double, 5>> ce3;
   std::vector<std::string> segs;  // token 边界段显（协议 v7，对齐提交序）
   // 子词复用分：保留字段（统一准入后恒空）
   std::vector<double> pm_scores;
@@ -5296,7 +5453,7 @@ static void async_write_pending(const AsyncPending &pend,
     double ce = i < snap.scores.size() ? snap.scores[i] : -1e10;
     auto c3 = (i < snap.ce3.size())
                   ? snap.ce3[i]
-                  : std::array<double, 3>{NAN, NAN, NAN};
+                  : std::array<double, 5>{NAN, NAN, NAN, NAN, NAN};
     const std::string &t = pend.window_vec[i];
     const std::string &qc2 =
         (i < pend.qcode_vec.size() && !pend.qcode_vec[i].empty())
@@ -5680,6 +5837,10 @@ void LlmRerankTranslation::Collect() {
   // CPU（async 任务槽覆盖式；本键的 CE 在 beam 之后再投递）。
   if (g_sentence_mode)
     async_cancel();
+  // 词典读音表（2026-12-04）：带调/方言/形码方案首键自动换表（内部
+  // 每方案至多一次；luna 类无调词典内部直接返回，零开销）。
+  if (g_sentence_mode)
+    apply_dict_lex(engine_);
   if (g_sentence_mode && !input_.empty()) {
     std::vector<rime_llm_beam::LatEdge> lat_edges;
     auto lat = live_lattice(input_);
@@ -6172,8 +6333,8 @@ void LlmRerankTranslation::Collect() {
     std::vector<int> order;                     // candidate indices, score desc
     std::vector<double> score_of(candidates_.size(), 0.0);  // 词频融合重放用
     std::vector<char> has_score(candidates_.size(), 0);
-    std::vector<std::array<double, 3>> ce3_of(  // CE 三分量原始值（调试展开）
-        candidates_.size(), {NAN, NAN, NAN});
+    std::vector<std::array<double, 5>> ce3_of(  // CE 五分量原始值（调试展开
+        candidates_.size(), {NAN, NAN, NAN, NAN, NAN});  // c1..c4+尾长项）
 
     std::vector<char> dbg_full(candidates_.size(), 0);
 
@@ -6404,7 +6565,7 @@ void LlmRerankTranslation::Collect() {
             if (it == sidx.end()) {
               score_of[i] = -1e10;
               has_score[i] = false;
-              ce3_of[i] = std::array<double, 3>{NAN, NAN, NAN};
+              ce3_of[i] = std::array<double, 5>{NAN, NAN, NAN, NAN, NAN};
               continue;
             }
             const size_t k = it->second;
@@ -6412,7 +6573,7 @@ void LlmRerankTranslation::Collect() {
             has_score[i] = snap.scores[k] > -1e9;
             ce3_of[i] = snap.ce3.size() == snap.scores.size()
                             ? snap.ce3[k]
-                            : std::array<double, 3>{NAN, NAN, NAN};
+                            : std::array<double, 5>{NAN, NAN, NAN, NAN, NAN};
             if (k < snap.segs.size())
               seg_of[i] = snap.segs[k];
           }
@@ -7591,6 +7752,20 @@ void LlmRerankTranslation::Collect() {
                 std::to_string((int)candidates_.size()) + "|" +
                 (prep_hit ? "1" : "0") + "|" +
                 live_esc(ctx_used));
+      // v9（2026-12-04）：整句模式 beam 摘要——查看器「整句模式区」数据源
+      //（pinned 的 beam 句/自信前缀不在 C 行流里，此前调试窗看不到）。
+      // B|time|code|top句|pfull|full_confident|自信前缀|prefix_end
+      if (sent_on && beam_ok) {
+        live_send(std::string("B|") + now_hms() + "|" + live_esc(input_) +
+                  "|" +
+                  live_esc(beam_res.sentences.empty()
+                               ? std::string()
+                               : beam_res.sentences[0].text) +
+                  "|" + live_num(beam_res.pfull) + "|" +
+                  (beam_res.full_confident ? "1" : "0") + "|" +
+                  live_esc(beam_res.prefix) + "|" +
+                  std::to_string(beam_res.prefix_end));
+      }
       // v8（2026-11-30）：句子 CE 表——查看器独立区域三列（组句 / 总 CE /
       // CE 求和式）。行序 = sent_texts（ngram 序，行预算内最多 5 条）；
       // 字段：T|time|code|seg|sum|ce_csv|sel（sel=1 = 当前显示置顶的组句）。
@@ -7628,12 +7803,15 @@ void LlmRerankTranslation::Collect() {
           sdelta += ce_share_delta(*share_tbl, c->text(), c->start(), c->end(),
                                    input_, seg_start_);
         double pf = sdelta < 0.0 ? -sdelta : 0.0;
-        std::string ce1, ce2, ce3s;
+        std::string ce1, ce2, ce3s, ce4s, tws;
         if (src_idx >= 0 &&
             src_idx < (int)ce3_of.size()) {
           ce1 = live_num(ce3_of[(size_t)src_idx][0]);
           ce2 = live_num(ce3_of[(size_t)src_idx][1]);
           ce3s = live_num(ce3_of[(size_t)src_idx][2]);
+          // v9（2026-12-04）：ce4 / 尾长项（NAN = 未算，live_num 出空串）
+          ce4s = live_num(ce3_of[(size_t)src_idx][3]);
+          tws = live_num(ce3_of[(size_t)src_idx][4]);
         }
         auto er = eng_rank.find(c->text());
         // v7: seg = token 边界段显——尾窗透传（src_idx=-1）无 token 化 → 空串
@@ -7649,9 +7827,12 @@ void LlmRerankTranslation::Collect() {
                   "|" + ce1 + "|" + ce2 + "|" + ce3s + "|" +
                   live_num(fb) + "|" + live_num(u1) + "|" +
                   live_num(pf) + "|" + live_num(sdelta) + "|" +
-                  live_esc(seg));
+                  live_esc(seg) + "|" + ce4s + "|" + tws + "|" +
+                  live_esc(c->type()));
                   // v3: 词频得分/累计得分; v5: 修正分 pf; v6: 有符号 sdelta;
                   // v7: token 边界段显 seg（"词"列按真实 token 边界分段）
+                  // v9 (2026-12-04): 尾追 ce4 / 尾长项 / 候选 type（llm_oov
+                  // = OOV 注入词；旧查看器按字段数兼容，新查看器解析）
       };
       if (!order.empty()) {
         std::vector<int> fin_rank(candidates_.size(), 0);
