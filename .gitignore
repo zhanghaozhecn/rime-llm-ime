@@ -108,3 +108,7 @@ bin/deploy_update.log
 
 .vscode/
 !scripts/release_gh.py
+
+# 本机构建树 / 探针工作台（2026-12-05：历次均未入库，正式忽略）
+bin/
+probe-scratch/
