@@ -47,6 +47,9 @@ struct LedgerSrcEntry {
 };
 size_t g_llm_user_source_gen();
 void g_llm_user_source_entries(vector<LedgerSrcEntry>* out);
+// 整句模式旗标（2026-12-06）：整句引擎原生直通下账本源不招募（引擎范围
+// 回归原生，词频单字不再经缩写边入场）。
+bool g_llm_filter_sentence_mode();
 // 组句音节化（2026-11-30）：把本方案的音节集合发布给 llm_filter——组句候选
 // 的词内音节切分与引擎 syllabifier 同源，不再依赖本机派生的 syll_chars.tsv。
 void g_llm_publish_syllabary(const void* src, const Syllabary& syl);
@@ -663,7 +666,12 @@ static an<UserDictEntryCollector> BuildLedgerSource(
         pos = props->end_pos;
         ++matched;
       }
-      const bool exact = matched == syls.size();
+      // 覆盖整段才算 exact（2026-12-06 修）：缩写边逐音节可把账本词匹配在
+      // 任意前缀上——fazhixuanc 的 f→fen 缩写边让词频单字「精确匹配」1/10
+      // 字母入窗占席（层1 词频重排后还挤占 CE 席位）。要求匹配路径末端 ==
+      // consumed（段尾）：片段不再入场；predictive 本就要求 pos==consumed，
+      // 语义不变；码形循环继续尝试下一码形找全覆盖匹配。
+      const bool exact = matched == syls.size() && pos == consumed;
       const bool predictive =
           !exact && matched >= 2 && pos == consumed && matched < syls.size();
       if (exact || predictive) {
@@ -779,7 +787,7 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
   // [账本有序源]（2026-11-27）：LLM 用户词频账本作为第三候选源。
   // 简拼经音节图 abbreviation 边解析到全拼音节 id —— 与 userdb 同款
   // 「简拼继承全拼词频」语义。A/B：RIME_LLM_USER_SOURCE=0 关。
-  if (user_source_on())
+  if (user_source_on() && !g_llm_filter_sentence_mode())
     ledger_ = BuildLedgerSource(translator_, syllable_graph, consumed);
   else
     ledger_ = nullptr;

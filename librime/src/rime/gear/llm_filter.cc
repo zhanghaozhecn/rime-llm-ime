@@ -175,6 +175,18 @@ static bool g_sentence_mode = false;  // 整句模式：满覆盖候选进评分
 // 用户定案，取代 two_code_sentence 两码整句满长规则——词长==⌊码长/2⌋ 退役；
 // span 判定候选覆盖整个活动段，引擎 lattice 保证简拼/单韵母短码的合法解析
 // 共存，两码方案下与旧规则逐位等价)
+// 整句引擎原生直通（2026-12-06 用户定案）：整句模式取消词频账本（查询/
+// bump/账本源招募）与 CE 评分 + 融合分排序 + span 显示序重排——LLM 仅用
+// 于 beam 组句与自信前缀，其余候选按引擎原序原范围透传。真机测试「卡」
+// 的主因 = 每键 CE 评分 + 150ms 预算等待 + 融合，一并去除。
+// RIME_LLM_SENT_FUSION=1 回退旧融合管线（层1+CE+span 显示序）。
+static bool g_sent_engine_order = [] {
+  const char* e = getenv("RIME_LLM_SENT_FUSION");
+  return !(e && e[0] == '1');
+}();
+// script_translator 账本源招募的门（整句模式下账本源关闭，引擎范围回归
+// 原生——词频单字不再经缩写边入场）。
+bool g_llm_filter_sentence_mode() { return g_sentence_mode; }
 
 // 前缀软确认（2026-11-24 定案：合并单一路线，取代窗口 A + 句级 B 两路）：
 // 唯一 pending 生产者 = 组句（ngram）给文本 + 窗口融合序投票：
@@ -2080,6 +2092,10 @@ static void user_stats_bump_at(const std::string &w, const std::string &code,
 }
 
 static void user_stats_bump(const std::string &w, const std::string &code) {
+  // 整句引擎原生直通（2026-12-06 用户定案）：整句模式不使用词频账本——
+  // 查询（层1 排序已关）与写入一并停，账本只由字词模式喂。
+  if (g_sentence_mode)
+    return;
   if (!user_stats_bump_gates(w))  // 门检在前：被拒提交不推 tick
     return;
   std::lock_guard<std::recursive_mutex> lk(g_ledger_mu);  // 回撤退款跨线程
@@ -6322,15 +6338,33 @@ void LlmRerankTranslation::Collect() {
     }
   }
   if (!beam_cands.empty()) {
-    std::vector<an<Candidate>> merged;
-    merged.reserve(allc.size() + beam_cands.size());
-    for (const auto &c : beam_cands) merged.push_back(c);
-    for (const auto &c : allc) {
-      if (cand_is_sentence(c)) continue;   // 有 LLM 句时不再显示引擎组句
-      if (beam_texts.count(c->text())) continue;
-      merged.push_back(c);
+    if (g_sentence_mode && g_sent_engine_order && beam_unpinned) {
+      // 直通 + 短码同台（12.03-4 定案的直通形态）：不置顶——引擎序保持，
+      // beam 文本与引擎候选去重（同文本保持引擎位），引擎没有的 beam 词
+      // 追加在引擎候选之后（LLM 组句产出不丢、不扰动引擎序）。引擎
+      // sentence 类仍让位（组句由 LLM 承担）。
+      std::vector<an<Candidate>> merged;
+      merged.reserve(allc.size() + beam_cands.size());
+      std::set<std::string> seen(beam_texts);
+      for (const auto &c : allc) {
+        if (cand_is_sentence(c)) continue;
+        seen.insert(c->text());
+        merged.push_back(c);
+      }
+      for (const auto &c : beam_cands)
+        if (!seen.count(c->text())) merged.push_back(c);
+      allc.swap(merged);
+    } else {
+      std::vector<an<Candidate>> merged;
+      merged.reserve(allc.size() + beam_cands.size());
+      for (const auto &c : beam_cands) merged.push_back(c);
+      for (const auto &c : allc) {
+        if (cand_is_sentence(c)) continue;   // 有 LLM 句时不再显示引擎组句
+        if (beam_texts.count(c->text())) continue;
+        merged.push_back(c);
+      }
+      allc.swap(merged);
     }
-    allc.swap(merged);
   } else if (beam_ok) {
     // 不置顶的 LLM 句（短码满覆盖词）：引擎 sentence 仍让位，其余照常
     // 进准入/CE/融合/显示序。
@@ -6497,7 +6531,20 @@ void LlmRerankTranslation::Collect() {
   // 0 LLM。收割与本次 query 自身的指纹无关（收割的是历史任务成果）。
   async_harvest();
 
-  if (allc.size() >= 2 && g_loaded.load()) {
+  if (sent_on && g_sent_engine_order) {
+    // ═══ 整句引擎原生直通（2026-12-06 用户定案）═══
+    // beam 组句 + 自信前缀已完成置顶合并（allc = beam 候选 + 引擎原序其余
+    // 候选）；无层1 词频、无准入窗切分、无 CE 评分、无融合分排序、无 span
+    // 显示序重排——候选按引擎原序原范围整体透传（candidates_ 全量，tail
+    // 空）。W 行 flags=nofreq（研究侧剔 CE 算术）。S|engine_order 供调试
+    // 窗识别。字词模式与本分支无关（sent_on=false 走原准入/评分管线）。
+    for (size_t i = 0; i < allc.size(); i++)
+      candidates_.push_back(allc[i]);
+    window_vec = texts_of(candidates_, 20);
+    freq_only = true;   // 末尾 W flags = nofreq
+    live_send(std::string("S|") + now_hms() + "|engine_order|" +
+              live_esc(input_) + "|" + src_);
+  } else if (allc.size() >= 2 && g_loaded.load()) {
     // CE 偏置表：融合段共用一次读取（有符号，不参与
     // 窗口准入）；无文件 = 休眠。
     cb_on = ce_bias_table(&cb_tbl);
@@ -6670,7 +6717,8 @@ void LlmRerankTranslation::Collect() {
     w_written = true;
   }
 
-  if (candidates_.size() >= 2 && g_loaded.load()) {
+  if (candidates_.size() >= 2 && g_loaded.load() &&
+      !(sent_on && g_sent_engine_order)) {
     // rerank with LLM (ctx_ computed by LlmFilter::Apply: TSF context
     // text, or commit history fallback when TSF is unavailable)
     std::string ctx = normalize_ctx(ctx_);
@@ -8295,8 +8343,10 @@ void LlmRerankTranslation::Collect() {
     }
     std::vector<an<Candidate>> out;
     out.reserve(candidates_.size() + tail.size() + 2);
-    if (!beam_cands.empty()) {
-      // 统一整句：候选 1（LLM 句）/ 候选 2（自信前缀 / 第二句）固定置顶
+    if (!beam_cands.empty() &&
+        !(g_sentence_mode && g_sent_engine_order && beam_unpinned)) {
+      // 统一整句：候选 1（LLM 句）/ 候选 2（自信前缀 / 第二句）固定置顶；
+      // 直通 + 短码同台例外：beam 词已在引擎序里（去重），不前置。
       for (const auto &c : beam_cands) out.push_back(c);
     } else if (best_gen) {
       out.push_back(best_gen);
@@ -8304,7 +8354,7 @@ void LlmRerankTranslation::Collect() {
     // v9 类标（2026-11-27）：联想候选在**窗内（融合序）/ 最终序**中的 1 基
     // 位次。此刻 candidates_ 仍是窗口融合序 → 先采一份；排序后再采最终序。
     const std::string comp_w = comp_positions(candidates_);
-    if (g_sentence_mode) {
+    if (g_sentence_mode && !g_sent_engine_order) {
       // 显示序（2026-11-27 用户定案）：按**原生类型优先级**分层——
       //   ① span（候选覆盖到的输入字符数 = end() - seg_start_）降序 = 前长后短；
       //   ② 同 span 内**精确在前、联想/补全在后**（镜像原生 userdb predictive
@@ -8849,7 +8899,10 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
               attr_full_code.c_str(), attr_path.c_str());
   }
   if (attr_ok) {
-    ++g_user_tick;  // 提交级 tick：一次 commit 事件 +1，N 词共享
+    // 整句直通（2026-12-06）：提交级 tick 整句模式不推——账本只由字词模式
+    // 喂（与插件版 llm_processor 同构）；C 行 path 归因照写。
+    if (!g_sentence_mode)
+      ++g_user_tick;  // 提交级 tick：一次 commit 事件 +1，N 词共享
     const long long tick1 = g_user_tick;
     std::vector<std::pair<std::string, std::string>> word_pairs;
     word_pairs.reserve(attr_words.size());
@@ -8862,7 +8915,9 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
                       std::move(word_pairs));  // 回撤退款（组记录）
     for (const auto &aw : attr_words) {
       double eb = user_freq_eff(aw.w, aw.code);
-      user_stats_bump_at(aw.w, aw.code, tick1);
+      // 整句直通（2026-12-06）：账本 bump 停（退款栈无账目自然无对象）。
+      if (!g_sentence_mode)
+        user_stats_bump_at(aw.w, aw.code, tick1);
       double ea = user_freq_eff(aw.w, aw.code);
       if (g_debug_fusion) {
         debug_write_e(cid, eb, ea, dirty_before);
