@@ -77,6 +77,7 @@ static int g_cfg_y = 0;   // 左列 y 起点（ts(8)，顶对齐）
 #define IDC_MODE_SENT    1033
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
+#define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
 // 方案接入（2026-09-29 GUI 化，语义同 installer\schema_add.ps1）
 #define IDC_SCHEMA       1031
 #define IDC_SCHEMAREM    1034
@@ -116,6 +117,11 @@ struct Params {
                        // 显式配置照用，不写死在运行期（旧键
                        // ce_budget/max_candidates 仅兼容读取，不再映射语义）
   bool has_ce_cands = false;
+  // 组句束宽（2026-12-07 sent_beam 配置项，仅整句模式消费；直通后整句唯一
+  // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 8。GUI 参数行
+  // 随模式切换（字词显示 ce_cands、整句显示本项）。
+  int sent_beam = 8;
+  bool has_sent_beam = false;
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
 };
@@ -256,6 +262,7 @@ static bool load_legacy_params(Params* p) {
     // expected_length_weight 已退役（2026-11-07 → 布尔开关），不迁移
     else if (key == "max_tokens") p->max_tokens = atoi(val.c_str());
     else if (key == "ce_cands") p->ce_cands = atoi(val.c_str());
+    else if (key == "sent_beam") p->sent_beam = atoi(val.c_str());
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") p->cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") p->debug_fusion = (val == "true");
@@ -274,8 +281,8 @@ static bool load_legacy_params(Params* p) {
 // %APPDATA%\Rime\llm_rerank.yaml）----
 // 节内键序与插件版 installer\install_plugin.ps1 的 Get-LlmCfgLines /
 // Update-LlmSection **逐字一致**：enabled / code_pattern / ce_cands /
-// cpu_cores / sentence_mode / ngram_group / debug_fusion / model_path
-// —— 两版方案配置节相同，仅组件行不同。
+// sent_beam / cpu_cores / sentence_mode / ngram_group / debug_fusion /
+// model_path —— 两版方案配置节相同，仅组件行不同。
 // （max_tokens 2026-12-03 退出 GUI：代码内固定 20，旧行读入后不再写出）
 // （freq_beta 已删 2026-11-05：标定产物退出配置面；旧方案残留行读取时忽略）
 static const char* kCfgSection = "llm_rerank:";
@@ -344,6 +351,10 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.ce_cands = atoi(val.c_str());
       g_p.has_ce_cands = true;
     }
+    else if (key == "sent_beam") {
+      g_p.sent_beam = atoi(val.c_str());
+      g_p.has_sent_beam = true;
+    }
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") g_p.cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") g_p.debug_fusion = (val == "true");
@@ -352,6 +363,12 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
   // 计算候选数默认随模式（2026-12-05 用户定案）：整句 6 / 字词 10——
   // 仅方案**缺键**时按模式回填；显式配置照用（内部硬上限 16，保存时钳）。
   if (!g_p.has_ce_cands && g_p.sentence_mode) g_p.ce_cands = 6;
+  // 组句束宽（2026-12-07 sent_beam）：方案缺键回落 env（A/B 旋钮）→ 8。
+  if (!g_p.has_sent_beam) {
+    const char* e = getenv("RIME_LLM_SENT_BEAM");
+    int v = (e && *e) ? atoi(e) : 8;
+    g_p.sent_beam = (v >= 4 && v <= 8) ? v : 8;
+  }
   return true;
 }
 
@@ -363,6 +380,7 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back(g_p.enabled ? "  enabled: true" : "  enabled: false");
   sec.push_back("  code_pattern: " + yaml_scalar(g_p.code_pattern));
   sprintf_s(buf, "  ce_cands: %d", g_p.ce_cands); sec.push_back(buf);
+  sprintf_s(buf, "  sent_beam: %d", g_p.sent_beam); sec.push_back(buf);
   sprintf_s(buf, "  cpu_cores: %d", g_p.cpu_cores); sec.push_back(buf);
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
   // 2026-12-03：统一整句模式（LLM beam）。ngram_group / prefix_confirm /
@@ -1188,20 +1206,37 @@ static void set_ui_mode(int m) {
   if (m >= 1) SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
 }
 
+// 参数行随模式（2026-12-07 sent_beam 配置项）：双值槽——字词槽 = ce_cands
+// 框文本、整句槽 = sent_beam 框文本；切入时装槽、切走前存槽，用户显式配置
+// 跨模式往返不丢。初始由 params_to_ui 同步。
+static std::wstring g_slot_ce = L"10";
+static std::wstring g_slot_beam = L"8";
+static void set_max_cand_row(int m) {
+  SetDlgItemTextW(g_hwnd, IDC_MAX_CAND_LBL,
+                  m >= 1 ? L"组句束宽(4-8):" : L"评分候选数:");
+  const std::wstring& v = m >= 1 ? g_slot_beam : g_slot_ce;
+  SetDlgItemTextW(g_hwnd, IDC_MAX_CAND,
+                  v.empty() ? (m >= 1 ? L"8" : L"10") : v.c_str());
+}
+
 // 模式切换：整句模式锁编码匹配（不再需要任何 ngram/万象资产）。
 static void on_mode_click() {
   int m = ui_mode();
   HWND pat = GetDlgItem(g_hwnd, IDC_CODE_PAT);
-  // 计算候选数默认随模式（2026-12-05）：整句 6 / 字词 10——仅当前框值
-  // 等于另一模式的默认（或空/非法）时才切，不覆盖用户显式配置的其它值。
+  // 参数行随模式切换（2026-12-07 sent_beam）：框值回存切出模式槽、装入
+  // 切入模式槽（空槽回默认），标签同步。
   {
     wchar_t cb[64] = {0};
     GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, cb, 64);
-    int cur = (int)wcstol(cb, NULL, 10);
-    int want = (m >= 1) ? 6 : 10;
-    int other_default = (m >= 1) ? 10 : 6;
-    if (cur == other_default || cur == 0)
-      SetDlgItemTextW(g_hwnd, IDC_MAX_CAND, std::to_wstring(want).c_str());
+    if (m >= 1) {
+      g_slot_ce = cb;                          // 切出字词 → 存 ce 槽
+      if (g_slot_beam.empty()) g_slot_beam = L"8";
+      set_max_cand_row(1);
+    } else {
+      g_slot_beam = cb;                        // 切出整句 → 存 beam 槽
+      if (g_slot_ce.empty()) g_slot_ce = L"10";
+      set_max_cand_row(0);
+    }
   }
   if (m >= 1) {
     if (g_pat_before_sent.empty()) {
@@ -1225,11 +1260,21 @@ static void ui_to_params() {
   g_p.debug_fusion = SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED;
   wchar_t buf[512];
   struct { int id; int* v; } ints[] = {
-      {IDC_CORES, &g_p.cpu_cores},
-      {IDC_MAX_CAND, &g_p.ce_cands}};
+      {IDC_CORES, &g_p.cpu_cores}};
   for (auto& r : ints) {
     GetDlgItemTextW(g_hwnd, r.id, buf, 64);
     *r.v = (int)wcstol(buf, NULL, 10);
+  }
+  // 参数行随模式（2026-12-07 sent_beam）：框值按当前模式写入对应参数。
+  GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, buf, 64);
+  {
+    int v = (int)wcstol(buf, NULL, 10);
+    if (ui_mode() >= 1) {
+      // 组句束宽内部硬限制（2026-12-07 用户定案）：[4, 8]
+      g_p.sent_beam = v < 4 ? 4 : (v > 8 ? 8 : v);
+    } else {
+      g_p.ce_cands = v;
+    }
   }
   // 计算候选数内部硬限制（2026-12-05）：[1, 16]——默认随模式（整句 6 /
   // 字词 10），显式值照用，超限保存时钳回（框内显示待重读后同步）。
@@ -1292,12 +1337,19 @@ static void params_to_ui() {
                g_p.sentence_mode ? FALSE : TRUE);
   wchar_t buf[64];
   struct { int id; int v; } rows[] = {
-      {IDC_CORES, g_p.cpu_cores},       {IDC_MAX_CAND, g_p.ce_cands}};
+      {IDC_CORES, g_p.cpu_cores}};
   for (auto& r : rows) {
     swprintf_s(buf, L"%d", r.v);
     SetDlgItemTextW(g_hwnd, r.id, buf);
   }
   set_ui_mode(g_p.sentence_mode ? 1 : 0);
+  // 参数行随模式（2026-12-07 sent_beam）：槽同步 + 框/标签按当前模式装入
+  g_slot_ce = std::to_wstring(g_p.ce_cands);
+  g_slot_beam = std::to_wstring(g_p.sent_beam);
+  SetDlgItemTextW(g_hwnd, IDC_MAX_CAND,
+                  (g_p.sentence_mode ? g_slot_beam : g_slot_ce).c_str());
+  SetDlgItemTextW(g_hwnd, IDC_MAX_CAND_LBL,
+                  g_p.sentence_mode ? L"组句束宽(4-8):" : L"评分候选数:");
   scan_models(GetDlgItem(g_hwnd, IDC_MODEL));
   refresh_model_status();
   g_ui_sig = ui_signature();   // 脏标记基准（打开下拉是否重读当前文件）
@@ -1412,9 +1464,13 @@ static const wchar_t* const TIP_CODE_PAT =
 static const wchar_t* const TIP_MAX_TOK =
     L"（已隐藏：上文 token 上限代码内固定 20，2026-12-03 退出 GUI。）";
 static const wchar_t* const TIP_MAX_CAND =
-    L"每次按键按层 1 序取前多少个候选算完整 CE（默认 10）。\n"
-    L"其余候选若 CE 可免费复用（单 token / 前缀行已算）也会进评分窗；\n"
-    L"调大更准但更慢。";
+    L"参数行随模式切换（2026-12-07）：\n"
+    L"· 字词 = 评分候选数 ce_cands（整句 6 / 字词 10，硬上限 16）：\n"
+    L"  层 1 词频序前 N 个候选算完整 CE1-4（+ 尾长项），\n"
+    L"  CE 免费候选也进窗；调大更准但更慢。\n"
+    L"· 整句 = 组句束宽 sent_beam（4-8，默认 8）：LLM beam 组句的\n"
+    L"  每码位保留状态数——直通后整句唯一 LLM 成本，\n"
+    L"  wx1000 实测 beam8 为准确率峰值（9/10 回退）。";
 static const wchar_t* const TIP_CORES =
     L"推理用的 CPU 线程数（默认 4）。不要超过本机物理核；\n"
     L"点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
@@ -1459,8 +1515,9 @@ static const wchar_t* const TIP_CLOSE = L"关闭窗口（不保存未保存的�
 
 // 一行 = 标签 + 输入框 + 行末「?」徽标（全界面共用一个标签列宽与徽标列）
 static void row_input(int& y, int label_w, const wchar_t* label, int id,
-                      int box_w, DWORD style, const wchar_t* tip, int hx) {
-  mk(1, label, 0, ts(24), y + ts(3), label_w + ts(4), ts(20), 0);
+                      int box_w, DWORD style, const wchar_t* tip, int hx,
+                      int label_id = 0) {
+  mk(1, label, 0, ts(24), y + ts(3), label_w + ts(4), ts(20), label_id);
   HWND e = mk(2, L"", WS_BORDER | WS_TABSTOP | style, ts(24) + label_w + ts(10),
               y, ts(box_w), ts(22), id);
   tip_add(e, tip);
@@ -1607,10 +1664,16 @@ static void cfg_make_ui() {
       int w = tw(rows[i].label, g_font);
       if (w > lw) lw = w;
     }
+    // 动态标签（2026-12-07 sent_beam）整句态更宽：组句束宽(4-8):
+    {
+      int w = tw(L"组句束宽(4-8):", g_font);
+      if (w > lw) lw = w;
+    }
     int gy = y; y += ts(26);
     for (int i = 0; i < 2; ++i) {
       int row_y = y;
-      row_input(y, lw, rows[i].label, rows[i].id, 64, ES_NUMBER, rows[i].tip, HX);
+      row_input(y, lw, rows[i].label, rows[i].id, 64, ES_NUMBER, rows[i].tip,
+                HX, rows[i].id == IDC_MAX_CAND ? IDC_MAX_CAND_LBL : 0);
       // 线程数实测（2026-10-01 用户定案）：与插件版同位置——本行输入框右侧
       // （『?』徽标列在 HX，按钮右边界远在其左，不会相交）
       if (rows[i].id == IDC_CORES) {
