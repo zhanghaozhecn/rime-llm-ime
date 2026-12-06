@@ -588,6 +588,18 @@ void Beam::ResetCache() {
   s.cache = BeamCache{};
 }
 
+// 束宽配置（2026-12-07 sent_beam 配置项，与插件版同构）：llm_apply_params
+// 后调用。增量缓存键 cache.beam 使变宽自动冷跑，无需额外失效。
+void Beam::SetBeam(int beam) {
+  if (!impl_) return;   // Init 前无意义（调用点在 ensure-Init 之后）
+  Impl &s = *impl_;
+  if (beam < 1) beam = 1;
+  if (beam > 32) beam = 32;
+  if (!s.ctx_mu) return;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  s.beam = beam;
+}
+
 void Beam::SnapshotForLex(
     std::vector<std::string> *texts,
     std::vector<std::vector<std::vector<std::string>>> *base) {

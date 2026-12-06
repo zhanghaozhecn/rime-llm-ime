@@ -184,6 +184,7 @@ llm_rerank:            # 参数节（GUI / schema_add.ps1 自动写入，键名�
   enabled: true
   code_pattern: '.{4}'   # 整句模式开启时锁定 '.{2,}'
   ce_cands: 10        # 层1序前 N 个候选算完整 CE1-4（2026-12-03；旧 ce_budget/max_candidates 只兼容读取）
+  sent_beam: 8        # 组句束宽（2026-12-07；仅整句模式消费，钳 [4,8]；缺键回落 env RIME_LLM_SENT_BEAM）
   cpu_cores: 4
   sentence_mode: false   # true = 整句模式（LLM beam 出句；不全自信时加自信前缀）
   debug_fusion: false

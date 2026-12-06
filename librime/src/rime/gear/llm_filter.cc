@@ -187,6 +187,13 @@ static bool g_sent_engine_order = [] {
 // script_translator 账本源招募的门（整句模式下账本源关闭，引擎范围回归
 // 原生——词频单字不再经缩写边入场）。
 bool g_llm_filter_sentence_mode() { return g_sentence_mode; }
+// 强制 beam 置顶（2026-12-06 实验旋钮）：短路满覆盖词同台例外（beam_unpinned
+// 的两个消费点：beam merge 与显示装配）——对照「存在满覆盖词时不置顶是否
+// 真的更好」。默认关 = 现行为；探针/评测用，不发版语义。
+static bool g_beam_force_pin = [] {
+  const char* e = getenv("RIME_LLM_BEAM_PIN");
+  return e && e[0] == '1';
+}();
 
 // 前缀软确认（2026-11-24 定案：合并单一路线，取代窗口 A + 句级 B 两路）：
 // 唯一 pending 生产者 = 组句（ngram）给文本 + 窗口融合序投票：
@@ -520,6 +527,8 @@ static int g_n_seq_max = 64;       // template seq 0 + worker seqs（2026-12-03:
                                    //   CE1-4 前缀树 ≤ 3×16 行 + seq0）
 static int g_ce_cands = 10;        // 进入 CE 的候选数（层 1 序前 N；2026-12-03
                                    //   由 token 预算改为候选数）
+static int g_sent_beam = 8;        // 组句束宽（2026-12-07 sent_beam 配置项；
+                                   //   仅整句模式消费，钳 [4,8]）
 
 // ==== 参数来源（2026-09-30 用户定案：两版统一回归 Rime 原生做法）====
 // **只读方案 schema.yaml 的 llm_rerank: 配置节**（部署期快照 Apply/Initialize）。
@@ -547,6 +556,8 @@ struct LlmParamSet {
   bool has_max_cand = false;     int max_cand = 6;     // 旧键（不再生效）
   // 2026-12-03：CE 口径改为「层 1 序前 N 个候选算完整 CE1-4」。
   bool has_ce_cands = false;     int ce_cands = 10;
+  // 2026-12-07：组句束宽 sent_beam（仅整句模式消费，直通后唯一 LLM 成本）。
+  bool has_sent_beam = false;    int sent_beam = 8;
   bool has_cpu_cores = false;    int cpu_cores = 4;
   bool has_debug_fusion = false; bool debug_fusion = false;
   bool has_model_path = false;   std::string model_path;
@@ -611,6 +622,19 @@ static void llm_apply_params() {
   g_ce_cands = s.has_ce_cands ? s.ce_cands : (g_sentence_mode ? 6 : 10);
   if (g_ce_cands < 1) g_ce_cands = 1;
   if (g_ce_cands > 16) g_ce_cands = 16;
+  // 组句束宽（2026-12-07 sent_beam 配置项，用户定案 4-8）：方案缺键回落
+  // env RIME_LLM_SENT_BEAM（A/B 旋钮，合法域 1-32）→ 8。raw 钳 [1,32] 在
+  // Beam::SetBeam；config 层在此钳 [4,8]。消费在 Beam::SetBeam（Init 调用
+  // 点后），增量缓存键 cache.beam 使变宽自动冷跑。
+  g_sent_beam = s.has_sent_beam ? s.sent_beam
+              : [] {
+                const char *e = getenv("RIME_LLM_SENT_BEAM");
+                if (!e || !*e) return 8;
+                int v = atoi(e);
+                return (v >= 1 && v <= 32) ? v : 8;
+              }();
+  if (g_sent_beam < 4) g_sent_beam = 4;
+  if (g_sent_beam > 8) g_sent_beam = 8;
   g_n_threads = s.has_cpu_cores ? s.cpu_cores : 4;
   // cap threads at hardware cores: 低核机器不应超订（变慢 + 每线程额外内存）
   unsigned hw = std::thread::hardware_concurrency();
@@ -3064,9 +3088,11 @@ static void load_model_async() {
 
     // 统一整句模式：beam 接收共享 context 与全局锁（2026-12-04 单
     // context 合并，beam 分区 seq [64..255]），并预建词表/读音 trie；
-    // 词表不是 36,864 时内部自动禁用。
+    // 词表不是 36,864 时内部自动禁用。束宽用方案 sent_beam（2026-12-07
+    // 配置项；llm_apply_params 已钳 [4,8]——Init 后 SetBeam 覆盖 env 兜底）。
     rime_llm_beam::Beam::Instance().Init(g_model, g_vocab, g_n_threads,
                                          g_ctx, &g_mutex);
+    rime_llm_beam::Beam::Instance().SetBeam(g_sent_beam);
 
     g_loaded_from = g_model_path;  // 供路径变更检测（load_model_async 头部）
     g_loaded.store(true);
@@ -6338,7 +6364,8 @@ void LlmRerankTranslation::Collect() {
     }
   }
   if (!beam_cands.empty()) {
-    if (g_sentence_mode && g_sent_engine_order && beam_unpinned) {
+    if (g_sentence_mode && g_sent_engine_order &&
+        beam_unpinned && !g_beam_force_pin) {
       // 直通 + 短码同台（12.03-4 定案的直通形态）：不置顶——引擎序保持，
       // beam 文本与引擎候选去重（同文本保持引擎位），引擎没有的 beam 词
       // 追加在引擎候选之后（LLM 组句产出不丢、不扰动引擎序）。引擎
@@ -8344,7 +8371,8 @@ void LlmRerankTranslation::Collect() {
     std::vector<an<Candidate>> out;
     out.reserve(candidates_.size() + tail.size() + 2);
     if (!beam_cands.empty() &&
-        !(g_sentence_mode && g_sent_engine_order && beam_unpinned)) {
+        !(g_sentence_mode && g_sent_engine_order && beam_unpinned &&
+          !g_beam_force_pin)) {
       // 统一整句：候选 1（LLM 句）/ 候选 2（自信前缀 / 第二句）固定置顶；
       // 直通 + 短码同台例外：beam 词已在引擎序里（去重），不前置。
       for (const auto &c : beam_cands) out.push_back(c);
@@ -8542,6 +8570,12 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
       (void)v;
     } else if (config->GetInt("llm_rerank/max_candidates", &v)) {
       (void)v;
+    }
+    // 组句束宽（2026-12-07 sent_beam 配置项，仅整句模式消费）：读入钳
+    // [4,8]（缺键由 llm_apply_params 回落 env → 8）
+    if (config->GetInt("llm_rerank/sent_beam", &v)) {
+      p.has_sent_beam = true;
+      p.sent_beam = v < 4 ? 4 : (v > 8 ? 8 : v);
     }
     if (config->GetInt("llm_rerank/cpu_cores", &v)) { p.has_cpu_cores = true; p.cpu_cores = v; }
     // bool b 复用上方 enabled/debug_fusion 的声明（同作用域）
