@@ -6575,6 +6575,54 @@ void LlmRerankTranslation::Collect() {
     freq_only = true;   // 末尾 W flags = nofreq
     live_send(std::string("S|") + now_hms() + "|engine_order|" +
               live_esc(input_) + "|" + src_);
+    // 调试可观测性（2026-12-07 用户报障修复）：直通分支早于评分管线整体
+    // 返回，而 L/B/C 发送块全在下面的 else 分支内 → 整句模式（12.06-2 起
+    // 默认生产形态）调试点永远空白（词 CE 表与「整句模式区」都空，只剩
+    // S|engine_order 行）。这里按直通语义补发同构三行：
+    //  · L 头（候选数/上文/tick，供查看器建立本窗）
+    //  · B 摘要（beam 首选句 + pfull + 自信前缀）——「整句模式区」数据源
+    //  · C 候选行（引擎原序，win=1、full=is_fm；直通无 CE/词频/融合分，
+    //    ce/fused/ce1-3/ce4/tailw/eff/fb/u1 空串或 0，查看器显示「—」）
+    if (g_debug_fusion) {
+      // ms 字段 = 评分耗时；直通无评分 → 0（ev_ms 在 else 分支作用域内）
+      const char *msb = "0";
+      live_send(std::string("L|") + now_hms() + "|" + live_esc(input_) + "|-|" +
+                src_ + "|" + live_esc(wctx) + "|" +
+                std::to_string((long long)g_user_tick) + "|" + msb + "|1|" +
+                std::to_string((int)candidates_.size()) + "|" +
+                (prep_hit ? "1" : "0") + "|");
+      if (beam_ok) {
+        live_send(std::string("B|") + now_hms() + "|" + live_esc(input_) + "|" +
+                  live_esc(beam_res.sentences.empty()
+                               ? std::string()
+                               : beam_res.sentences[0].text) +
+                  "|" + live_num(beam_res.pfull) + "|" +
+                  (beam_res.full_confident ? "1" : "0") + "|" +
+                  live_esc(beam_res.prefix) + "|" +
+                  std::to_string(beam_res.prefix_end));
+      }
+      // C 行 22 字段（顺序同 else 分支 live_c）：eng|text|fbu1|ce|eff|uni|
+      // fused|full|cerank|fin|win|ce1|ce2|ce3|fb|u1|pf|sdelta|seg|ce4|
+      // tailw|type。直通未算的项一律**空串**（查看器显示「—」，不显
+      // 「0.0 = 14·log1p(0)」这种没算过的公式假象）。
+      int emitted = 0;
+      for (size_t i = 0; i < candidates_.size() && emitted < 20; i++) {
+        const an<Candidate> &c = candidates_[i];
+        emitted++;
+        const int full_i =
+            (sent_on && i < is_fm.size() && is_fm[i]) ? 1 : 0;
+        live_send("C|" + std::to_string((int)i + 1) + "|" + live_esc(c->text()) +
+                  "|" + std::string() + "|" + std::string() + "|" +
+                  std::string() + "|" + std::string() + "|" + std::string() +
+                  "|" + std::to_string(full_i) + "|" +
+                  std::to_string((int)i + 1) + "|" + std::to_string((int)i + 1) +
+                  "|1|" + std::string() + "|" + std::string() + "|" +
+                  std::string() + "|" + std::string() + "|" + std::string() +
+                  "|" + std::string() + "|" + std::string() + "|" +
+                  std::string() + "|" + std::string() + "|" + std::string() +
+                  "|" + live_esc(c->type()));
+      }
+    }
   } else if (allc.size() >= 2 && g_loaded.load()) {
     // CE 偏置表：融合段共用一次读取（有符号，不参与
     // 窗口准入）；无文件 = 休眠。
