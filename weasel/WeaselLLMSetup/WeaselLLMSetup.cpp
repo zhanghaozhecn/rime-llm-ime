@@ -768,6 +768,50 @@ static int trigger_redeploy() {
   return 0;
 }
 
+// 重启 WeaselServer（2026-12-07 新机报障修复，用户令）：/deploy 只更新磁盘
+// 编译产物，server 内存 Schema 不刷新——C++ 侧参数（enabled/sentence_mode/
+// ce_cands/sent_beam 等）必须重启 server 才生效（AGENTS「部署生效缺口」铁律），
+// 新机首配必踩：安装器自启的 server 是无 LLM 参数形态，保存后照旧 = 整句/
+// 重排/调试全空，且状态条「可以打字验证了」名不副实。杀旧用 taskkill（server
+// 没在跑 = no-op，照常拉起）；拉起用 explorer 代启——explorer 在中完整性级别
+// 运行，安装器提权场景拉出的 server 也不会提权（提权实例读非提权 WPS 的 ROT
+// 被 DCOM 拒绝 → COM 上文旁路静默失效，2026-09-11 教训，同安装器
+// runasoriginaluser 语义）。返回是否已拉起新 server。
+static bool restart_weasel_server() {
+  // 测试开关与 trigger_redeploy 同门：沙箱/无人值守不碰系统服务
+  if (GetEnvironmentVariableW(L"WEASEL_LLM_SETUP_NO_REDEPLOY", NULL, 0))
+    return false;
+  wchar_t root[MAX_PATH] = L"";
+  DWORD sz = sizeof(root);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Rime\\Weasel", L"WeaselRoot",
+                   RRF_RT_REG_SZ, NULL, root, &sz) != ERROR_SUCCESS || !root[0]) {
+    sz = sizeof(root);
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Rime\\Weasel",
+                 L"WeaselRoot", RRF_RT_REG_SZ, NULL, root, &sz);
+  }
+  if (!root[0]) return false;
+  std::wstring exe = std::wstring(root) + L"\\WeaselServer.exe";
+  if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+  STARTUPINFOW si = {sizeof(si)};
+  PROCESS_INFORMATION pi;
+  // 杀旧 server（正在打字会有一次输入法瞬时中断——设置动作可接受）
+  if (CreateProcessW(NULL, L"taskkill.exe /f /im WeaselServer.exe", NULL, NULL,
+                     FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    WaitForSingleObject(pi.hProcess, 8000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Sleep(300);  // 等 TSF/单例互斥释放
+  }
+  wchar_t cmd[MAX_PATH * 2] = L"";
+  swprintf_s(cmd, L"explorer.exe \"%s\"", exe.c_str());
+  if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                      NULL, NULL, &si, &pi))
+    return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
 // ── 程序文件夹（预装数据）里的方案 ──────────────────────────────
 // Rime 的配置分两处：**用户文件夹** %APPDATA%\Rime（可写、优先）与**程序文件夹**
 // <小狼毫安装目录>\data（预装方案 luna_pinyin / cangjie5 / bopomofo …，随安装包更新）。
@@ -1175,10 +1219,13 @@ static void save_schema_params() {
   else if (need_rebuild)
     swprintf_s(note, L"（补齐了组件行：%s）", why);
   wchar_t fin[640];
-  if (rd == 0)
-    swprintf_s(fin, L"%s %s%s，部署完成（%lu 秒）——可以打字验证了", act,
-               base_name(path), note, (unsigned long)rd_secs);
-  else if (rd == 1)
+  if (rd == 0) {
+    bool restarted = restart_weasel_server();
+    swprintf_s(fin, L"%s %s%s，部署完成（%lu 秒）%s——可以打字验证了", act,
+               base_name(path), note, (unsigned long)rd_secs,
+               restarted ? L"，输入法服务已重启"
+                         : L"；输入法服务未重启（未定位到 WeaselServer）");
+  } else if (rd == 1)
     swprintf_s(fin, L"%s %s%s；部署仍在后台进行（通常 1 分钟内生效）——若长时间无效请托盘手动重新部署",
                act, base_name(path), note);
   else if (rd == 2 || rd == 3)
@@ -1234,7 +1281,11 @@ static void on_schema_remove() {
   swprintf_s(msg, L"已移除 LLM 组件（含配置节）共 %d 行", removed);
   load_schema_params();  // 回默认值 + "未接入" 提示
   set_status(GetDlgItem(g_hwnd, IDC_SCHEMSTAT), msg);
-  trigger_redeploy();
+  int rd = trigger_redeploy();
+  // 剥离同样改 C++ 参数：server 不重启则内存里 LLM 仍在跑（与保存同缺口）
+  if (rd == 0 && restart_weasel_server())
+    set_status(GetDlgItem(g_hwnd, IDC_SCHEMSTAT),
+               L"%s；部署完成，输入法服务已重启", msg);
 }
 
 // ---- 控件读写 ----
