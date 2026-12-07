@@ -483,15 +483,14 @@ static std::vector<NgPathRec> g_ng_paths;
 //  0.60), 用户域 34k + wiki 池化 180k 网格, 偶半选→奇半验四半区一致, 见
 //  研究库 calibrate_model_05b; 旧 β=12/(1.05,0.45) 为 0.8B v3 六维值)
 static double g_freq_beta = 14.0;
-// CE 位置权重（唯一真源）。2026-12-03 起算 CE1-4 + 尾长项：
-//   L = c1 + w2·c2 + w3·c3 + w4·c4 + w_tail·max(0, ntok-4)
-// 标定（12L Q4，pdsp wiki 60k 含 streams，双半 OOF）：
-//   现役 3-token (1.10,0.60,0,0) wrong 3.467% → 新 (1.10,0.60,0.45,0.20)
-//   3.433%（−0.03pp，两半一致）；w2/w3 不动，w4 主要救 4-token 真值
-//   （21.09%→18.4%）。w_tail 0.1~0.8 无显著差（长真值样本仅 ~150），取 0.2。
-//   luna 冷账本子集（最长候选 ≥4）最优偏低 (0.9,0.3,0.15,0.2) 但无词频项，
-//   仅作形状参考。β/γ 复核到 (τ600,10,1.5) 可再 +0.03pp，样本内边界点、
-//   未部署，待 OOF 专测。
+// CE 位置权重（唯一真源）。**2026-12-07 用户令：字词/整句统一 CE1-3 +
+// 尾长项（CE4 已去）**：
+//   L = c1 + w2·c2 + w3·c3 + w_tail·max(0, ntok-3)
+// 历史：2026-12-03 起字词算 CE1-4（kCeW[3]=0.45，标定 12L Q4 pdsp wiki
+//   60k 双半 OOF wrong 3.467%→3.433%，增益噪声级存档；w4 主要救 4-token
+//   真值 21.09%→18.4%）；w_tail 0.1~0.8 无显著差（长真值样本仅 ~150）。
+//   luna 冷账本子集最优偏低仅形状参考。kCeW[3] 保留 = Step4 死代码与
+//   协议 v9 ce4 字段兼容（ce_steps=3 时恒 NaN → 协议空串）。
 static constexpr double kCeW[4] = {1.0, 1.10, 0.60, 0.45};
 static constexpr double kCeTailW = 0.20;
 
@@ -523,8 +522,8 @@ static std::string ConfirmedPrefixText(Context *ctx);  // fwd decl（前缀确�
 // 共用同一 context/seq0/prep（合并收益：省掉每次一条重复的 ctx forward +
 // O(vocab) 归一化）。历史 128 为 3-token 单独口径（64 时 S2 恒 ~100ms）。
 static int g_n_ctx = 2048;
-static int g_n_seq_max = 64;       // template seq 0 + worker seqs（2026-12-03:
-                                   //   CE1-4 前缀树 ≤ 3×16 行 + seq0）
+static int g_n_seq_max = 64;       // template seq 0 + worker seqs（CE1-3 前缀
+                                   //   树 ≤ 2×16 行 + seq0；2026-12-07 起）
 static int g_ce_cands = 10;        // 进入 CE 的候选数（层 1 序前 N；2026-12-03
                                    //   由 token 预算改为候选数）
 static int g_sent_beam = 6;        // 组句束宽（2026-12-07 sent_beam 配置项；
@@ -555,7 +554,8 @@ struct LlmParamSet {
   bool has_min_tokens = false;   int min_tokens = 1;
   bool has_max_tokens = false;   int max_tokens = 20;  // 2026-11-19: 0.6B ctx*=20
   bool has_max_cand = false;     int max_cand = 6;     // 旧键（不再生效）
-  // 2026-12-03：CE 口径改为「层 1 序前 N 个候选算完整 CE1-4」。
+  // 2026-12-03：CE 口径改为「层 1 序前 N 个候选算完整 CE1-4」；
+  // 2026-12-07 用户令字词/整句统一 CE1-3。
   bool has_ce_cands = false;     int ce_cands = 10;
   // 2026-12-07：组句束宽 sent_beam（仅整句模式消费，直通后唯一 LLM 成本）。
   bool has_sent_beam = false;    int sent_beam = 6;
@@ -4591,7 +4591,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
                         std::vector<std::array<double, 5>> *ce3_out = nullptr,
                         bool *prep_hit_out = nullptr,
                         const std::atomic<long> *cancel_gen = nullptr,
-                        long my_gen = 0, int ce_steps = 4,
+                        long my_gen = 0, int ce_steps = 3,
                         const std::vector<rime_llm_beam::Result::PathRow>
                             *beam_paths = nullptr,
                         const HandedStep1 *handed = nullptr) {
@@ -4681,7 +4681,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
   // (2026-11-06: normalizer cached with prep state, hit path skips the scan)
   auto ts_ce1_0 = std::chrono::high_resolution_clock::now();
   std::vector<double> ce_sum(n_cands, 0.0);
-  // CE 位置权重 (kCeW[0/1/2]): 见文件头注释; 4+ token 只算前三项, 无外推
+  // CE 位置权重 (kCeW[0/1/2]): 见文件头注释; CE1-3 现役（2026-12-07 去 CE4）
   for (int i = 0; i < n_cands; i++) {
     double c1 = ce_target(ctx_logits, cands[i][0], m0, lse0);
     ce_sum[i] = kCeW[0] * c1;
@@ -4956,7 +4956,9 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
       for (int ci : r.cands) ce_sum[ci] = -1e10;
   }
 
-  // ── Step 4（2026-12-03，CE1-4 口径）：前缀 (c0,c1,c2) 去重，与 step3 同构。
+  // ── Step 4（CE1-4 口径，2026-12-03 落地；2026-12-07 用户令去 CE4 后
+  // 恒跳过（ce_steps<4），代码保留作协议/历史兼容）：前缀 (c0,c1,c2) 去重，
+  // 与 step3 同构。
   // 相对旧 3-token 只多一层 decode；行数 ≤ 候选数，seq 复用 step3 行。
   // 整句模式延迟压力大时 ce_steps=3（跳过本步，字词/整句用不同公式）。
   {
@@ -5484,7 +5486,7 @@ struct AsyncTask {
   // 句子 CE（2026-11-30，分支 B）：满覆盖组句文本（≤5 条，ngram 序）——
   // 与词级评分同任务、共用 ctx prep；仅显示重排用。
   std::vector<std::string> sent_texts;
-  int ce_steps = 4;   // 4 = CE1-4（字词）；3 = CE1-3（整句，省一层 decode）
+  int ce_steps = 3;   // 2026-12-07 用户令：字词/整句统一 CE1-3（CE4 已去）
   // 免费行扩容（2026-12-05）：beam 终态路径快照（提交时从 beam_res.paths
   // 拷贝，worker 侧无竞态）——score_batch 对「token 序列 = 某路径前缀」的
   // 候选取导出 CE、不进 decode 行计划。字词模式无 beam = 空。
@@ -5886,7 +5888,7 @@ static std::string async_submit(
     const std::vector<std::string> &pm_texts, bool immediate,
     const std::vector<std::string> &sent_texts,
     const std::vector<llama_token> &ctx_ids, bool ctx_anchored,
-    const std::string &ctx_used, int ce_steps = 4,
+    const std::string &ctx_used, int ce_steps = 3,
     std::vector<rime_llm_beam::Result::PathRow> beam_paths = {},
     std::shared_ptr<HandedStep1> handed = nullptr) {
   if (cand_texts.size() < 2 || ctx_ids.empty())
@@ -6593,7 +6595,7 @@ void LlmRerankTranslation::Collect() {
     std::stable_sort(idx.begin(), idx.end(),
                      [&s1](size_t a, size_t b) { return s1[a] > s1[b]; });
     // 2026-12-03 用户定案：准入 = 层 1 序前 ce_cands 个候选（每个算完整
-    // CE1-4 + 尾长项），**再补上所有「CE 免费」的候选**：候选的 token 前缀
+    // CE1-3 + 尾长项），**再补上所有「CE 免费」的候选**：候选的 token 前缀
     // 若全部落在前 N 个候选已 decode 的行集合里（或本身 1 token，CE1 来自
     // ctx 行），它的 CE 不需要任何额外 decode → 同样进窗参与融合排序。
     // 免费属性由 token 前缀集合结构判定，评分端不会多 decode 一行。
@@ -6861,7 +6863,7 @@ void LlmRerankTranslation::Collect() {
           // immediate：窗口 3-token 在键预算内（150ms）完成即上屏
           std::string sfp =
               async_submit(ctx, cand_texts, {}, true, sent_src, ctx_probe,
-                           ctx_anchored, ctx_used, sent_on ? 3 : 4,
+                           ctx_anchored, ctx_used, 3,
                            beam_res.paths, hand);
           if (sfp.empty()) {
             wstatus = "skip";
@@ -8562,9 +8564,9 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
     // 方案残留旧行忽略，保存时由 GUI 剥除）。freq_beta 同（2026-11-05）。
     if (config->GetInt("llm_rerank/min_tokens", &v)) { p.has_min_tokens = true; p.min_tokens = v; }
     if (config->GetInt("llm_rerank/max_tokens", &v)) { p.has_max_tokens = true; p.max_tokens = v; }
-    // 2026-12-03：新键 ce_cands = 参与完整 CE1-4 的候选数（层 1 序前 N，
-    // 默认 10）。旧键 ce_budget / max_candidates 不再延续旧语义（token 预算
-    // 已废弃），仅保留解析以免旧方案报错；缺键一律按默认 10。
+    // 2026-12-03：新键 ce_cands = 参与完整 CE（2026-12-07 起 CE1-3）的候选
+    // 数（层 1 序前 N，默认 10）。旧键 ce_budget / max_candidates 不再延续
+    // 旧语义（token 预算已废弃），仅保留解析以免旧方案报错；缺键一律按默认 10。
     if (config->GetInt("llm_rerank/ce_cands", &v)) {
       p.has_ce_cands = true;
       p.ce_cands = v < 1 ? 1 : (v > 16 ? 16 : v);

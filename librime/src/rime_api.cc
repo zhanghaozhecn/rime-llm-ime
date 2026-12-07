@@ -131,6 +131,16 @@ void RimeSetPrecedingText(RimeSessionId session_id, const char* text) {
   RimeSetPrecedingTextImpl(session_id, text);
 }
 
+// beam 词典读音表校验/生成（2026-12-07，Setup GUI 保存整句模式时调用）。
+// 实现链：rime_api_impl.h → rime::g_llm_lex_ensure → gear/llm_lex_build.cc。
+int RimeLlmLexEnsure(const char* dict_name, const char* schema_id,
+                     const char* user_dir, const char* shared_dir,
+                     const char* model_path, char* status_buf,
+                     size_t buf_len) {
+  return RimeLlmLexEnsureImpl(dict_name, schema_id, user_dir, shared_dir,
+                              model_path, status_buf, buf_len);
+}
+
 // 原生组句调试（2026-12-01 Phase 2）：实现见 llm_filter.cc（避免在
 // 多 flavor 的 rime_api_impl.h 里 include translator_commons）
 Bool RimeGetCandidateSentenceInfo(RimeSessionId session_id, int index,

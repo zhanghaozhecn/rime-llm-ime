@@ -1225,6 +1225,29 @@ static Bool RimeLlmPendingConfirmImpl() {
   return rime::g_llm_pending_confirm_query() ? True : False;
 }
 
+// beam 词典读音表校验/生成（2026-12-07）：gear/llm_lex_build.cc 定义
+//（与 g_llm_pending_confirm_query 同模式：core 声明、gear 定义、静态链接）。
+namespace rime {
+int g_llm_lex_ensure(const char* dict_name, const char* schema_id,
+                     const char* user_dir, const char* shared_dir,
+                     const char* model_path, std::string* status);
+}  // namespace rime
+
+static int RimeLlmLexEnsureImpl(const char* dict_name, const char* schema_id,
+                                const char* user_dir, const char* shared_dir,
+                                const char* model_path, char* status_buf,
+                                size_t buf_len) {
+  std::string status;
+  int r = rime::g_llm_lex_ensure(dict_name, schema_id, user_dir, shared_dir,
+                                 model_path, &status);
+  if (status_buf && buf_len) {
+    size_t n = status.size() < buf_len - 1 ? status.size() : buf_len - 1;
+    status.copy(status_buf, n);
+    status_buf[n] = 0;
+  }
+  return r;
+}
+
 // 前缀确认 exec（2026-11-27 方案 a）：server 收到续打键、未交给 rime 时
 // 调用；引擎侧守卫见 llm_filter.cc 的 g_llm_pending_confirm_exec。
 static Bool RimeExecPendingConfirmImpl(RimeSessionId session_id) {

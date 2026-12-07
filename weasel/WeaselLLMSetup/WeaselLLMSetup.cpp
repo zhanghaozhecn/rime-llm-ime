@@ -988,6 +988,74 @@ static void load_schema_params() {
   g_loaded_name = base_name(path);
 }
 
+// beam 词典读音表校验/生成（2026-12-07 用户令：整句模式保存时预生成，
+// 首键不再付推导成本；运行期首键路径不变，经 LoadCache 吃预生成缓存）。
+// rime.dll 与本程序同目录（bin\ / 安装目录），LoadLibrary + GetProcAddress
+// 按需调用；失败/缺导出 → 优雅跳过，不阻断保存。返回用户可读状态（空 =
+// 未触发，如字词模式或无词典行）。
+static std::wstring run_lex_ensure(const std::vector<std::string> &lines,
+                                   const std::wstring &schema_path) {
+  // 方案 id = 文件名主干（rime 约定 schema id == <id>.schema.yaml）。
+  std::wstring stem = schema_path;
+  size_t bs = stem.find_last_of(L"\\/");
+  if (bs != std::wstring::npos) stem = stem.substr(bs + 1);
+  size_t dot = stem.rfind(L".schema.yaml");
+  if (dot != std::wstring::npos) stem = stem.substr(0, dot);
+  // translator/dictionary 从刚写入的方案行解析（两段缩进键）。
+  std::string dict_name;
+  bool in_translator = false;
+  for (const auto &l : lines) {
+    if (l.empty() || l[0] == '#') continue;
+    bool indented = (l[0] == ' ' || l[0] == '\t');
+    if (!indented)
+      in_translator = (l.compare(0, 11, "translator:") == 0);
+    if (in_translator && indented) {
+      const char *key = "dictionary:";
+      size_t p = l.find(key);
+      if (p != std::string::npos) {
+        size_t v = p + strlen(key);
+        while (v < l.size() && (l[v] == ' ' || l[v] == '\t')) v++;
+        size_t e = v;
+        while (e < l.size() && l[e] != ' ' && l[e] != '\t' && l[e] != '#' &&
+               l[e] != '\r')
+          e++;
+        dict_name = l.substr(v, e - v);
+        break;
+      }
+    }
+  }
+  if (dict_name.empty()) return L"";
+  wchar_t exe[MAX_PATH];
+  GetModuleFileNameW(NULL, exe, MAX_PATH);
+  std::wstring dllp = exe;
+  size_t ds = dllp.find_last_of(L"\\/");
+  dllp = ds == std::wstring::npos ? L"rime.dll" : dllp.substr(0, ds + 1) + L"rime.dll";
+  HMODULE h = LoadLibraryW(dllp.c_str());
+  if (!h) h = LoadLibraryW(L"rime.dll");
+  if (!h) return L"词表校验：rime.dll 加载失败（跳过）";
+  typedef int (*EnsureFn)(const char *, const char *, const char *,
+                          const char *, const char *, char *, size_t);
+  EnsureFn fn = (EnsureFn)GetProcAddress(h, "RimeLlmLexEnsure");
+  if (!fn) {
+    FreeLibrary(h);
+    return L"词表校验：rime.dll 过旧（无 RimeLlmLexEnsure，跳过）";
+  }
+  std::wstring udir = rime_user_dir();
+  std::wstring sdir = rime_shared_dir();
+  std::wstring mp = g_p.model_path.empty()
+                        ? udir + L"\\chime12l-q4km.gguf"
+                        : g_p.model_path;
+  char st[512] = "";
+  int r = fn(dict_name.c_str(),           // 方案内标识符，UTF-8 直传
+             wide_to_utf8(stem).c_str(), wide_to_utf8(udir).c_str(),
+             wide_to_utf8(sdir).c_str(), wide_to_utf8(mp).c_str(), st,
+             sizeof(st));
+  FreeLibrary(h);
+  std::string note = std::string("词表：") + (st[0] ? st : "完成") +
+                     (r < 0 ? "（未阻断保存）" : "");
+  return utf8_to_wide(note);
+}
+
 // 保存界面参数 → 选中方案的 llm_rerank 节（节必须已存在）+ 触发重新部署
 static void save_schema_params() {
   bool ok = false;
@@ -1087,6 +1155,10 @@ static void save_schema_params() {
   }
   g_file_stamp = file_stamp(path);
   load_schema_params();   // 回读：方案接入组状态行从"未接入"变"已加载"，界面与磁盘一致
+  // beam 词典读音表校验/生成（2026-12-07 用户令）：整句模式保存时预生成
+  //（rime.dll 同目录动态调用；字词模式/无词典行不触发）。
+  std::wstring lex_note;
+  if (g_p.sentence_mode) lex_note = run_lex_ensure(lines, path);
   set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"正在重新部署…");
   refresh_model_status();  // 模型路径可能刚改
   // A2（2026-11-21）：部署结果按结构化状态反馈——此前部署成功零信号（只有超时/
@@ -1114,6 +1186,13 @@ static void save_schema_params() {
                act, note);
   else
     swprintf_s(fin, L"%s %s%s（测试模式：未重新部署）", act, base_name(path), note);
+  if (!lex_note.empty()) {
+    // 词表结果前置显示（单行拼接；状态条以「词表：…」开头）
+    wchar_t fin2[880];
+    swprintf_s(fin2, L"%s ｜ %s", lex_note.c_str(), fin);
+    set_status(GetDlgItem(g_hwnd, IDC_STATUS), fin2);
+    return;
+  }
   set_status(GetDlgItem(g_hwnd, IDC_STATUS), fin);
 }
 
@@ -1444,8 +1523,8 @@ static const wchar_t* const TIP_MAX_TOK =
 static const wchar_t* const TIP_MAX_CAND =
     L"参数行随模式切换（2026-12-07）：\n"
     L"· 字词 = 评分候选数 ce_cands（整句 6 / 字词 10，硬上限 16）：\n"
-    L"  层 1 词频序前 N 个候选算完整 CE1-4（+ 尾长项），\n"
-    L"  CE 免费候选也进窗；调大更准但更慢。\n"
+    L"  层 1 词频序前 N 个候选算完整 CE1-3（+ 尾长项；2026-12-07 去 CE4，\n"
+    L"  与整句同式），CE 免费候选也进窗；调大更准但更慢。\n"
     L"· 整句 = 组句束宽 sent_beam（4-8，默认 6）：LLM beam 组句的\n"
     L"  每码位保留状态数——直通后整句唯一 LLM 成本，\n"
     L"  wx1000 实测 beam8 为准确率峰值（9/10 回退）。";
@@ -1457,6 +1536,7 @@ static const wchar_t* const TIP_CORES =
 static const wchar_t* const TIP_BENCH =
     L"线程数实测：加载本机模型实测 4~8 线程的推理延迟，给出推荐值\n"
     L"（t_cand = 标准测试 10 个 4-token 候选（CE2+CE3+CE4）的候选段延迟，预填充不计；\n"
+    L"bench 口径固定 3 步作吞吐对比——生产字词 2026-12-07 起 CE1-3 只走 2 步，实际更快）\n"
     L"取最优 × 1.05 以内最快的线程数，且不超过物理核）。\n"
     L"本机不足 5 线程时不做实测，直接取最大线程数。\n"
     L"约 30 秒；实测期间请勿打字（后台负载会让延迟失真）。";
@@ -2134,7 +2214,8 @@ static void on_download_tick() {
 // 与插件版逐字同源：起 bench_threads.exe（与本程序同目录）子进程，读它逐行
 // flush 的结果文件做进度，结束时弹框给表 + 推荐值，选"是"回填 CPU 线程数输入框
 // （不落盘——仍要点『保存并生效』）。**t_cand = 标准测试 10 个 4-token 候选
-// （CE2+CE3+CE4）的候选段延迟**（`--cands 10` 固定，预填充不计），与生产口径一致。
+// （CE2+CE3+CE4）的候选段延迟**（`--cands 10` 固定，预填充不计；bench 口径
+// 固定 3 步作横向对比——生产字词 2026-12-07 起 CE1-3 只走 2 步）。
 // 推荐规则本体在 bench_threads.exe 的 `[RESULT]` 行内，两版 GUI 都只做
 // 「起进程 → 读结果 → 回填」，规则不会两处漂移。
 // 关窗时结束子进程；异常退出留下的进程由 pid 文件接管（同 curl 的 ④ 规则）。

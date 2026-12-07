@@ -178,6 +178,14 @@ class Beam {
                  ExtraOut *extra_out = nullptr);
 };
 
+// 词典读音推导源快照（vocab 直取版，2026-12-07 GUI 词表校验/生成用；
+// 与 Init/SnapshotForLex 同源解析，无锁、不触碰 Beam 单例——调用方自行
+// 加载/释放模型）：texts = tid→词面，base = tid→编译期基准读音列表。
+// vocab 为空或词表数 != 36,864 时返回 false。
+bool LexSnapshotFromVocab(
+    const llama_vocab *vocab, std::vector<std::string> *texts,
+    std::vector<std::vector<std::vector<std::string>>> *base);
+
 }  // namespace rime_llm_beam
 
 #endif  // RIME_GEAR_LLM_BEAM_H_

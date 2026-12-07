@@ -60,6 +60,11 @@ set(YamlCpp_STATIC ${BUILD_STATIC})
 set(Boost_USE_MULTITHREADED ON)
 if(MSVC)
   set(Boost_USE_STATIC_RUNTIME ON)
+  # 全局 /utf-8（2026-12-07）：rime_api.h 等共享头含 UTF-8 中文注释，下游
+  # 插件工程（lua/octagram，无按目标 /utf-8）按 GBK 读会字节错位吞换行
+  # （C4819 → 声明行被并进注释 → 假语法错）。clang-cl 不认 /utf-8，
+  # 用 -Xclang -fdiagnostics-format 无涉——只对 MSVC 前端加。
+  add_compile_options("/utf-8")
 endif()
 
 if(LINUX)

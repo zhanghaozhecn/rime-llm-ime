@@ -368,10 +368,10 @@ static std::wstring bias_proc(const Row &r, int wl) {
 // 公式排版（2026-11-21 用户定案）：'=' 与 '+' 两边各留一个空格。
 // 生产语义 = ce = -(Σ kCeW·分量)（分量是原始交叉熵、正值；分值取负号
 // 进融合），故等号右为带负号的括号和。ce2/ce3/ce4 带 kCeW 权重前缀
-// （系数 = librime 标定内置常数 1.10/0.60/0.45——2026-12-03 CE1-4 口径，
-// 旧三分量显示补齐 ce4；ce1 权重恒 1 → 前缀不显示）；尾长项
-// 0.20·max(0,n-ce_steps)（v9 tailw，非 0 时追显）；分量缺（无分/未参与）
-// 的项整项省略。
+// （系数 = librime 标定内置常数 1.10/0.60/0.45；2026-12-07 用户令字词/
+// 整句统一 CE1-3 → ce4 恒空、整项自动省略；ce1 权重恒 1 → 前缀不显示）；
+// 尾长项 0.20·max(0,n-ce_steps)（v9 tailw，非 0 时追显）；分量缺（无分/
+// 未参与）的项整项省略。
 static std::wstring ce_proc(const Row &r, int wl, int wc) {
   double ce;
   if (!num_of(r.ce, ce)) return L"—";

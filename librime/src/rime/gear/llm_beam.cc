@@ -224,6 +224,49 @@ int env_int(const char *name, int def, int lo, int hi) {
   return v < lo || v > hi ? def : v;
 }
 
+// 编译期读音 chunk 解析（2026-12-07 自 Init 抽出供 LexSnapshotFromVocab
+// 共用，防两处漂移）：行 = tid \t reading_index \t syl1 syl2 ...；
+// base[tid] 追加读音，entries（可空）收 (tid, seq) 平铺供建 trie。
+void ParsePinyinChunks(
+    int n_vocab, std::vector<std::vector<std::vector<std::string>>> *base,
+    std::vector<std::pair<int, std::vector<std::string>>> *entries) {
+  base->assign((size_t)n_vocab, {});
+  for (int ci = 0; ci < kRimeBeamPinyinChunkCount; ci++) {
+    const char *p = kRimeBeamPinyinChunks[ci];
+    while (*p) {
+      const char *nl = strchr(p, '\n');
+      size_t len = nl ? (size_t)(nl - p) : strlen(p);
+      if (len) {
+        size_t p1 = 0;
+        while (p1 < len && p[p1] != '\t') p1++;
+        if (p1 < len) {
+          size_t p2 = p1 + 1;
+          while (p2 < len && p[p2] != '\t') p2++;
+          if (p2 < len) {
+            long tid = strtol(std::string(p, p1).c_str(), nullptr, 10);
+            if (tid >= 0 && tid < (long)n_vocab) {
+              std::vector<std::string> seq;
+              size_t i = p2 + 1;
+              while (i < len) {
+                size_t j = i;
+                while (j < len && p[j] != ' ') j++;
+                if (j > i) seq.emplace_back(p + i, j - i);
+                i = j + 1;
+              }
+              if (!seq.empty()) {
+                (*base)[(size_t)tid].push_back(seq);
+                if (entries) entries->emplace_back((int)tid, std::move(seq));
+              }
+            }
+          }
+        }
+      }
+      if (!nl) break;
+      p = nl + 1;
+    }
+  }
+}
+
 }  // namespace
 
 struct Beam::Impl {
@@ -506,43 +549,12 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
     if (id >= 0 && id < nv) s.trad[(size_t)id] = 1;
   }
 
-  // 编译期读音表解析（2026-12-04 重构）：先收 (tid, 音节序列) 条目，
-  // 再统一建 trie——Init 与 ApplyLex（词典推导读音表换表）共用同一
-  // BuildTrie；基准读音留存 base_readings 供词典推导投影过滤。
+  // 编译期读音表解析（2026-12-04 重构；2026-12-07 抽 ParsePinyinChunks
+  // 供 LexSnapshotFromVocab 共用）：统一建 trie——Init 与 ApplyLex（词典
+  // 推导读音表换表）共用同一 BuildTrie；基准读音留存 base_readings 供
+  // 词典推导投影过滤。
   std::vector<std::pair<int, std::vector<std::string>>> base_entries;
-  s.base_readings.assign((size_t)nv, {});
-  auto add_line = [&](const char *line, size_t len) {
-    // tid \t reading_index \t syl1 syl2 ...
-    size_t p1 = 0;
-    while (p1 < len && line[p1] != '\t') p1++;
-    if (p1 >= len) return;
-    size_t p2 = p1 + 1;
-    while (p2 < len && line[p2] != '\t') p2++;
-    if (p2 >= len) return;
-    long tid = strtol(std::string(line, p1).c_str(), nullptr, 10);
-    if (tid < 0 || tid >= (long)s.n_vocab) return;
-    std::vector<std::string> seq;
-    size_t i = p2 + 1;
-    while (i < len) {
-      size_t j = i;
-      while (j < len && line[j] != ' ') j++;
-      if (j > i) seq.emplace_back(line + i, j - i);
-      i = j + 1;
-    }
-    if (seq.empty()) return;
-    s.base_readings[(size_t)tid].push_back(seq);
-    base_entries.emplace_back((int)tid, std::move(seq));
-  };
-  for (int ci = 0; ci < kRimeBeamPinyinChunkCount; ci++) {
-    const char *p = kRimeBeamPinyinChunks[ci];
-    while (*p) {
-      const char *nl = strchr(p, '\n');
-      size_t len = nl ? (size_t)(nl - p) : strlen(p);
-      if (len) add_line(p, len);
-      if (!nl) break;
-      p = nl + 1;
-    }
-  }
+  ParsePinyinChunks(nv, &s.base_readings, &base_entries);
   s.BuildTrie(base_entries);
   base_entries.clear();
   base_entries.shrink_to_fit();
@@ -614,6 +626,21 @@ void Beam::SnapshotForLex(
   std::lock_guard<std::mutex> lk(*s.ctx_mu);
   *texts = s.tok_text;
   *base = s.base_readings;
+}
+
+bool LexSnapshotFromVocab(
+    const llama_vocab *vocab, std::vector<std::string> *texts,
+    std::vector<std::vector<std::vector<std::string>>> *base) {
+  if (!vocab || !texts || !base) return false;
+  const int nv = llama_vocab_n_tokens(vocab);
+  if (nv != 36864) return false;  // 与 Beam::Init 同门（Chime 词级词表）
+  texts->assign((size_t)nv, std::string());
+  for (int i = 0; i < nv; i++) {
+    const char *t = llama_vocab_get_text(vocab, i);
+    if (t) (*texts)[(size_t)i] = t;
+  }
+  ParsePinyinChunks(nv, base, nullptr);
+  return true;
 }
 
 bool Beam::ApplyLex(const std::vector<LexEntry> &entries) {

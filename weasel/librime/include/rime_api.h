@@ -582,6 +582,19 @@ RIME_API Bool RimeGetCandidateSentenceInfo(RimeSessionId session_id, int index,
                                            char* lead_buf, size_t lead_buf_size,
                                            double* weight, int* words,
                                            int* lead_end);
+//! Beam dict-lex validate/generate (2026-12-07; Setup GUI calls this on
+//! save with sentence mode): cache-key match = fresh; else derive + write
+//! beam_lex.bin (runtime first-key path unchanged, feeds via LoadCache).
+//! Returns 0=generated(apply-judge) 1=keep-judge 2=cache-fresh neg=failed;
+//! status_buf always filled with UTF-8 text (may be NULL).
+//! NOTE: keep this block pure ASCII -- rime_api.h is consumed by plugin
+//! projects compiled WITHOUT /utf-8 (GBK codepage misreads UTF-8 Chinese
+//! comment tail bytes and swallows the newline).
+RIME_API int RimeLlmLexEnsure(const char* dict_name, const char* schema_id,
+                              const char* user_dir, const char* shared_dir,
+                              const char* model_path, char* status_buf,
+                              size_t buf_len);
+
 
 //! 执行挂起的前缀确认（2026-11-27 方案 a，用户定案）：server 收到"续打键"
 //! （小写字母）但尚未交给 rime 时调用——此刻 input 仍是上一键的原样，满足
