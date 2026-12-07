@@ -96,9 +96,9 @@ struct Params {
                        // ce_budget/max_candidates 仅兼容读取，不再映射语义）
   bool has_ce_cands = false;
   // 组句束宽（2026-12-07 sent_beam 配置项，仅整句模式消费；直通后整句唯一
-  // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 8。GUI 参数行
-  // 随模式切换（字词显示 ce_cands、整句显示本项）。
-  int sent_beam = 8;
+  // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 6（同日用户
+  // 定案默认 6）。GUI 参数行随模式切换（字词显示 ce_cands、整句显示本项）。
+  int sent_beam = 6;
   bool has_sent_beam = false;
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
@@ -341,11 +341,11 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
   // 计算候选数默认随模式（2026-12-05 用户定案）：整句 6 / 字词 10——
   // 仅方案**缺键**时按模式回填；显式配置照用（内部硬上限 16，保存时钳）。
   if (!g_p.has_ce_cands && g_p.sentence_mode) g_p.ce_cands = 6;
-  // 组句束宽（2026-12-07 sent_beam）：方案缺键回落 env（A/B 旋钮）→ 8。
+  // 组句束宽（2026-12-07 sent_beam）：方案缺键回落 env（A/B 旋钮）→ 6。
   if (!g_p.has_sent_beam) {
     const char* e = getenv("RIME_LLM_SENT_BEAM");
-    int v = (e && *e) ? atoi(e) : 8;
-    g_p.sent_beam = (v >= 4 && v <= 8) ? v : 8;
+    int v = (e && *e) ? atoi(e) : 6;
+    g_p.sent_beam = (v >= 4 && v <= 8) ? v : 6;
   }
   return true;
 }
@@ -1446,7 +1446,7 @@ static const wchar_t* const TIP_MAX_CAND =
     L"· 字词 = 评分候选数 ce_cands（整句 6 / 字词 10，硬上限 16）：\n"
     L"  层 1 词频序前 N 个候选算完整 CE1-4（+ 尾长项），\n"
     L"  CE 免费候选也进窗；调大更准但更慢。\n"
-    L"· 整句 = 组句束宽 sent_beam（4-8，默认 8）：LLM beam 组句的\n"
+    L"· 整句 = 组句束宽 sent_beam（4-8，默认 6）：LLM beam 组句的\n"
     L"  每码位保留状态数——直通后整句唯一 LLM 成本，\n"
     L"  wx1000 实测 beam8 为准确率峰值（9/10 回退）。";
 static const wchar_t* const TIP_CORES =

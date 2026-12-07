@@ -527,8 +527,9 @@ static int g_n_seq_max = 64;       // template seq 0 + worker seqs（2026-12-03:
                                    //   CE1-4 前缀树 ≤ 3×16 行 + seq0）
 static int g_ce_cands = 10;        // 进入 CE 的候选数（层 1 序前 N；2026-12-03
                                    //   由 token 预算改为候选数）
-static int g_sent_beam = 8;        // 组句束宽（2026-12-07 sent_beam 配置项；
-                                   //   仅整句模式消费，钳 [4,8]）
+static int g_sent_beam = 6;        // 组句束宽（2026-12-07 sent_beam 配置项；
+                                   //   仅整句模式消费，钳 [4,8]；默认 6 =
+                                   //   2026-12-07 用户性价比定案）
 
 // ==== 参数来源（2026-09-30 用户定案：两版统一回归 Rime 原生做法）====
 // **只读方案 schema.yaml 的 llm_rerank: 配置节**（部署期快照 Apply/Initialize）。
@@ -557,7 +558,7 @@ struct LlmParamSet {
   // 2026-12-03：CE 口径改为「层 1 序前 N 个候选算完整 CE1-4」。
   bool has_ce_cands = false;     int ce_cands = 10;
   // 2026-12-07：组句束宽 sent_beam（仅整句模式消费，直通后唯一 LLM 成本）。
-  bool has_sent_beam = false;    int sent_beam = 8;
+  bool has_sent_beam = false;    int sent_beam = 6;
   bool has_cpu_cores = false;    int cpu_cores = 4;
   bool has_debug_fusion = false; bool debug_fusion = false;
   bool has_model_path = false;   std::string model_path;
@@ -623,15 +624,16 @@ static void llm_apply_params() {
   if (g_ce_cands < 1) g_ce_cands = 1;
   if (g_ce_cands > 16) g_ce_cands = 16;
   // 组句束宽（2026-12-07 sent_beam 配置项，用户定案 4-8）：方案缺键回落
-  // env RIME_LLM_SENT_BEAM（A/B 旋钮，合法域 1-32）→ 8。raw 钳 [1,32] 在
-  // Beam::SetBeam；config 层在此钳 [4,8]。消费在 Beam::SetBeam（Init 调用
-  // 点后），增量缓存键 cache.beam 使变宽自动冷跑。
+  // env RIME_LLM_SENT_BEAM（A/B 旋钮，合法域 1-32）→ 6（同日用户定案
+  // 默认 6）。raw 钳 [1,32] 在 Beam::SetBeam；config 层在此钳 [4,8]。
+  // 消费在 Beam::SetBeam（Init 调用点后），增量缓存键 cache.beam 使变宽
+  // 自动冷跑。
   g_sent_beam = s.has_sent_beam ? s.sent_beam
               : [] {
                 const char *e = getenv("RIME_LLM_SENT_BEAM");
-                if (!e || !*e) return 8;
+                if (!e || !*e) return 6;
                 int v = atoi(e);
-                return (v >= 1 && v <= 32) ? v : 8;
+                return (v >= 1 && v <= 32) ? v : 6;
               }();
   if (g_sent_beam < 4) g_sent_beam = 4;
   if (g_sent_beam > 8) g_sent_beam = 8;
