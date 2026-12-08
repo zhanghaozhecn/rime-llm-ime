@@ -63,7 +63,23 @@ set(rime_gears_deps
 # llama.cpp for LLM candidate rerank (llm_filter)
 # build-mt: MT static build (D:/llama.cpp-mirror/build-mt), matches librime MT runtime
 set(LLAMA_ROOT "D:/llama.cpp-mirror" CACHE PATH "llama.cpp mirror root")
-if(EXISTS "${LLAMA_ROOT}/build-mt/src/Release/llama.lib")
+option(RIME_LLM_LLAMA_CUDA "Link the CUDA (GGML_CUDA=ON) llama.cpp build" OFF)
+if(RIME_LLM_LLAMA_CUDA AND EXISTS "${LLAMA_ROOT}/build-mt-cuda/src/llama.lib")
+  include_directories(${LLAMA_ROOT}/include ${LLAMA_ROOT}/ggml/include
+                      ${LLAMA_ROOT}/common)
+  set(CUDA_LIB_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/lib/x64")
+  set(rime_gears_deps ${rime_gears_deps}
+    "${LLAMA_ROOT}/build-mt-cuda/src/llama.lib"
+    "${LLAMA_ROOT}/build-mt-cuda/ggml/src/ggml.lib"
+    "${LLAMA_ROOT}/build-mt-cuda/ggml/src/ggml-base.lib"
+    "${LLAMA_ROOT}/build-mt-cuda/ggml/src/ggml-cpu.lib"
+    "${LLAMA_ROOT}/build-mt-cuda/ggml/src/ggml-cuda/ggml-cuda.lib"
+    "${CUDA_LIB_DIR}/cublas.lib"
+    "${CUDA_LIB_DIR}/cublasLt.lib"
+    "${CUDA_LIB_DIR}/cudart.lib"
+    "${CUDA_LIB_DIR}/cuda.lib")
+  message(STATUS "llama.cpp CUDA (MT static) linked for llm_filter [GPU eval build]")
+elseif(EXISTS "${LLAMA_ROOT}/build-mt/src/Release/llama.lib")
   include_directories(${LLAMA_ROOT}/include ${LLAMA_ROOT}/ggml/include
                       ${LLAMA_ROOT}/common)
   set(rime_gears_deps ${rime_gears_deps}

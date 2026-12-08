@@ -400,9 +400,120 @@ bool split_word_code(const DictData &d, CharMemo *memo,
   return false;
 }
 
+// 2026-12-07 先验查表：单字 token → C（字+读音），多字 token → W（词+码）。
+// 词级优先由键的构造保证——多字 token 只查 W（词表未收录 = 0，不叠字级，
+// 避免 补给 jǐ / 增长 zhǎng / 校对 jiào 被字级低频先验误伤）。
+float PriorForEntry(const PriorTable &pt, const std::string &text,
+                    const std::vector<std::string> &syls) {
+  if (!pt.loaded || text.empty()) return 0.0f;
+  if (text.size() == 3 && ((unsigned char)text[0] & 0xE0) == 0xE0) {
+    if (syls.size() != 1) return 0.0f;
+    auto it = pt.chars.find(text + "\t" + syls[0]);
+    return it == pt.chars.end() ? 0.0f : it->second;
+  }
+  if (text.size() > 3) {
+    std::string code;
+    for (const auto &s : syls) {
+      if (!code.empty()) code.push_back(' ');
+      code += s;
+    }
+    float p = 0.0f;
+    auto it = pt.words.find(text + "\t" + code);
+    if (it != pt.words.end()) p += it->second;
+    auto bit = pt.boosts.find(text);  // 规范形正先验（B 行，按词面）
+    if (bit != pt.boosts.end()) p += bit->second;
+    return p;
+  }
+  return 0.0f;
+}
+
 }  // namespace
 
-bool Derive(const std::string &dict_path,
+// ── 先验表（2026-12-07，sentence_bias.tsv）──
+// C\t字\t读音\tlogP；W\t词\t码\tlogP；N\t文本\t惩罚（负值，已停发）；
+// R\t非规范形\t规范形（2026-12-08 词形转换，等长替换——不等长跳过）。
+bool LoadPriorTable(const std::string &path, PriorTable *out) {
+  if (!out) return false;
+  *out = PriorTable();
+  std::string data;
+  if (!read_file(path, &data)) return false;
+  size_t pos = 0;
+  if (data.compare(0, 3, "\xEF\xBB\xBF") == 0) pos = 3;
+  while (pos < data.size()) {
+    size_t eol = data.find('\n', pos);
+    if (eol == std::string::npos) eol = data.size();
+    std::string line = data.substr(pos, eol - pos);
+    pos = eol + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    std::string f[4];
+    int nf = 0;
+    size_t s2 = 0;
+    while (nf < 4) {
+      size_t tb = line.find('\t', s2);
+      if (tb == std::string::npos) {
+        f[nf++] = line.substr(s2);
+        break;
+      }
+      f[nf++] = line.substr(s2, tb - s2);
+      s2 = tb + 1;
+    }
+    if (nf < 3 || f[0].empty()) continue;
+    if (f[0] == "C" && nf >= 4)
+      out->chars[f[1] + "\t" + f[2]] = (float)atof(f[3].c_str());
+    else if (f[0] == "W" && nf >= 4)
+      out->words[f[1] + "\t" + f[2]] = (float)atof(f[3].c_str());
+    else if (f[0] == "B" && nf >= 3)
+      out->boosts[f[1]] = (float)atof(f[2].c_str());
+    else if (f[0] == "N")
+      out->ngrams.emplace_back(f[1], (float)atof(f[2].c_str()));
+    else if (f[0] == "R" && nf >= 3 && !f[1].empty() && !f[2].empty() &&
+             f[1].size() == f[2].size())  // 等长（UTF-8 字节）替换
+      out->rewrites.emplace_back(f[1], f[2]);
+  }
+  out->loaded = true;
+  return true;
+}
+
+// ── 异形词/词形转换表（2026-12-08，sentence_rewrites.tsv，用户可编辑）──
+// 每行 `非规范形<TAB>规范形`（兼容生成件三列 `R\t非\t规`），# 注释；等长
+// （UTF-8 字节）替换，不等长/空行跳过。与 beam_lex 缓存无关（R 不影响
+// lex 条目），编辑后重启 server / F4 往返重载即可。
+bool LoadRewriteTable(const std::string &path,
+                      std::vector<std::pair<std::string, std::string>> *out) {
+  if (!out) return false;
+  out->clear();
+  std::string data;
+  if (!read_file(path, &data)) return false;
+  size_t pos = 0;
+  if (data.compare(0, 3, "\xEF\xBB\xBF") == 0) pos = 3;
+  while (pos < data.size()) {
+    size_t eol = data.find('\n', pos);
+    if (eol == std::string::npos) eol = data.size();
+    std::string line = data.substr(pos, eol - pos);
+    pos = eol + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    size_t tb = line.find('\t');
+    if (tb == std::string::npos || tb == 0 || tb + 1 >= line.size()) continue;
+    std::string from = line.substr(0, tb);
+    std::string to = line.substr(tb + 1);
+    if (from == "R") {  // 兼容生成件三列 R 行
+      size_t t2 = to.find('\t');
+      if (t2 != std::string::npos) {
+        from = to.substr(0, t2);
+        to = to.substr(t2 + 1);
+      }
+    }
+    if (from.empty() || to.empty() || from == to) continue;
+    if (from.size() != to.size()) continue;  // 等长（UTF-8 字节）替换
+    out->emplace_back(std::move(from), std::move(to));
+  }
+  return true;
+}
+
+bool Derive(const std::string &dict_path, const std::string &prior_path,
+            const PriorTable &prior,
             const std::vector<std::string> &tok_text,
             const std::vector<std::vector<std::vector<std::string>>> &base,
             LexResult *out) {
@@ -411,6 +522,10 @@ bool Derive(const std::string &dict_path,
   out->dict_path = dict_path;
   out->n_vocab = (unsigned int)tok_text.size();
   if (!stat_file(dict_path, &out->dict_mtime, &out->dict_size)) return false;
+  // 先验表签名（缓存键）：文件不存在 → 0/0（后来出现会改变签名）。
+  out->prior_path = prior_path;
+  if (!prior_path.empty())
+    stat_file(prior_path, &out->prior_mtime, &out->prior_size);
   const auto t0 = std::chrono::steady_clock::now();
 
   DictData d;
@@ -586,7 +701,12 @@ bool Derive(const std::string &dict_path,
     if (from_word) out->word_hits++;
     for (auto &seq : readings) {
       for (const auto &syl : seq) derived_syls.insert(syl);
-      out->entries.push_back({tid, std::move(seq)});
+      rime_llm_beam::LexEntry ent;
+      ent.tid = tid;
+      ent.prior = PriorForEntry(prior, t, seq);
+      if (ent.prior != 0.0f) out->prior_hits++;
+      ent.syls = std::move(seq);
+      out->entries.push_back(std::move(ent));
     }
   }
   // 推导音节相对编译期音节基集的未知占比：≈0 = 同体系（luna 类，保持
@@ -606,10 +726,10 @@ bool Derive(const std::string &dict_path,
 
 namespace {
 
-// v3 = import_tables 分卷（2026-12-05）：缓存头追加分卷路径/mtime/size，
-// 推导源含卷内容——旧 v2 缓存 magic 失配自动全量重推导。
+// v4 = 整句先验（2026-12-07）：条目附 prior + 头附先验表路径/mtime/size。
+// 旧 v3 缓存 magic 失配自动重推导。
 constexpr char kCacheMagic[12] = {'R', 'L', 'L', 'M', 'B', 'L',
-                                  'E', 'X', 'v', '3', '\0', '\0'};
+                                  'E', 'X', 'v', '4', '\0', '\0'};
 
 bool wr(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n; }
 bool rd(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n; }
@@ -651,6 +771,9 @@ bool SaveCache(const std::string &cache_path, const LexResult &res) {
             wr_num<uint64_t>(f, res.dict_mtime) &&
             wr_num<uint64_t>(f, res.dict_size) &&
             wr_str(f, res.dict_path) &&
+            wr_str(f, res.prior_path) &&
+            wr_num<uint64_t>(f, res.prior_mtime) &&
+            wr_num<uint64_t>(f, res.prior_size) &&
             wr_num<uint32_t>(f, (uint32_t)res.vols.size());
   for (const auto &v : res.vols) {
     if (!ok) break;
@@ -663,6 +786,7 @@ bool SaveCache(const std::string &cache_path, const LexResult &res) {
          wr_num<uint8_t>(f, (uint8_t)e.syls.size());
     for (const auto &syl : e.syls)
       ok = ok && wr_str(f, syl);
+    if (ok) ok = wr_num<float>(f, e.prior);
   }
   fclose(f);
   if (!ok) remove(cache_path.c_str());
@@ -670,7 +794,8 @@ bool SaveCache(const std::string &cache_path, const LexResult &res) {
 }
 
 bool LoadCache(const std::string &cache_path,
-               const std::string &dict_path_expect, unsigned n_vocab_expect,
+               const std::string &dict_path_expect,
+               const std::string &prior_path_expect, unsigned n_vocab_expect,
                LexResult *out) {
   if (!out) return false;
   FILE *f = fopen(cache_path.c_str(), "rb");
@@ -686,6 +811,8 @@ bool LoadCache(const std::string &cache_path,
   double seconds = 0.0, toned_frac = 0.0, unknown_frac = 0.0;
   uint64_t mtime = 0, size = 0;
   std::string dict_path;
+  std::string prior_path;
+  uint64_t prior_mtime = 0, prior_size = 0;
   LexResult r;
   if (!rd(f, magic, sizeof(magic)) ||
       memcmp(magic, kCacheMagic, sizeof(magic)) != 0 ||
@@ -698,7 +825,9 @@ bool LoadCache(const std::string &cache_path,
       !rd_num<uint8_t>(f, &pad2) || !rd_num<double>(f, &seconds) ||
       !rd_num<double>(f, &toned_frac) || !rd_num<double>(f, &unknown_frac) ||
       !rd_num<uint64_t>(f, &mtime) || !rd_num<uint64_t>(f, &size) ||
-      !rd_str(f, &dict_path))
+      !rd_str(f, &dict_path) || !rd_str(f, &prior_path) ||
+      !rd_num<uint64_t>(f, &prior_mtime) ||
+      !rd_num<uint64_t>(f, &prior_size))
     return fail();
   uint32_t n_vols = 0;
   if (!rd_num<uint32_t>(f, &n_vols)) return fail();
@@ -724,10 +853,14 @@ bool LoadCache(const std::string &cache_path,
   r.dict_mtime = mtime;
   r.dict_size = size;
   r.dict_path = dict_path;
+  r.prior_path = prior_path;
+  r.prior_mtime = prior_mtime;
+  r.prior_size = prior_size;
   r.entries.reserve(n_entries);
   for (uint32_t i = 0; i < n_entries; i++) {
     int32_t tid = 0;
     uint8_t ns = 0;
+    float prior = 0.0f;
     if (!rd_num<int32_t>(f, &tid) || !rd_num<uint8_t>(f, &ns))
       return fail();
     rime_llm_beam::LexEntry e;
@@ -735,16 +868,30 @@ bool LoadCache(const std::string &cache_path,
     e.syls.resize(ns);
     for (uint8_t k = 0; k < ns; k++)
       if (!rd_str(f, &e.syls[k])) return fail();
+    if (!rd_num<float>(f, &prior)) return fail();
+    e.prior = prior;
+    if (prior != 0.0f) r.prior_hits++;
     r.entries.push_back(std::move(e));
   }
   fclose(f);
-  // 缓存键：词典路径一致 + 该文件 mtime/size 未变 + 词表尺寸一致，任一
-  // 失配 = 重推导。
+  // 缓存键：词典路径一致 + 该文件 mtime/size 未变 + 词表尺寸一致 + 先验表
+  // 路径/mtime/size 一致，任一失配 = 重推导。
   if (r.dict_path != dict_path_expect || r.n_vocab != n_vocab_expect)
     return false;
   unsigned long long cur_mtime = 0, cur_size = 0;
   if (!stat_file(r.dict_path, &cur_mtime, &cur_size)) return false;
   if (cur_mtime != r.dict_mtime || cur_size != r.dict_size) return false;
+  if (r.prior_path != prior_path_expect) return false;
+  if (!prior_path_expect.empty()) {
+    unsigned long long pm = 0, ps = 0;
+    if (!stat_file(prior_path_expect, &pm, &ps)) {
+      if (r.prior_mtime != 0 || r.prior_size != 0) return false;
+    } else if (pm != r.prior_mtime || ps != r.prior_size) {
+      return false;
+    }
+  } else if (r.prior_mtime != 0 || r.prior_size != 0) {
+    return false;
+  }
   // 分卷同样校验 mtime/size（任一卷变更 = 重推导）
   for (const auto &v : r.vols) {
     unsigned long long vm = 0, vs = 0;

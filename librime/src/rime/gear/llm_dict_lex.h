@@ -20,11 +20,40 @@
 #define RIME_GEAR_LLM_DICT_LEX_H_
 
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "llm_beam.h"
 
 namespace rime_llm_dict_lex {
+
+// ── 整句读音/规范形先验表（2026-12-07）──
+// sentence_bias.tsv：C 字 读音 logP / W 词 码 logP / N 文本 惩罚。
+// 单字 token 查 chars（键 = 字 + "\t" + 音节）；多字 token 查 words
+//（键 = 词 + "\t" + 空格连接码）；N 行进 beam 的文本后缀惩罚。
+struct PriorTable {
+  std::unordered_map<std::string, float> chars;
+  std::unordered_map<std::string, float> words;
+  // 规范形正先验（2026-12-07，B 行）：键 = 词面，正值。
+  std::unordered_map<std::string, float> boosts;
+  // 非规范形 n-gram 惩罚（2026-12-07，N 行）：已被 R 行词形转换取代
+  // （2026-12-08 用户定案），生成端不再发 N 行；机制保留供 A/B。
+  std::vector<std::pair<std::string, float>> ngrams;
+  // 非规范形词形转换（2026-12-08，R 行）：非规范形 → 规范形，等长替换。
+  // 与输入编码无关（各方案同一份）；beam 终态文本改写，不动搜索。
+  std::vector<std::pair<std::string, std::string>> rewrites;
+  bool loaded = false;
+};
+
+// 读先验表；文件缺失/为空 = 打开失败（调用方按空表处理，行为不变）。
+bool LoadPriorTable(const std::string &path, PriorTable *out);
+
+// 读异形词/词形转换表（2026-12-08 拆分为用户可编辑件 sentence_rewrites.tsv）：
+// 每行 `非规范形<TAB>规范形`（兼容生成件三列 `R 行`），# 注释；等长（UTF-8
+// 字节）替换，不等长/空行跳过。文件缺失 = false（调用方按空表处理）。
+bool LoadRewriteTable(const std::string &path,
+                      std::vector<std::pair<std::string, std::string>> *out);
 
 // 推导结果：token 读音条目（tid 升序）+ 统计。
 struct LexResult {
@@ -33,6 +62,7 @@ struct LexResult {
   int cjk_tokens = 0;         // CJK token 总数
   int word_hits = 0;          // 词级读音命中的 token 数
   int base_filtered = 0;      // 拼音投影过滤保留的组合数（诊断）
+  int prior_hits = 0;         // 附上先验的条目数（诊断）
   double seconds = 0.0;       // 推导耗时
   bool alpha_codes = false;   // 词典码形以字母段为主（连写兼容；luna/terra/形码均真）
   double toned_frac = 0.0;    // 带调数字尾码占比（terra ≈1；luna/形码 ≈0）
@@ -49,18 +79,26 @@ struct LexResult {
     unsigned long long size = 0;
   };
   std::vector<VolRef> vols;
+  // 先验表（2026-12-07）：缓存键一部分——mtime/size 变更 = 重推导。
+  std::string prior_path;
+  unsigned long long prior_mtime = 0;
+  unsigned long long prior_size = 0;
 };
 
 // 推导：dict 文件 + token 表面 + 编译期基准读音（投影过滤基准）→ 结果。
-bool Derive(const std::string &dict_path,
+// prior_path 为空或表未加载 = 不附先验（prior 全 0，行为与旧版一致）；
+// 路径仍记入缓存键（文件后来出现 = mtime 变化 → 重推导）。
+bool Derive(const std::string &dict_path, const std::string &prior_path,
+            const PriorTable &prior,
             const std::vector<std::string> &tok_text,
             const std::vector<std::vector<std::vector<std::string>>> &base,
             LexResult *out);
 
 // 缓存（llm_rerank/<方案>/beam_lex.bin）。Load 校验头（dict 路径一致 +
-// mtime + size + n_vocab 一致），失配返回 false。
+// mtime + size + n_vocab 一致 + 先验表 mtime/size 一致），失配返回 false。
 bool LoadCache(const std::string &cache_path,
-               const std::string &dict_path_expect, unsigned n_vocab_expect,
+               const std::string &dict_path_expect,
+               const std::string &prior_path_expect, unsigned n_vocab_expect,
                LexResult *out);
 bool SaveCache(const std::string &cache_path, const LexResult &res);
 

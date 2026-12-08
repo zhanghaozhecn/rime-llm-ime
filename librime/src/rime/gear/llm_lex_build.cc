@@ -98,12 +98,19 @@ int EnsureForSchema(const char *dict_name, const char *schema_id,
   }
 
   // 5. 缓存 → 推导 → 判据（与 apply_dict_lex 逐式一致）。
+  // 先验表（2026-12-07）：同一方案目录下的 sentence_bias.tsv；缺失 = 空表
+  //（缓存按无先验键，运行期文件出现后自动重推导）。
+  const std::string prior_path = dir + "\\sentence_bias.tsv";
+  rime_llm_dict_lex::PriorTable prior;
+  rime_llm_dict_lex::LoadPriorTable(prior_path, &prior);
   rime_llm_dict_lex::LexResult res;
-  bool ok = rime_llm_dict_lex::LoadCache(cpath, dict_path, nv, &res);
+  bool ok = rime_llm_dict_lex::LoadCache(cpath, dict_path, prior_path, nv,
+                                         &res);
   bool fresh = ok;
   if (!ok) {
     auto t0 = std::chrono::steady_clock::now();
-    ok = rime_llm_dict_lex::Derive(dict_path, texts, base, &res);
+    ok = rime_llm_dict_lex::Derive(dict_path, prior_path, prior, texts, base,
+                                   &res);
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0)
                     .count();

@@ -63,6 +63,9 @@ constexpr int kSeqBase = 64;
 struct TrieNode {
   std::unordered_map<std::string, int> child;
   std::vector<uint32_t> tids;
+  // 2026-12-07：与 tids 平行的读音/规范形先验（log P，≤0）。同一终端
+  // 可经不同音节路径到达（多音词），先验随路径而不同。
+  std::vector<float> priors;
 };
 
 struct SEdge {
@@ -146,6 +149,50 @@ std::string state_key(int pos, const std::vector<uint32_t> &tseq) {
 
 bool is_space(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+// 2026-12-07 整句非规范形惩罚：假设文本以禁用 n-gram 结尾即扣（负值）。
+// 用于 像征/为甚/部份 这类可能由多个 token 组合出来的非规范形——token
+// 级先验覆盖不到，只能看文本后缀。
+float ngram_penalty(const std::vector<std::pair<std::string, float>> &g,
+                    const std::string &text) {
+  float p = 0.0f;
+  for (const auto &kv : g) {
+    const size_t n = kv.first.size();
+    if (n && text.size() >= n &&
+        text.compare(text.size() - n, n, kv.first) == 0)
+      p += kv.second;
+  }
+  return p;
+}
+
+// 2026-12-08 非规范形词形转换：beam 终态文本改写（左→右扫描，长模式优先
+// ——「甚么」是「为甚么」的子串）。只处理等长词对（装载侧已保证），字节
+// 位置不动：Sentence.words 的字节 span 与 prefix_end 偏移保持有效。
+// 与 ngram_penalty（搜索期扣分）不同，改写不触碰 beam 搜索与 token 序列
+// ——LM 概率质量不丢（惩罚式曾致 想像→想向 同音墙副作用）。
+std::string rewrite_text(
+    const std::vector<std::pair<std::string, std::string>> &rw,
+    const std::string &text, int *hits) {
+  if (rw.empty() || text.empty()) return text;
+  std::string out;
+  out.reserve(text.size());
+  size_t i = 0;
+  while (i < text.size()) {
+    bool hit = false;
+    for (const auto &kv : rw) {
+      const size_t n = kv.first.size();
+      if (n && i + n <= text.size() && text.compare(i, n, kv.first) == 0) {
+        out += kv.second;
+        i += n;
+        if (hits) ++*hits;
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) out += text[i++];
+  }
+  return out;
 }
 
 bool is_cjk_cp(uint32_t cp) { return cp >= 0x4E00 && cp <= 0x9FA5; }
@@ -297,18 +344,29 @@ struct Beam::Impl {
   std::vector<char> seq_inuse;
   int max_seq = 1;
   BeamCache cache;
+  // 2026-12-07 整句非规范形惩罚：文本 n-gram 后缀命中即扣（负值；空 = 关）。
+  // 由 filter 从 sentence_bias.tsv 的 N 行装入（Beam::SetNgrams）。
+  // 2026-12-08 起被词形转换取代（生成端不再发 N 行）；机制保留供 A/B。
+  std::vector<std::pair<std::string, float>> ngrams;
+  // 2026-12-08 非规范形词形转换（R 行）：终态文本改写（非规范形→规范形）。
+  // 由 filter 从 sentence_bias.tsv 装入（Beam::SetRewrites）；装载时按
+  // 模式字节长度降序排（「甚么」⊂「为甚么」须先试长模式）。
+  std::vector<std::pair<std::string, std::string>> rewrites;
 
   llama_memory_t mem() { return llama_get_memory(ctx); }
 
-  // 由 (tid, 音节序列) 条目重建 trie / syls / max_syl（Init 与 ApplyLex
-  // 共用；2026-12-04 词典读音表换表）。不动 base_readings / tok_*。
+  // 由 (tid, 音节序列[, 先验]) 条目重建 trie / syls / max_syl（Init 与
+  // ApplyLex 共用；2026-12-04 词典读音表换表；2026-12-07 先验）。不动
+  // base_readings / tok_*。
   void BuildTrie(
-      const std::vector<std::pair<int, std::vector<std::string>>> &entries) {
+      const std::vector<std::pair<int, std::vector<std::string>>> &entries,
+      const std::vector<float> *priors = nullptr) {
     trie.clear();
     trie.push_back(TrieNode{});
     syls.clear();
     max_syl = 1;
-    for (const auto &ent : entries) {
+    for (size_t ei = 0; ei < entries.size(); ei++) {
+      const auto &ent = entries[ei];
       int node = 0;
       for (const auto &syl : ent.second) {
         syls.insert(syl);
@@ -324,6 +382,8 @@ struct Beam::Impl {
         }
       }
       trie[(size_t)node].tids.push_back((uint32_t)ent.first);
+      trie[(size_t)node].priors.push_back(
+          priors && ei < priors->size() ? (*priors)[ei] : 0.0f);
     }
   }
 
@@ -650,14 +710,17 @@ bool Beam::ApplyLex(const std::vector<LexEntry> &entries) {
   // ① 锁外重建 trie（纯 CPU；推导表几万~几十万条，几十 ms）。临时
   // Impl 只为复用 BuildTrie，llama 指针全空不触碰。
   std::vector<std::pair<int, std::vector<std::string>>> flat;
+  std::vector<float> priors;
   flat.reserve(entries.size());
+  priors.reserve(entries.size());
   for (const auto &e : entries) {
     if (e.tid < 0 || e.tid >= s.n_vocab || e.syls.empty()) continue;
     flat.emplace_back(e.tid, e.syls);
+    priors.push_back(e.prior);
   }
   if (flat.empty()) return false;
   Impl tmp;
-  tmp.BuildTrie(flat);
+  tmp.BuildTrie(flat, &priors);
   if (tmp.trie.empty() || tmp.trie[0].child.empty()) return false;
   // ② 锁内换表 + 重置增量状态缓存（KV seq 复用 / pos_hyps 快照跨读音
   // 表不可信；prefix seq 在 beam 分区，ResetSeqAlloc 连它一起清）。
@@ -670,6 +733,90 @@ bool Beam::ApplyLex(const std::vector<LexEntry> &entries) {
   beam_log("lex: applied entries=%d trie_nodes=%d syls=%d max_syl=%d",
            (int)flat.size(), (int)s.trie.size(), (int)s.syls.size(), s.max_syl);
   return true;
+}
+
+// 2026-12-08 只改先验、不换表（全拼类方案）：walk 现有 trie，按 (音节路径,
+// tid) 覆盖 priors。trie 结构与 syls 不动、缓存不动——行为变化只来自路径分。
+bool Beam::ApplyPriors(const std::vector<LexEntry> &entries) {
+  if (!impl_ || !ready_.load() || entries.empty()) return false;
+  Impl &s = *impl_;
+  if (!s.ctx_mu) return false;
+  // key = 音节路径（'/' 连接）+ '\x1f' + tid → prior
+  std::unordered_map<std::string, float> tab;
+  tab.reserve(entries.size() * 2);
+  for (const auto &e : entries) {
+    if (e.tid < 0 || e.syls.empty() || e.prior == 0.0f) continue;
+    std::string k;
+    for (const auto &sy : e.syls) {
+      k += sy;
+      k.push_back('/');
+    }
+    k.push_back('\x1f');
+    k += std::to_string(e.tid);
+    tab.emplace(std::move(k), e.prior);
+  }
+  if (tab.empty()) return false;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  // DFS 带路径（每结点独立字符串，避免兄弟结点共享缓冲互相覆盖）。
+  struct W {
+    int node;
+    std::string path;
+  };
+  std::vector<W> stack;
+  stack.push_back({0, std::string()});
+  int hits = 0;
+  while (!stack.empty()) {
+    W w = std::move(stack.back());
+    stack.pop_back();
+    TrieNode &tn = s.trie[(size_t)w.node];
+    if (!tn.tids.empty()) {
+      if (tn.priors.size() < tn.tids.size())
+        tn.priors.resize(tn.tids.size(), 0.0f);
+      for (size_t ti = 0; ti < tn.tids.size(); ti++) {
+        std::string k = w.path;
+        k.push_back('\x1f');
+        k += std::to_string(tn.tids[ti]);
+        auto it = tab.find(k);
+        if (it != tab.end()) {
+          tn.priors[ti] = it->second;
+          hits++;
+        }
+      }
+    }
+    for (const auto &kv : tn.child) {
+      std::string p = w.path;
+      p += kv.first;
+      p.push_back('/');
+      stack.push_back({kv.second, std::move(p)});
+    }
+  }
+  beam_log("lex: priors overlaid hits=%d entries=%d (trie kept)", hits,
+           (int)entries.size());
+  return hits > 0;
+}
+
+void Beam::SetNgrams(const std::vector<std::pair<std::string, float>> &ngrams) {
+  if (!impl_) return;
+  Impl &s = *impl_;
+  if (!s.ctx_mu) return;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  s.ngrams = ngrams;
+  beam_log("bias: ngrams=%d", (int)s.ngrams.size());
+}
+
+void Beam::SetRewrites(
+    const std::vector<std::pair<std::string, std::string>> &rewrites) {
+  if (!impl_) return;
+  Impl &s = *impl_;
+  if (!s.ctx_mu) return;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  s.rewrites = rewrites;
+  // 最长模式优先（前缀包含关系：为甚么 ⊃ 甚么）。
+  std::stable_sort(s.rewrites.begin(), s.rewrites.end(),
+                   [](const auto &a, const auto &b) {
+                     return a.first.size() > b.first.size();
+                   });
+  beam_log("bias: rewrites=%d", (int)s.rewrites.size());
 }
 
 bool Beam::Run(const std::string &code, const std::string &ctx,
@@ -839,8 +986,11 @@ bool Beam::RunLocked(const std::string &code,
       } else {
         visited.emplace(vk, x.pen);
       }
-      for (uint32_t tid : s.trie[(size_t)x.node].tids) {
-        float c = x.pen;
+      const TrieNode &tn = s.trie[(size_t)x.node];
+      for (size_t ti = 0; ti < tn.tids.size(); ti++) {
+        uint32_t tid = tn.tids[ti];
+        // 2026-12-07：读音/规范形先验随音节路径（tids/priors 平行）。
+        float c = x.pen + (ti < tn.priors.size() ? tn.priors[ti] : 0.0f);
         if (s.trad[(size_t)tid]) c -= 4.80f;
         uint64_t key = ((uint64_t)tid << 32) | (uint32_t)x.cur;
         auto it = best.find(key);
@@ -1115,8 +1265,8 @@ bool Beam::RunLocked(const std::string &code,
       h.pending = e.tid;
       h.ntok = prefix_len + 1;
       h.lm = lp;
-      h.chan = e.chan;
-      h.best_path_total = lp + e.chan;
+      h.chan = e.chan + ngram_penalty(s.ngrams, h.text);
+      h.best_path_total = h.lm + h.chan;
       h.src_pos = 0;
       buckets[(size_t)e.end].push_back(std::move(h));
       emit_word(e, 0, (double)(lp + e.chan));
@@ -1585,6 +1735,31 @@ bool Beam::RunLocked(const std::string &code,
           out->prefix_end = top.pend[(size_t)best];
         }
       }
+      // 非规范形词形转换（2026-12-08 R 行）：只改表面文本，token 序列与
+      // 分数不动——pfull/CE 仍对应原始 token 路径（改写制的固有近似）。
+      // 等长替换 → 字节 span 不动，words 文本按原 span 从新文本切片。
+      if (!s.rewrites.empty()) {
+        int hits = 0;
+        for (auto &sent : out->sentences) {
+          std::string nt = rewrite_text(s.rewrites, sent.text, &hits);
+          if (nt == sent.text) continue;
+          size_t off = 0;
+          for (auto &w : sent.words) {
+            const size_t len = w.text.size();
+            if (off + len <= nt.size()) w.text = nt.substr(off, len);
+            off += len;
+          }
+          sent.text = std::move(nt);
+        }
+        if (!out->prefix.empty())
+          out->prefix = rewrite_text(s.rewrites, out->prefix, &hits);
+        for (auto &w : out->words)
+          w.text = rewrite_text(s.rewrites, w.text, &hits);
+        if (hits)
+          beam_log("beam: rewrite hits=%d top='%s'", hits,
+                   out->sentences.empty() ? ""
+                                          : out->sentences[0].text.c_str());
+      }
       out->ok = !out->sentences.empty();
       out->pfull = p_full;  // 调试 GUI B 行（2026-12-04 协议 v9）
       out->ms = std::chrono::duration<double, std::milli>(
@@ -1679,7 +1854,8 @@ bool Beam::RunLocked(const std::string &code,
         h.pending = e.tid;
         h.ntok = active[(size_t)i].ntok + 1;
         h.lm = active[(size_t)i].lm + step_lp;
-        h.chan = active[(size_t)i].chan + e.chan;
+        h.chan = active[(size_t)i].chan + e.chan +
+                 ngram_penalty(s.ngrams, h.text);
         h.best_path_total = h.lm + h.chan;
         h.src_pos = pos;
         // alpha = h.total()（h.lm+h.chan，经父路径累积）——h 下一行即 move，

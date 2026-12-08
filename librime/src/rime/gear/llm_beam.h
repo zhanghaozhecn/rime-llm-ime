@@ -104,6 +104,10 @@ struct Result {
 struct LexEntry {
   int tid = 0;
   std::vector<std::string> syls;  // 音节序列（trie 路径 = 逐音节子节点）
+  // 2026-12-07 整句读音/规范形先验（log P，负值；0 = 无惩罚）。
+  // llm_dict_lex 从 sentence_bias.tsv 查得：单字 token 用字+读音，
+  // 多字 token 用词+码（词级优先）。
+  float prior = 0.0f;
 };
 
 class Beam {
@@ -160,6 +164,26 @@ class Beam {
   // pos_hyps 快照跨读音表不可信）。失败（空表/未就绪）返回 false，现表
   // 保持不变。
   bool ApplyLex(const std::vector<LexEntry> &entries);
+
+  // 2026-12-08 只改先验、不换表（全拼类方案用）：把 entries 的 prior 覆盖到
+  // **现有 trie** 对应 (音节路径, tid) 上，不重建结点、不动 syls/缓存——
+  // 结构零扰动，只有路径分变化。entries 通常来自 llm_dict_lex::Derive（其
+  // 读音与编译期基准一致时 = 纯先验注入）。空表或未就绪返回 false。
+  bool ApplyPriors(const std::vector<LexEntry> &entries);
+
+  // 2026-12-07 整句非规范形惩罚：文本 n-gram 后缀命中即扣（负值）。
+  // 2026-12-08 起被词形转换取代（生成端不再发 N 行）；机制保留供 A/B。
+  // 由 filter 在词典/先验表就绪后调用；空表 = 关闭。
+  void SetNgrams(const std::vector<std::pair<std::string, float>> &ngrams);
+
+  // 2026-12-08 非规范形词形转换（R 行）：beam 终态文本里的非规范形改写为
+  // 规范形（部份→部分、想像→想象…）。只改表面文本、不动 beam 搜索与
+  // token 序列——LM 概率质量不丢（惩罚式会引发同音墙副作用）。词对必须
+  // 等长（UTF-8 字节数，LoadPriorTable 已过滤）：Sentence.words 的字节
+  // span 与 prefix_end 偏移都建立在「改写不动字节位置」上。由 filter 在
+  // 先验表就绪后调用；空表 = 关闭。
+  void SetRewrites(
+      const std::vector<std::pair<std::string, std::string>> &rewrites);
 
  private:
   Beam() = default;

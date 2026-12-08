@@ -18,7 +18,7 @@
 ;               （写组件行 + 方案 llm_rerank 节）决定。
 
 #define MyAppName "小狼毫 LLM 版"
-#define MyAppVer "2026.12.07-5"  ; 同日重打安装包在日期后加 -2…-N 序号（2026-09-11 用户定案，避免同号不同内容）
+#define MyAppVer "2026.12.08-1"  ; 同日重打安装包在日期后加 -2…-N 序号（2026-09-11 用户定案，避免同号不同内容）
 #define MyAppId "{{3F8A2D5C-6B1E-4F9A-8D73-9C2E5B7A1F40}"
 
 [Setup]
@@ -60,7 +60,10 @@ Root: HKLM; Subkey: "Software\WOW6432Node\Rime\Weasel"; ValueType: string; Value
 Source: "source\*"; DestDir: "{app}"; Flags: ignoreversion
 Source: "repair_tsf.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "schema_add.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\bin\data\*"; DestDir: "{app}\data"; Flags: recursesubdirs ignoreversion
+Source: "..\bin\data\*"; DestDir: "{app}\data"; Flags: recursesubdirs ignoreversion; Excludes: "rime_llm\*"
+; 方案无关的 beam 资源（多音词偏置表 / 非规范词表 / 带调 beam 词表）：
+; 仓库源在 data\rime_llm（入 git），随安装包落到 {app}\data\rime_llm。
+Source: "..\data\rime_llm\*"; DestDir: "{app}\data\rime_llm"; Flags: recursesubdirs ignoreversion
 ; 系统位 TSF DLL 部署（改名腾位在 PrepareToInstall 完成）。
 ; 2026-08-31 修：原仅 IsUpgrade 执行、全新路径交给 WeaselSetup /s——但
 ; 从官方版/插件版卸载切换的机器会踩坑（官方卸载器删 TSF 注册键 → 误判

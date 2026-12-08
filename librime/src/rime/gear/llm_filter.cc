@@ -1494,6 +1494,80 @@ static bool llm_file_path(const char *filename, char *path, size_t n) {
   return llm_file_path_ex(filename, path, n, false, llm_schema_dir_name());
 }
 
+// 2026-12-08 廉价探测：词典码形是否带调（抽样 300 行，码列出现 [a-z]+[1-5]）。
+// 用于「带调类方案 → 直接用类别级 beam 词表」的换源判断，避免先推导一遍。
+static bool llm_dict_looks_toned(const std::string &dict_path) {
+  FILE *f = fopen(dict_path.c_str(), "rb");
+  if (!f) return false;
+  char line[1024];
+  int n_code = 0, n_toned = 0;
+  bool body = false;
+  while (fgets(line, sizeof(line), f) && n_code < 300) {
+    std::string s(line);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    if (!body) {
+      if (s == "...") body = true;
+      continue;
+    }
+    if (s.empty() || s[0] == '#') continue;
+    size_t t1 = s.find('\t');
+    if (t1 == std::string::npos) continue;
+    size_t t2 = s.find('\t', t1 + 1);
+    std::string code = s.substr(t1 + 1, (t2 == std::string::npos ? s.size()
+                                                               : t2) - t1 - 1);
+    if (code.empty()) continue;
+    n_code++;
+    // 取第一个音节判断（词码带空格）
+    size_t sp = code.find(' ');
+    std::string syl = code.substr(0, sp);
+    if (syl.size() >= 2) {
+      char last = syl.back();
+      if (last >= '1' && last <= '5') n_toned++;
+    }
+  }
+  fclose(f);
+  return n_code >= 10 && n_toned * 2 >= n_code;  // 过半带调
+}
+
+// 2026-12-08 方案无关的 beam 资源（多音词偏置表 / 非规范词表 / 带调 beam
+// 词表）：三层查找，先命中先用。
+//   1) <user>\llm_rerank\<方案>\<file>   单方案覆盖（旧位置，兼容已部署件）
+//   2) <user>\rime_llm\<file>            用户全局覆盖（日常编辑目标）
+//   3) <shared>\rime_llm\<file>          随包默认（安装目录 data\rime_llm\）
+static bool llm_asset_path(const char *filename, char *path, size_t n) {
+  const RimeApi *api = rime_get_api();
+  if (!api) return false;
+  const char *ud = (api->get_user_data_dir) ? api->get_user_data_dir() : nullptr;
+  const char *sd =
+      (api->get_shared_data_dir) ? api->get_shared_data_dir() : nullptr;
+  const std::string sid = llm_schema_dir_name();
+  char cand[MAX_PATH];
+  if (ud && *ud) {
+    if (!sid.empty()) {
+      snprintf(cand, sizeof(cand), "%s\\llm_rerank\\%s\\%s", ud, sid.c_str(),
+               filename);
+      if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
+        snprintf(path, n, "%s", cand);
+        return true;
+      }
+    }
+    snprintf(cand, sizeof(cand), "%s\\rime_llm\\%s", ud, filename);
+    if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
+      snprintf(path, n, "%s", cand);
+      return true;
+    }
+  }
+  if (sd && *sd) {
+    snprintf(cand, sizeof(cand), "%s\\rime_llm\\%s", sd, filename);
+    if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
+      snprintf(path, n, "%s", cand);
+      return true;
+    }
+  }
+  path[0] = '\0';
+  return false;
+}
+
 // 有状态资产（账本/CE 偏置表）：首用复制快照
 static bool llm_state_file_path(const char *filename, char *path, size_t n) {
   return llm_file_path_ex(filename, path, n, true, llm_schema_dir_name());
@@ -1557,6 +1631,14 @@ static void apply_dict_lex(Engine *engine) {
     log_msg("lex: no translator/dictionary in schema config");
     return;
   }
+  // 实验旋钮（2026-12-07）：**只换 beam 词表源**、不动引擎词典。用于隔离
+  // 「beam 词表读音/覆盖面」与「引擎词典」两个变量（带调方案评测）。
+  // 取值为词典名（user/shared 目录下 <name>.dict.yaml）；不设 = 跟随引擎。
+  if (const char *ld = getenv("RIME_LLM_LEX_DICT"); ld && ld[0]) {
+    dict_name = ld;
+    log_msg("lex: dict source overridden by RIME_LLM_LEX_DICT -> %s",
+            dict_name.c_str());
+  }
   const std::string sig =
       llm_schema_dir_name() + "\x1f" + dict_name;
   {
@@ -1590,6 +1672,45 @@ static void apply_dict_lex(Engine *engine) {
   cpath[0] = '\0';
   llm_file_path("beam_lex.bin", cpath, sizeof(cpath));
 
+  // 整句读音/规范形先验（2026-12-07）：<方案>/sentence_bias.tsv。
+  // A/B：RIME_LLM_SENT_BIAS=0 关（先验与 n-gram 都不启用，缓存按无先验键）。
+  static const bool k_sent_bias = []() {
+    const char *e = getenv("RIME_LLM_SENT_BIAS");
+    return !(e && e[0] == '0');
+  }();
+  char bpath[MAX_PATH];
+  bpath[0] = '\0';
+  llm_asset_path("sentence_bias.tsv", bpath, sizeof(bpath));
+  const std::string prior_path =
+      (k_sent_bias && bpath[0]) ? std::string(bpath) : std::string();
+  rime_llm_dict_lex::PriorTable prior;
+  if (!prior_path.empty() &&
+      !rime_llm_dict_lex::LoadPriorTable(prior_path, &prior)) {
+    log_msg("bias: prior table not found (%s) -> no prior",
+            prior_path.c_str());
+  }
+  // 异形词/词形转换表（2026-12-08 用户定案：与多音词偏置表分离，两表都可
+  // 用户直接编辑）。优先读独立件 sentence_rewrites.tsv（两列：非规范形→
+  // 规范形）；缺失时兼容旧 gen 件里的 R 行（prior.rewrites）。
+  // 与编码无关，keep 分支（luna/rime_ice 类不换表）同样生效——先于
+  // keep/apply 判定设置。N 行 n-gram 惩罚机制保留但生成端已停发。
+  std::vector<std::pair<std::string, std::string>> rewrites;
+  char rpath[MAX_PATH];
+  rpath[0] = '\0';
+  llm_asset_path("sentence_rewrites.tsv", rpath, sizeof(rpath));
+  if (k_sent_bias && rpath[0] &&
+      rime_llm_dict_lex::LoadRewriteTable(rpath, &rewrites)) {
+    // 独立件就绪（可为空表 = 用户清空）
+  } else {
+    rewrites = prior.rewrites;
+  }
+  rime_llm_beam::Beam::Instance().SetRewrites(rewrites);
+  rime_llm_beam::Beam::Instance().SetNgrams(prior.ngrams);
+  if (!rewrites.empty() || !prior.ngrams.empty())
+    log_msg("bias: rewrites=%zu (src=%s) ngrams=%zu", rewrites.size(),
+            rpath[0] && !rewrites.empty() ? "rewrites.tsv" : "bias-R",
+            prior.ngrams.size());
+
   rime_llm_dict_lex::LexResult res;
   // 期望词表尺寸（缓存键之一；换模型自动失效）。
   unsigned nv_expect = 0;
@@ -1597,28 +1718,42 @@ static void apply_dict_lex(Engine *engine) {
     std::lock_guard<std::mutex> lk(g_mutex);
     nv_expect = g_vocab ? (unsigned)llama_vocab_n_tokens(g_vocab) : 0;
   }
+  // 2026-12-08 带调类方案直接用**类别级 beam 词表**（方案无关资源，随包发布）：
+  //   <shared>/rime_llm/design_toned.dict.yaml
+  // 先廉价探测方案词典码形是否带调（抽样判断），命中就换源、省一次推导。
+  if (!getenv("RIME_LLM_LEX_DICT") && llm_dict_looks_toned(dict_path)) {
+    char tpath[MAX_PATH];
+    if (llm_asset_path("design_toned.dict.yaml", tpath, sizeof(tpath)) &&
+        dict_path != tpath) {
+      log_msg("lex: toned scheme -> class beam lex table (%s)", tpath);
+      dict_path = tpath;
+    }
+  }
   bool ok = cpath[0] && nv_expect &&
-            rime_llm_dict_lex::LoadCache(cpath, dict_path, nv_expect, &res);
+            rime_llm_dict_lex::LoadCache(cpath, dict_path, prior_path,
+                                         nv_expect, &res);
   if (!ok) {
     // 推导源快照（短持锁拷贝）；推导与建 trie 都在推理锁外。
     std::vector<std::string> texts;
     std::vector<std::vector<std::vector<std::string>>> base;
     rime_llm_beam::Beam::Instance().SnapshotForLex(&texts, &base);
-    ok = rime_llm_dict_lex::Derive(dict_path, texts, base, &res);
+    ok = rime_llm_dict_lex::Derive(dict_path, prior_path, prior, texts, base,
+                                   &res);
     if (ok && cpath[0]) rime_llm_dict_lex::SaveCache(cpath, res);
   }
   if (!ok) {
     log_msg("lex: derive failed (%s) -> keep builtin lex", dict_path.c_str());
     return;
   }
+  // （带调类换源已在推导前完成，见上方 llm_dict_looks_toned 分支。）
   // 自动换表判据（2026-12-04）：非字母码（异形码）∨ 显著带调（terra 类）
   // ∨ 推导音节大量逸出编译期音节集（形码/方言异体系）→ 换表；否则（luna
   // 类无调全拼）保持编译期表，零扰动。
   const bool need = !res.alpha_codes || res.toned_frac >= 0.01 ||
                     res.unknown_syls_frac >= 0.1;
   if (k_mode < 0 && !need) {
-    // 判据不过（luna 类无调全拼）。若此前换过别方案的词典读音表（F4 切回），
-    // 这里必须还原编译期表——Beam 单例跨方案共存。
+    // 判据不过（luna/rime_ice 类无调全拼）：**不换表**。若此前换过别方案的
+    // 词典读音表（F4 切回），先还原编译期表——Beam 单例跨方案共存。
     std::lock_guard<std::mutex> lk(g_lex_mu);
     if (!g_lex_applied_dict.empty()) {
       if (restore_builtin_lex()) {
@@ -1629,6 +1764,15 @@ static void apply_dict_lex(Engine *engine) {
         log_msg("lex: builtin restore failed (was %s)",
                 g_lex_applied_dict.c_str());
       }
+    }
+    // 2026-12-08 全拼类多音词偏置：**只覆盖先验、不重建表**（结构零扰动，
+    // 只有路径分变化）。无先验行时走原路（零行为变化）。
+    if (res.prior_hits > 0 &&
+        rime_llm_beam::Beam::Instance().ApplyPriors(res.entries)) {
+      log_msg("lex: builtin lex + priors (%s) covered=%d/%d prior=%d "
+              "toned=%.2f unknown_syls=%.2f %.0fms",
+              dict_name.c_str(), res.covered, res.cjk_tokens, res.prior_hits,
+              res.toned_frac, res.unknown_syls_frac, res.seconds * 1000.0);
     } else {
       log_msg("lex: builtin lex kept (%s) covered=%d/%d toned=%.2f "
               "unknown_syls=%.2f %.0fms; RIME_LLM_DICT_LEX=1 to force",
@@ -1643,10 +1787,11 @@ static void apply_dict_lex(Engine *engine) {
       g_lex_applied_dict = dict_name;
     }
     log_msg("lex: applied dict=%s covered=%d/%d word=%d entries=%zu "
-            "alpha=%d toned=%.2f unknown_syls=%.2f %.0fms",
+            "prior=%d ngrams=%zu alpha=%d toned=%.2f unknown_syls=%.2f %.0fms",
             dict_name.c_str(), res.covered, res.cjk_tokens, res.word_hits,
-            res.entries.size(), (int)res.alpha_codes, res.toned_frac,
-            res.unknown_syls_frac, res.seconds * 1000.0);
+            res.entries.size(), res.prior_hits, prior.ngrams.size(),
+            (int)res.alpha_codes, res.toned_frac, res.unknown_syls_frac,
+            res.seconds * 1000.0);
   } else {
     log_msg("lex: apply rejected (%s) -> keep builtin lex", dict_name.c_str());
   }
