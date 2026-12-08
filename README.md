@@ -370,6 +370,8 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
   不丢（扣分制曾致 想像→想向 同音墙）。全拼类/带调全拼类/**方言类**共用
   `sentence_rewrites.tsv`（keep 分支也生效）；**形码**由 GUI 模式选
   「形码整句」（`xingma: true`）→ 不加载改写表，同时词典不做繁→简归一化。
+  插件版 2026-12-08 已同构移植（`LexEntry.prior` + `Beam::ApplyPriors`、
+  `llm.set_rewrites` 终态改写，缓存 v6；资源随插件仓 `data/rime_llm/` 分发）。
 - **带调方案识别**：`llm_dict_looks_toned` 抽样方案词典码形（过半带调）→ 直接
   改用类别级 `design_toned.dict.yaml` 作 beam 词表源（省一次推导）。
 - 开关 `RIME_LLM_SENT_BIAS=0`（先验与改写一起关）；`llm_dict_lex` 缓存 v7
