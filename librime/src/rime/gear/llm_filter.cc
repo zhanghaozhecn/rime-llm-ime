@@ -51,6 +51,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <vector>
 #include <boost/regex.hpp>  // code_pattern：与 speller/auto_select_pattern 同引擎同语义
@@ -1529,6 +1530,51 @@ static bool llm_dict_looks_toned(const std::string &dict_path) {
   return n_code >= 10 && n_toned * 2 >= n_code;  // 过半带调
 }
 
+// 词典码是否「普通话音节形」（2026-12-08）：抽样码列，剥调 1-6 后音节
+// ∈ 编译期基准音节集的比例 ≥90%。带调类别表 design_toned 是普通话词表，
+// 只能给普通话类方案用；粤拼（aa/eo/oe/ng-/-p/-t/-k）等会判 false，
+// 改为从方案词典推导。判据只看码形，不做方案特调。
+static bool llm_dict_codes_look_mandarin(
+    const std::string &dict_path,
+    const std::unordered_set<std::string> &base_syls) {
+  if (base_syls.empty()) return false;
+  FILE *f = fopen(dict_path.c_str(), "rb");
+  if (!f) return false;
+  char line[1024];
+  int n = 0, ok = 0;
+  bool body = false;
+  while (fgets(line, sizeof(line), f) && n < 300) {
+    std::string s(line);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    if (!body) {
+      if (s == "...") body = true;
+      continue;
+    }
+    if (s.empty() || s[0] == '#') continue;
+    size_t t1 = s.find('\t');
+    if (t1 == std::string::npos) continue;
+    size_t t2 = s.find('\t', t1 + 1);
+    std::string code = s.substr(t1 + 1, (t2 == std::string::npos ? s.size()
+                                                               : t2) - t1 - 1);
+    if (code.empty()) continue;
+    size_t i = 0;
+    while (i < code.size() && n < 300) {
+      size_t j = code.find(' ', i);
+      if (j == std::string::npos) j = code.size();
+      std::string syl = code.substr(i, j - i);
+      if (!syl.empty() && syl.back() >= '1' && syl.back() <= '6')
+        syl.pop_back();
+      if (!syl.empty()) {
+        n++;
+        if (base_syls.count(syl)) ok++;
+      }
+      i = j + 1;
+    }
+  }
+  fclose(f);
+  return n >= 10 && ok * 10 >= n * 9;
+}
+
 // 2026-12-08 方案无关的 beam 资源（多音词偏置表 / 非规范词表 / 带调 beam
 // 词表）：三层查找，先命中先用。
 //   1) <user>\llm_rerank\<方案>\<file>   单方案覆盖（旧位置，兼容已部署件）
@@ -1720,13 +1766,28 @@ static void apply_dict_lex(Engine *engine) {
   }
   // 2026-12-08 带调类方案直接用**类别级 beam 词表**（方案无关资源，随包发布）：
   //   <shared>/rime_llm/design_toned.dict.yaml
-  // 先廉价探测方案词典码形是否带调（抽样判断），命中就换源、省一次推导。
+  // 先廉价探测码形是否带调（抽样），再确认音节是普通话形才换源——粤拼等
+  // 带调异体系若套普通话词表会整句不可达，必须走自己的词典推导。
+  std::vector<std::string> lex_texts;
+  std::vector<std::vector<std::vector<std::string>>> lex_base;
+  bool snap_done = false;
   if (!getenv("RIME_LLM_LEX_DICT") && llm_dict_looks_toned(dict_path)) {
-    char tpath[MAX_PATH];
-    if (llm_asset_path("design_toned.dict.yaml", tpath, sizeof(tpath)) &&
-        dict_path != tpath) {
-      log_msg("lex: toned scheme -> class beam lex table (%s)", tpath);
-      dict_path = tpath;
+    rime_llm_beam::Beam::Instance().SnapshotForLex(&lex_texts, &lex_base);
+    snap_done = true;
+    std::unordered_set<std::string> base_syls;
+    for (const auto &reading : lex_base)
+      for (const auto &syls : reading)
+        for (const auto &syl : syls) base_syls.insert(syl);
+    if (llm_dict_codes_look_mandarin(dict_path, base_syls)) {
+      char tpath[MAX_PATH];
+      if (llm_asset_path("design_toned.dict.yaml", tpath, sizeof(tpath)) &&
+          dict_path != tpath) {
+        log_msg("lex: toned scheme -> class beam lex table (%s)", tpath);
+        dict_path = tpath;
+      }
+    } else {
+      log_msg("lex: toned non-Mandarin codes -> derive scheme dict (%s)",
+              dict_path.c_str());
     }
   }
   bool ok = cpath[0] && nv_expect &&
@@ -1734,11 +1795,12 @@ static void apply_dict_lex(Engine *engine) {
                                          nv_expect, &res);
   if (!ok) {
     // 推导源快照（短持锁拷贝）；推导与建 trie 都在推理锁外。
-    std::vector<std::string> texts;
-    std::vector<std::vector<std::vector<std::string>>> base;
-    rime_llm_beam::Beam::Instance().SnapshotForLex(&texts, &base);
-    ok = rime_llm_dict_lex::Derive(dict_path, prior_path, prior, texts, base,
-                                   &res);
+    if (!snap_done) {
+      rime_llm_beam::Beam::Instance().SnapshotForLex(&lex_texts, &lex_base);
+      snap_done = true;
+    }
+    ok = rime_llm_dict_lex::Derive(dict_path, prior_path, prior, lex_texts,
+                                   lex_base, &res);
     if (ok && cpath[0]) rime_llm_dict_lex::SaveCache(cpath, res);
   }
   if (!ok) {
@@ -3705,7 +3767,8 @@ static bool cand_is_completion(const an<Candidate> &c) {
     return false;
   if (c->type() == "completion")
     return true;
-  if (c->type() == "uniquified" || c->type() == "shadow") {
+  if (c->type() == "uniquified" || c->type() == "shadow" ||
+      c->type() == "simplified") {
     // 合并候选里**只要有一条是精确匹配**，这段文本就有精确路径可走
     // （同文本可能来自 userdb 精确 + 词库联想）→ 按精确对待。
     bool any = false, all_comp = true;
@@ -3728,7 +3791,8 @@ static bool cand_is_sentence(const an<Candidate> &c) {
     return false;
   if (c->type() == "sentence")
     return true;
-  if (c->type() == "uniquified" || c->type() == "shadow") {
+  if (c->type() == "uniquified" || c->type() == "shadow" ||
+      c->type() == "simplified") {
     for (auto &g : Candidate::GetGenuineCandidates(c)) {
       if (g && g->type() == "sentence")
         return true;
@@ -3755,7 +3819,8 @@ static const Sentence *cand_sentence(const an<Candidate> &c) {
   if (!c)
     return nullptr;
   an<Sentence> s = As<Sentence>(c);
-  if (!s && (c->type() == "uniquified" || c->type() == "shadow")) {
+  if (!s && (c->type() == "uniquified" || c->type() == "shadow" ||
+             c->type() == "simplified")) {
     for (auto &g : Candidate::GetGenuineCandidates(c)) {
       s = As<Sentence>(g);
       if (s)
@@ -3942,7 +4007,7 @@ static double cand_cred_penalty(const an<Candidate> &c,
     return kPenCompletion;
   std::string type = c->type();
   an<Candidate> g = c;
-  if (type == "uniquified" || type == "shadow") {
+  if (type == "uniquified" || type == "shadow" || type == "simplified") {
     auto gs = Candidate::GetGenuineCandidates(c);
     if (gs.empty() || !gs.front())
       return 0.0;
@@ -7485,7 +7550,7 @@ void LlmRerankTranslation::Collect() {
             const auto &c = candidates_[ci];
             if (c->start() != seg_start_) continue;
             if (c->end() <= seg_start_ || c->end() >= seg_end_) continue;
-            if (c->type() == "sentence" || cand_is_completion(c)) continue;
+            if (cand_is_sentence(c) || cand_is_completion(c)) continue;
             const std::string &t = c->text();
             const size_t tl = utf8_len(t);
             if (tl < 2) continue;

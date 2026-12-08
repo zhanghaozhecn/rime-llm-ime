@@ -1,7 +1,7 @@
 // llm_lex_build.cc — beam 词典读音表校验/生成（2026-12-07，GUI 入口）。
 // 判据与缓存键与 llm_filter.cc 的 apply_dict_lex 逐式一致（keep 判定 =
 // alpha_codes ∧ toned_frac<0.01 ∧ unknown_syls_frac<0.1；缓存键 = dict
-// 路径 + mtime/size + import_tables 卷 + n_vocab）。
+// 路径 + mtime/size + import_tables 卷 + n_vocab + T2S 表指纹）。
 #include <rime/gear/llm_lex_build.h>
 
 #include <windows.h>
