@@ -15,9 +15,10 @@ namespace rime_llm_lex_build {
 // 返回码：0 = 已生成（换表判据命中）；1 = keep 判据（基准词表形态）；
 // 2 = 缓存已最新；负值 = 失败。status 恒非空（UTF-8，供 GUI 显示）。
 // model_path 空时回退 <user_dir>\chime12l-q4km.gguf（生产默认）。
+// xingma（2026-12-08）：形码方案关词典繁→简归一化（与运行期同口径）。
 int EnsureForSchema(const char *dict_name, const char *schema_id,
                     const char *user_dir, const char *shared_dir,
-                    const char *model_path, std::string *status);
+                    const char *model_path, bool xingma, std::string *status);
 
 }  // namespace rime_llm_lex_build
 

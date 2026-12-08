@@ -592,8 +592,8 @@ RIME_API Bool RimeGetCandidateSentenceInfo(RimeSessionId session_id, int index,
 //! comment tail bytes and swallows the newline).
 RIME_API int RimeLlmLexEnsure(const char* dict_name, const char* schema_id,
                               const char* user_dir, const char* shared_dir,
-                              const char* model_path, char* status_buf,
-                              size_t buf_len);
+                              const char* model_path, int xingma,
+                              char* status_buf, size_t buf_len);
 
 
 //! 执行挂起的前缀确认（2026-11-27 方案 a，用户定案）：server 收到"续打键"

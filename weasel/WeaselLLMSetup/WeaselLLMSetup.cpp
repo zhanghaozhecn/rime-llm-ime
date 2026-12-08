@@ -49,10 +49,12 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDC_CORES        1015
 #define IDC_CODE_PAT     1016   // 编码匹配正则（2026-09-30 取代 min/max_code_len）
 #define IDC_BENCH        1017   // 实测线程数（2026-10-01 用户定案：与插件版同位置）
-// 模式（2026-12-03 用户定案：2 个互斥单选）：
-//   0 字词 / 1 整句（LLM beam 出句 + 自信前缀/第二句）
+// 模式（2026-12-03 定案 2 档 → 2026-12-08 用户令摊平为 3 档互斥单选）：
+//   0 字词 / 1 音码整句（全拼/带调/方言）/ 2 形码整句（码由字形派生）
+// 原「形码」复选框（仅整句模式可用）改为第三档单选，与字词同级。
 #define IDC_MODE_WORD    1032
-#define IDC_MODE_SENT    1033
+#define IDC_MODE_SENT    1033   // 音码整句（sentence_mode: true）
+#define IDC_MODE_XM_SENT 1037   // 形码整句（sentence_mode: true + xingma: true）
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 #define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
@@ -77,6 +79,11 @@ struct Params {
   bool sentence_mode = false;      // 整句模式：满覆盖候选进评分窗（2026-11-22 泛化
                                    // 自 two_code_sentence 两码整句满长规则）
   bool has_sentence_mode = false;  // 方案节里出现过新键（旧键兜底只在新键缺席时）
+  // 形码方案（2026-12-08 用户定案）：码由字形派生 → 不做词典繁→简转换、
+                                   // 不套异形词表；方言类/全拼类/带调全拼类不选。
+                                   // GUI 面 = 模式第三档「形码整句」（同日摊平）。
+  bool xingma = false;
+  bool has_xingma = false;
                                    // 模式开启时显示/生效（PM 首选多字词且只覆盖
                                    // 前缀 → 下一键自动选入组合区）
   // N-gram 组句候选（2026-11-23 第②段）：只在整句模式 + 方案输出简体时
@@ -307,6 +314,11 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.sentence_mode = (val == "true");
       g_p.has_sentence_mode = true;
     }
+    // 形码方案（2026-12-08）：关词典繁简转换 + 异形词表（仅整句模式有意义）。
+    else if (key == "xingma") {
+      g_p.xingma = (val == "true");
+      g_p.has_xingma = true;
+    }
     // two_code_sentence 旧键（2026-11-22 改名 sentence_mode）：只在新键缺席时
     // 兜底一次——真机旧方案直升整句模式，保存后自然换新键（硬忽略会让
     // 已启用整句的机器静默退化）
@@ -361,6 +373,8 @@ static std::vector<std::string> build_llm_section() {
   sprintf_s(buf, "  sent_beam: %d", g_p.sent_beam); sec.push_back(buf);
   sprintf_s(buf, "  cpu_cores: %d", g_p.cpu_cores); sec.push_back(buf);
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
+  // 形码方案（2026-12-08 用户定案）：勾选 = 词典不做繁→简转换、不套异形词表。
+  if (g_p.xingma) sec.push_back("  xingma: true");
   // 2026-12-03：统一整句模式（LLM beam）。ngram_group / prefix_confirm /
   // native_sent / prefix_dyn 已退役，不再写出（旧方案残留键运行期忽略）。
   sec.push_back(g_p.debug_fusion ? "  debug_fusion: true" : "  debug_fusion: false");
@@ -1078,7 +1092,7 @@ static std::wstring run_lex_ensure(const std::vector<std::string> &lines,
   if (!h) h = LoadLibraryW(L"rime.dll");
   if (!h) return L"词表校验：rime.dll 加载失败（跳过）";
   typedef int (*EnsureFn)(const char *, const char *, const char *,
-                          const char *, const char *, char *, size_t);
+                          const char *, const char *, int, char *, size_t);
   EnsureFn fn = (EnsureFn)GetProcAddress(h, "RimeLlmLexEnsure");
   if (!fn) {
     FreeLibrary(h);
@@ -1092,8 +1106,8 @@ static std::wstring run_lex_ensure(const std::vector<std::string> &lines,
   char st[512] = "";
   int r = fn(dict_name.c_str(),           // 方案内标识符，UTF-8 直传
              wide_to_utf8(stem).c_str(), wide_to_utf8(udir).c_str(),
-             wide_to_utf8(sdir).c_str(), wide_to_utf8(mp).c_str(), st,
-             sizeof(st));
+             wide_to_utf8(sdir).c_str(), wide_to_utf8(mp).c_str(),
+             g_p.xingma ? 1 : 0, st, sizeof(st));
   FreeLibrary(h);
   std::string note = std::string("词表：") + (st[0] ? st : "完成") +
                      (r < 0 ? "（未阻断保存）" : "");
@@ -1293,9 +1307,10 @@ static void on_schema_remove() {
 // 取消 → 恢复勾选前的值可编辑（params_to_ui 读入路径显式设置框状态，
 // 不依赖本事件——BM_SETCHECK 不发 BN_CLICKED，无联动循环）
 static std::wstring g_pat_before_sent;
-// 模式（2026-12-03）：2 互斥单选；整句锁定编码匹配 .{2,}（同旧勾选语义）。
-static const int kModeIds[2] = {IDC_MODE_WORD, IDC_MODE_SENT};
-static const int kModeCount = 2;
+// 模式（2026-12-03 → 2026-12-08 三互斥单选）：音码整句/形码整句都锁定
+// 编码匹配 .{2,}（同旧勾选语义）；形码整句另置 xingma。
+static const int kModeIds[3] = {IDC_MODE_WORD, IDC_MODE_SENT, IDC_MODE_XM_SENT};
+static const int kModeCount = 3;
 
 static int ui_mode() {
   for (int i = 0; i < kModeCount; ++i)
@@ -1328,12 +1343,15 @@ static void set_max_cand_row(int m) {
 }
 
 // 模式切换：整句模式锁编码匹配（不再需要任何 ngram/万象资产）。
+// g_prev_mode 只用于判「是否跨字词/整句边界」——音码整句 ↔ 形码整句互切
+// 不换参数行槽（2026-12-08 三档摊平；否则会把 beam 值串进 ce 槽）。
+static int g_prev_mode = 0;
 static void on_mode_click() {
   int m = ui_mode();
   HWND pat = GetDlgItem(g_hwnd, IDC_CODE_PAT);
   // 参数行随模式切换（2026-12-07 sent_beam）：框值回存切出模式槽、装入
   // 切入模式槽（空槽回默认），标签同步。
-  {
+  if ((g_prev_mode >= 1) != (m >= 1)) {
     wchar_t cb[64] = {0};
     GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, cb, 64);
     if (m >= 1) {
@@ -1346,6 +1364,7 @@ static void on_mode_click() {
       set_max_cand_row(0);
     }
   }
+  g_prev_mode = m;
   if (m >= 1) {
     if (g_pat_before_sent.empty()) {
       wchar_t buf[512] = {0};
@@ -1399,6 +1418,8 @@ static void ui_to_params() {
   }
   int mode = ui_mode();
   g_p.sentence_mode = (mode >= 1);
+  // 形码整句（模式第三档；2026-12-08 摊平）：sentence_mode + xingma 同写。
+  g_p.xingma = (mode == 2);
   // 整句模式锁定编码匹配（2026-11-22）：模式 ≥1 时恒 '.{2,}'
   if (g_p.sentence_mode) g_p.code_pattern = ".{2,}";
   // 2026-12-03：统一整句模式（LLM beam），ngram/前缀确认键退役。
@@ -1450,7 +1471,9 @@ static void params_to_ui() {
     swprintf_s(buf, L"%d", r.v);
     SetDlgItemTextW(g_hwnd, r.id, buf);
   }
-  set_ui_mode(g_p.sentence_mode ? 1 : 0);
+  // 模式三档（2026-12-08）：字词 / 音码整句 / 形码整句
+  set_ui_mode(!g_p.sentence_mode ? 0 : (g_p.xingma ? 2 : 1));
+  g_prev_mode = ui_mode();
   // 参数行随模式（2026-12-07 sent_beam）：槽同步 + 框/标签按当前模式装入
   g_slot_ce = std::to_wstring(g_p.ce_cands);
   g_slot_beam = std::to_wstring(g_p.sent_beam);
@@ -1603,12 +1626,15 @@ static const wchar_t* const TIP_TCS =
     L"开启后编码匹配固定为 .{2,}（2 码起参与重排，输入框锁定）。\n"
     L"取代 two_code_sentence 两码整句（2026-11-22）。";
 static const wchar_t* const TIP_MODE =
-    L"模式（互斥单选；2026-12-03 定案）：\n"
+    L"模式（三互斥单选；2026-12-03 定案，2026-12-08 摊平为三档）：\n"
     L"· 字词：只对单个词做 LLM 重排（默认）。\n"
-    L"· 整句：LLM beam 直接生成整句 —— 候选 1 = 整句首选；候选 2 = 不全自信\n"
-    L"  时的最长自信前缀（可跨多个词，选中只上屏前缀、剩余码继续组合）；\n"
-    L"  全自信时只显示候选 1（避免两条满句撑宽候选框）。编码匹配固定 .{2,}。\n"
-    L"不再需要 ngram/万象词库资产。";
+    L"· 音码整句：全拼/带调全拼/方言等音码方案。LLM beam 直接生成整句——\n"
+    L"  候选 1 = 整句首选；候选 2 = 不全自信时的最长自信前缀（可跨多个词，\n"
+    L"  选中只上屏前缀、剩余码继续组合）；全自信时只显示候选 1。\n"
+    L"  方案词典做繁→简归一化，套异形词改写表（方言繁体词典同样适用）。\n"
+    L"· 形码整句：五笔/虎码等码由字形派生的方案——形码无繁简归一化、\n"
+    L"  无异形词问题（繁简字形编码不同，如 开 fl / 開 af）。\n"
+    L"整句两档均锁定编码匹配 .{2,}，且不需要 ngram/万象词库资产。";
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后每次重排都往用户文件夹的 llm_rerank\\<方案> 子目录写\n"
     L"rime_llm_debug.txt（逐候选 CE / 词频 / 词长与名次变化；语料/账本/CE 偏置表\n"
@@ -1732,15 +1758,16 @@ static void make_ui() {
     int gy = y; y += ts(26);
     row_input(y, tw(L"编码匹配:", g_font), L"编码匹配:", IDC_CODE_PAT, 240, 0,
               TIP_CODE_PAT, HX);
-    // 模式（2026-12-03 用户定案）：2 个互斥单选按钮 —— 字词 / 整句。
-    // 统一整句模式 = LLM beam 出句（候选 1 = 句、2 = 自信前缀/第二句），
+    // 模式（2026-12-03 定案 2 档 → 2026-12-08 用户令摊平为 3 个互斥单选）：
+    // 字词 / 音码整句 / 形码整句——原「形码」复选框升为第三档，与字词同级。
+    // 整句两档 = LLM beam 出句（候选 1 = 句、2 = 自信前缀/第二句），
     // 不再有 ngram 组句/前缀自动确认两档。
     {
-      const wchar_t* mtxt[2] = {L"字词", L"整句"};
+      const wchar_t* mtxt[3] = {L"字词", L"音码整句", L"形码整句"};
       int mx = PAD + ts(12);
       mk(1, L"模式:", 0, mx, y + ts(3), ts(44), ts(20), 0);
       mx += ts(48);
-      for (int i = 0; i < 2; ++i) {
+      for (int i = 0; i < 3; ++i) {
         int w = tw(mtxt[i], g_font) + ts(26);
         DWORD st = BS_AUTORADIOBUTTON | WS_TABSTOP | (i == 0 ? WS_GROUP : 0);
         HWND rb = mk(0, mtxt[i], st, mx, y + ts(2), w, ts(22), kModeIds[i]);
@@ -2623,6 +2650,7 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       switch (LOWORD(wp)) {
         case IDC_MODE_WORD:
         case IDC_MODE_SENT:
+        case IDC_MODE_XM_SENT:
           on_mode_click(); return 0;
         case IDC_BROWSE: on_browse(); return 0;
         case IDC_BENCH: on_bench_threads(); return 0;

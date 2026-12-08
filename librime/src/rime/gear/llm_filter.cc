@@ -500,6 +500,9 @@ static constexpr double kCeTailW = 0.20;
 // 差异: commit 行无码字段 — OnCommit 只收到上屏文本; reset 行按代次触发,
 // 无法区分具体编辑键)。默认 false, 关闭时仅一次 bool 读零开销。
 static bool g_debug_fusion = false;
+// 形码方案（2026-12-08 用户定案，GUI 勾选）：词典侧繁→简归一化关闭、
+// 异形词表关闭。程序无法自动识别方言/形码（编码都是字母串），由用户声明。
+static bool g_xingma = false;
 // COM 文档模型光标上文旁路开关 (2026-09-10 WPS 实验移植, 默认开; 定义与
 // 模块见下方 comctx 节 / 消费点 GetContextTextPair)。2026-09-29 定案删
 // com_context 配置项（两版同步）：旁路无常关配置，排障直接改此值重编。
@@ -562,6 +565,9 @@ struct LlmParamSet {
   bool has_sent_beam = false;    int sent_beam = 6;
   bool has_cpu_cores = false;    int cpu_cores = 4;
   bool has_debug_fusion = false; bool debug_fusion = false;
+  // 2026-12-08：形码方案（用户勾选）——词典不做繁→简归一化、不套异形词表。
+  // 方言类/全拼类/带调全拼类共用异形词表并开 T2S；形码繁简字形码不同，二者皆关。
+  bool has_xingma = false;       bool xingma = false;
   bool has_model_path = false;   std::string model_path;
 };
 static LlmParamSet g_schema_params;  // 方案 llm_rerank 节快照（部署期固定）
@@ -612,6 +618,8 @@ static void llm_apply_params() {
   // g_freq_beta 恒为内置常数（2026-11-05 退出用户配置面，不再从方案读取；
   // 方案残留 freq_beta 旧行忽略，保存时由 GUI 剥除）
   g_debug_fusion = s.has_debug_fusion ? s.debug_fusion : false;
+  // 形码（2026-12-08 用户定案）：码由字形派生 → 关词典 T2S 归一化、关异形词表。
+  g_xingma = s.has_xingma ? s.xingma : false;
   // g_com_ctx_enabled 不再读配置（2026-09-29 删 com_context 配置项）——
   // 保持定义处 true，排障改代码重编
   g_min_tokens = s.has_min_tokens ? s.min_tokens : 1;
@@ -1735,27 +1743,32 @@ static void apply_dict_lex(Engine *engine) {
     log_msg("bias: prior table not found (%s) -> no prior",
             prior_path.c_str());
   }
-  // 异形词/词形转换表（2026-12-08 用户定案：与多音词偏置表分离，两表都可
-  // 用户直接编辑）。优先读独立件 sentence_rewrites.tsv（两列：非规范形→
-  // 规范形）；缺失时兼容旧 gen 件里的 R 行（prior.rewrites）。
-  // 与编码无关，keep 分支（luna/rime_ice 类不换表）同样生效——先于
-  // keep/apply 判定设置。N 行 n-gram 惩罚机制保留但生成端已停发。
+  // 非规范词表（异形词/词形转换，2026-12-08）：与多音词偏置表分离，用户可
+  // 直接编辑。**类别口径（2026-12-08 用户定案）**：
+  //   · 全拼类 / 带调全拼类 / 方言类 → 共用 sentence_rewrites.tsv
+  //     （方言词典多为繁体，T2S 归一化后输出简体，异形词表同样适用）；
+  //   · 形码（GUI 勾选 xingma）→ 不装任何异形词表（码由字形派生，繁简字形
+  //     码不同，无普通话异形词问题）。
+  // 兼容旧 gen 件的 R 行（prior.rewrites，作兜底）。
   std::vector<std::pair<std::string, std::string>> rewrites;
   char rpath[MAX_PATH];
   rpath[0] = '\0';
-  llm_asset_path("sentence_rewrites.tsv", rpath, sizeof(rpath));
-  if (k_sent_bias && rpath[0] &&
-      rime_llm_dict_lex::LoadRewriteTable(rpath, &rewrites)) {
-    // 独立件就绪（可为空表 = 用户清空）
-  } else {
-    rewrites = prior.rewrites;
+  if (!g_xingma) {
+    llm_asset_path("sentence_rewrites.tsv", rpath, sizeof(rpath));
+    if (k_sent_bias && rpath[0] &&
+        rime_llm_dict_lex::LoadRewriteTable(rpath, &rewrites)) {
+      // 独立件就绪（可为空表 = 用户清空）
+    } else {
+      rewrites = prior.rewrites;
+    }
   }
   rime_llm_beam::Beam::Instance().SetRewrites(rewrites);
   rime_llm_beam::Beam::Instance().SetNgrams(prior.ngrams);
-  if (!rewrites.empty() || !prior.ngrams.empty())
-    log_msg("bias: rewrites=%zu (src=%s) ngrams=%zu", rewrites.size(),
+  if (!rewrites.empty() || !prior.ngrams.empty() || g_xingma)
+    log_msg("bias: rewrites=%zu (src=%s) xingma=%d ngrams=%zu",
+            rewrites.size(),
             rpath[0] && !rewrites.empty() ? "rewrites.tsv" : "bias-R",
-            prior.ngrams.size());
+            (int)g_xingma, prior.ngrams.size());
 
   rime_llm_dict_lex::LexResult res;
   // 期望词表尺寸（缓存键之一；换模型自动失效）。
@@ -1771,7 +1784,10 @@ static void apply_dict_lex(Engine *engine) {
   std::vector<std::string> lex_texts;
   std::vector<std::vector<std::vector<std::string>>> lex_base;
   bool snap_done = false;
-  if (!getenv("RIME_LLM_LEX_DICT") && llm_dict_looks_toned(dict_path)) {
+  // 形码（xingma）不参与「带调普通话类表」换源：形码码由字形派生，即使
+  // 码里带数字（笔画码）也不能套普通话词表。
+  if (!g_xingma && !getenv("RIME_LLM_LEX_DICT") &&
+      llm_dict_looks_toned(dict_path)) {
     rime_llm_beam::Beam::Instance().SnapshotForLex(&lex_texts, &lex_base);
     snap_done = true;
     std::unordered_set<std::string> base_syls;
@@ -1790,9 +1806,11 @@ static void apply_dict_lex(Engine *engine) {
               dict_path.c_str());
     }
   }
+  // 形码（g_xingma）：词典不做繁→简归一化（码由字形派生）。
+  const bool t2s = !g_xingma;
   bool ok = cpath[0] && nv_expect &&
             rime_llm_dict_lex::LoadCache(cpath, dict_path, prior_path,
-                                         nv_expect, &res);
+                                         nv_expect, &res, t2s);
   if (!ok) {
     // 推导源快照（短持锁拷贝）；推导与建 trie 都在推理锁外。
     if (!snap_done) {
@@ -1800,7 +1818,7 @@ static void apply_dict_lex(Engine *engine) {
       snap_done = true;
     }
     ok = rime_llm_dict_lex::Derive(dict_path, prior_path, prior, lex_texts,
-                                   lex_base, &res);
+                                   lex_base, &res, t2s);
     if (ok && cpath[0]) rime_llm_dict_lex::SaveCache(cpath, res);
   }
   if (!ok) {
@@ -8809,6 +8827,10 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
     if (config->GetBool("llm_rerank/debug_fusion", &b)) {
       p.has_debug_fusion = true;
       p.debug_fusion = b;
+    }
+    if (config->GetBool("llm_rerank/xingma", &b)) {
+      p.has_xingma = true;
+      p.xingma = b;
     }
     int v = 0;
     std::string sv;

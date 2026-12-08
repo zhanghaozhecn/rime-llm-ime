@@ -135,10 +135,10 @@ void RimeSetPrecedingText(RimeSessionId session_id, const char* text) {
 // 实现链：rime_api_impl.h → rime::g_llm_lex_ensure → gear/llm_lex_build.cc。
 int RimeLlmLexEnsure(const char* dict_name, const char* schema_id,
                      const char* user_dir, const char* shared_dir,
-                     const char* model_path, char* status_buf,
+                     const char* model_path, int xingma, char* status_buf,
                      size_t buf_len) {
   return RimeLlmLexEnsureImpl(dict_name, schema_id, user_dir, shared_dir,
-                              model_path, status_buf, buf_len);
+                              model_path, xingma, status_buf, buf_len);
 }
 
 // 原生组句调试（2026-12-01 Phase 2）：实现见 llm_filter.cc（避免在

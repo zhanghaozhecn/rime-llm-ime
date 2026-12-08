@@ -68,6 +68,14 @@ struct LexResult {
   double seconds = 0.0;       // 推导耗时
   bool alpha_codes = false;   // 词典码形以字母段为主（连写兼容；luna/terra/形码均真）
   double toned_frac = 0.0;    // 带调数字尾码占比（terra ≈1；luna/形码 ≈0）
+  // 码形是否「普通话音节形」（2026-12-08）：剥调后音节 ≥90% ∈ 编译期基准
+  // 音节集（且码形以字母段为主）。带调普通话类（terra）true；粤拼/吴拼/形码
+  // false。用于带调类别表 design_toned 的适用门。
+  bool mandarin_like = false;
+  // 是否做词典侧繁→简归一化（2026-12-08 用户定案：方言/全拼/带调全拼开，
+  // 形码关——形码的码由字形派生，繁体字的码不属于简体字面）。缓存键
+  // 一部分（v7 起写入缓存，不匹配 = 旧缓存失效）。
+  bool t2s = true;
   double unknown_syls_frac = 0.0;  // 推导音节 ∉ 编译期音节集 占比（异体系判据）
   std::string dict_path;
   unsigned long long dict_mtime = 0;
@@ -90,18 +98,20 @@ struct LexResult {
 // 推导：dict 文件 + token 表面 + 编译期基准读音（投影过滤基准）→ 结果。
 // prior_path 为空或表未加载 = 不附先验（prior 全 0，行为与旧版一致）；
 // 路径仍记入缓存键（文件后来出现 = mtime 变化 → 重推导）。
+// t2s（2026-12-08）：是否做词典侧繁→简归一化（形码 = false，码由字形派生）。
 bool Derive(const std::string &dict_path, const std::string &prior_path,
             const PriorTable &prior,
             const std::vector<std::string> &tok_text,
             const std::vector<std::vector<std::vector<std::string>>> &base,
-            LexResult *out);
+            LexResult *out, bool t2s = true);
 
 // 缓存（llm_rerank/<方案>/beam_lex.bin）。Load 校验头（dict 路径一致 +
-// mtime + size + n_vocab 一致 + 先验表 mtime/size 一致），失配返回 false。
+// mtime + size + n_vocab 一致 + 先验表 mtime/size 一致 + t2s 开关一致），
+// 失配返回 false。
 bool LoadCache(const std::string &cache_path,
                const std::string &dict_path_expect,
                const std::string &prior_path_expect, unsigned n_vocab_expect,
-               LexResult *out);
+               LexResult *out, bool t2s_expect = true);
 bool SaveCache(const std::string &cache_path, const LexResult &res);
 
 }  // namespace rime_llm_dict_lex

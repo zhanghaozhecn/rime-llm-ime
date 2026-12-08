@@ -45,7 +45,8 @@ namespace rime_llm_lex_build {
 
 int EnsureForSchema(const char *dict_name, const char *schema_id,
                     const char *user_dir, const char *shared_dir,
-                    const char *model_path, std::string *status) {
+                    const char *model_path, bool xingma,
+                    std::string *status) {
   auto fail = [&](int code, const std::string &msg) {
     if (status) *status = msg;
     return code;
@@ -104,13 +105,14 @@ int EnsureForSchema(const char *dict_name, const char *schema_id,
   rime_llm_dict_lex::PriorTable prior;
   rime_llm_dict_lex::LoadPriorTable(prior_path, &prior);
   rime_llm_dict_lex::LexResult res;
+  const bool t2s = !xingma;
   bool ok = rime_llm_dict_lex::LoadCache(cpath, dict_path, prior_path, nv,
-                                         &res);
+                                         &res, t2s);
   bool fresh = ok;
   if (!ok) {
     auto t0 = std::chrono::steady_clock::now();
     ok = rime_llm_dict_lex::Derive(dict_path, prior_path, prior, texts, base,
-                                   &res);
+                                   &res, t2s);
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0)
                     .count();
@@ -155,9 +157,11 @@ namespace rime {
 
 int g_llm_lex_ensure(const char *dict_name, const char *schema_id,
                      const char *user_dir, const char *shared_dir,
-                     const char *model_path, std::string *status) {
+                     const char *model_path, int xingma,
+                     std::string *status) {
   return rime_llm_lex_build::EnsureForSchema(dict_name, schema_id, user_dir,
-                                             shared_dir, model_path, status);
+                                             shared_dir, model_path,
+                                             xingma != 0, status);
 }
 
 }  // namespace rime

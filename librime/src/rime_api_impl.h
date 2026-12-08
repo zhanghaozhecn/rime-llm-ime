@@ -1230,16 +1230,17 @@ static Bool RimeLlmPendingConfirmImpl() {
 namespace rime {
 int g_llm_lex_ensure(const char* dict_name, const char* schema_id,
                      const char* user_dir, const char* shared_dir,
-                     const char* model_path, std::string* status);
+                     const char* model_path, int xingma,
+                     std::string* status);
 }  // namespace rime
 
 static int RimeLlmLexEnsureImpl(const char* dict_name, const char* schema_id,
                                 const char* user_dir, const char* shared_dir,
-                                const char* model_path, char* status_buf,
-                                size_t buf_len) {
+                                const char* model_path, int xingma,
+                                char* status_buf, size_t buf_len) {
   std::string status;
   int r = rime::g_llm_lex_ensure(dict_name, schema_id, user_dir, shared_dir,
-                                 model_path, &status);
+                                 model_path, xingma, &status);
   if (status_buf && buf_len) {
     size_t n = status.size() < buf_len - 1 ? status.size() : buf_len - 1;
     status.copy(status_buf, n);
