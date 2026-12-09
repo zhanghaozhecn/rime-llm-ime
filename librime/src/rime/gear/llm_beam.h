@@ -131,6 +131,12 @@ class Beam {
   // config 层（schema sent_beam）钳 [4,8]。未调用时用 Init 的 env 兜底值。
   void SetBeam(int beam);
 
+  // 纠错编辑边开关（2026-12-09 实验）：filter 每键调用；形码/带调/非纯字母
+  // 不启用。默认 false（行为与旧版逐位一致）。
+  void SetCorrection(bool on);
+  // 引擎 corrector 边（type 3）保留开关：只影响全拼剪枝，不生成 beam 自己的边。
+  void SetCorrectionEngine(bool on);
+
   // code = 活动段切片；ctx = 归一化上文（不含组合区）。
   // lattice 非空且与 code 同坐标系时使用它，否则按全拼音节集自建。
   bool Run(const std::string &code, const std::string &ctx,

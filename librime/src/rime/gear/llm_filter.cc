@@ -75,6 +75,7 @@ struct LlmLatticeEdge {
   std::string syllable;
   int type;
   double credibility;
+  bool is_correction;
 };
 static std::shared_ptr<const std::vector<LlmLatticeEdge>> live_lattice(
     const std::string &code);
@@ -6419,6 +6420,13 @@ void LlmRerankTranslation::Collect() {
         x.syllable = le.syllable;
         // Rime SpellingType → 边类：0 全拼 / 1 简拼-补全 / 2 模糊
         x.type = (le.type == 0) ? 0 : (le.type == 1 ? 2 : 1);
+        // 2026-12-09 用户令：只保留「空闲时单路径重打分」纠错方案，同步
+        // 纠错实验封存。引擎 corrector 边（is_correction→type 3）也是同步
+        // 路径，映射注释掉、恢复实验前行为；beam 侧 type 3 代码保留待闲时
+        // 方案复用。
+        // x.type = le.is_correction
+        //              ? 3
+        //              : ((le.type == 0) ? 0 : (le.type == 1 ? 2 : 1));
         lat_edges.push_back(std::move(x));
       }
     }
@@ -6508,6 +6516,18 @@ void LlmRerankTranslation::Collect() {
               llama_memory_seq_cp(mem, 0, s + 1, 0, -1);
           }
         }
+        // 2026-12-09 用户令：只保留「空闲时单路径重打分」纠错方案——同步
+        // beam 编辑边实验（Stage 1）封存，激活点注释掉（默认 false，与实验
+        // 前逐位一致）。实现代码保留待闲时方案复用；不要恢复此块：同步
+        // 编辑边使最坏键 +30ms 以上，超出用户 10–20ms 预算。
+        // {
+        //   const char *ce = getenv("RIME_LLM_CORR");
+        //   const char *cge = getenv("RIME_LLM_CORR_ENGINE");
+        //   rime_llm_beam::Beam::Instance().SetCorrection(
+        //       ce && ce[0] == '1' && !g_xingma);
+        //   rime_llm_beam::Beam::Instance().SetCorrectionEngine(
+        //       cge && cge[0] == '1' && !g_xingma);
+        // }
         // 合批 Run（持锁、no-lock 重载；extra 空 = 纯 beam，行为同旧）。
         // 非 unified ctx 或 ensure 失败走块外 legacy 重载（自行加锁）。
         if (!beam_ids.empty()) {

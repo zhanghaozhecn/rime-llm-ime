@@ -62,6 +62,7 @@ struct LlmLatticeEdge {
   std::string syllable;
   int type;
   double credibility;
+  bool is_correction;  // 2026-12-09：引擎 corrector 纠错边（beam 用 type 3 罚）
 };
 void g_llm_publish_lattice(const void* src, const std::string& code,
                            std::vector<LlmLatticeEdge> edges);
@@ -765,7 +766,8 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
           if (syl.empty()) continue;
           les.push_back({start, end, std::move(syl),
                          static_cast<int>(sp.second.type),
-                         sp.second.credibility});
+                         sp.second.credibility,
+                         sp.second.is_correction});
         }
       }
     }
