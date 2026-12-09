@@ -54,7 +54,7 @@ def slice_between(lines, start_marker, end_marker):
     return lines[a:b]
 
 
-HEADER = r'''// WeaselLLMStudio.cpp — LLM 设置+调试 二合一窗口（2026-11-16 用户指令：
+HEADER = r'''// WeaselLLMStudio.cpp — LLM 控制台（设置+调试 二合一窗口，2026-11-16 用户指令：
 // "将配置窗口和调试窗口二合一，以便提高调试效率……原来的 2 个窗口代码保留，
 //  新窗口另外写一个文件"；同日定案"写在一个界面里，不要切换"）。
 //
@@ -372,7 +372,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   RegisterClassW(&wc);
   // 初始尺寸随意（WM_CREATE 里按 1548×706 校正）
   HWND h = CreateWindowExW(WS_EX_APPWINDOW, L"WeaselLLMStudio",
-                           L"LLM 设置与调试 — 小狼毫",
+                           L"LLM 控制台 — 小狼毫",
                            WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
                            CW_USEDEFAULT, CW_USEDEFAULT, ts(1548), ts(816),
                            NULL, NULL, inst, NULL);

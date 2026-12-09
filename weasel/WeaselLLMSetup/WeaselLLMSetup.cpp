@@ -1,4 +1,4 @@
-// WeaselLLMSetup.cpp — LLM 重排设置（托盘菜单“LLM 重排设置”启动）
+// WeaselLLMSetup.cpp — LLM 重排设置（托盘菜单「LLM 控制台」打开 Studio 的设置页）
 //
 // 直接安装版（2026-08-27）：读写 %APPDATA%\Rime\llm_rerank.yaml（平面
 // key: value）。llm_filter（librime）对该文件热重载——保存即生效，无需
@@ -809,7 +809,11 @@ static bool restart_weasel_server() {
   STARTUPINFOW si = {sizeof(si)};
   PROCESS_INFORMATION pi;
   // 杀旧 server（正在打字会有一次输入法瞬时中断——设置动作可接受）
-  if (CreateProcessW(NULL, L"taskkill.exe /f /im WeaselServer.exe", NULL, NULL,
+  // 2026-12-09 修：CreateProcessW 会改写命令行缓冲，**不能传字符串字面量**
+  //（字面量在 .rdata 只读页 → 保存后 GUI 0xC0000005 闪退；deploy 已完成，
+  //  表现为"部署生效了但配置窗口自己退了"）。改用可写栈数组。
+  wchar_t kill_cmd[] = L"taskkill.exe /f /im WeaselServer.exe";
+  if (CreateProcessW(NULL, kill_cmd, NULL, NULL,
                      FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
     WaitForSingleObject(pi.hProcess, 8000);
     CloseHandle(pi.hThread);
@@ -1640,7 +1644,7 @@ static const wchar_t* const TIP_DEBUG =
     L"rime_llm_debug.txt（逐候选 CE / 词频 / 词长与名次变化；语料/账本/CE 偏置表\n"
     L"同目录，按方案隔离）。排障用，平时关闭。\n"
     L"实时调试窗口：插件版随『复制文件』装到 Rime 用户文件夹\n"
-    L"llm_rerank\\viewer\\open_debug_window.bat；源码版走托盘「LLM 设置+调试」。";
+    L"llm_rerank\\viewer\\open_debug_window.bat；源码版走托盘「LLM 控制台」。";
 static const wchar_t* const TIP_SAVE =
     L"把上面的参数写进选中方案文件的 llm_rerank 配置节（键名与该节里相同），\n"
     L"随后自动触发重新部署——部署完成即生效（配置在方案里，不再有全局文件）。\n"

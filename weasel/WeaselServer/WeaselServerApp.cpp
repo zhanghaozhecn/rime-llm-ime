@@ -64,7 +64,8 @@ void WeaselServerApp::SetupMenuHandlers() {
   m_server.AddMenuHandler(
       ID_WEASELTRAY_SYNC,
       std::bind(execute, dir / L"WeaselDeployer.exe", std::wstring(L"/sync")));
-  // LLM 设置+调试 二合一窗口（2026-11-16 v2026.11.16-5：合并旧「LLM 重排设置」
+  // LLM 控制台（设置+调试 二合一窗口；2026-12-09 菜单改名，原「LLM 设置+调试」；
+  // 2026-11-16 v2026.11.16-5 合并旧「LLM 重排设置」
   // 「LLM 调试窗口」两条菜单入口）：左列配置 GUI——写选中方案的 llm_rerank 节
   // 并触发重新部署；右列实时调试——连接 \\.\pipe\rime_llm_live（数据流由方案
   // debug_fusion 开关驱动）。TSF 语言栏的同名菜单项在 LanguageBar.cpp

@@ -310,7 +310,8 @@ void WeaselTSF::_HandleLangBarMenuSelect(UINT wID) {
       }
       break;
     case ID_WEASELTRAY_LLM_STUDIO:
-      // LLM 设置+调试 二合一窗口：从安装目录启动 WeaselLLMStudio.exe
+      // LLM 控制台（设置+调试 二合一窗口，2026-12-09 改名）：从安装目录启动
+      // WeaselLLMStudio.exe
       // （左列配置 + 右列调试单界面并排；配置侧读写的仍是所选方案的
       // llm_rerank 配置节，保存后由 GUI 触发重新部署生效）
       if (RegGetStringValue(HKEY_LOCAL_MACHINE, GetWeaselRegName(),
