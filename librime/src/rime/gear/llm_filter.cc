@@ -4211,12 +4211,21 @@ static bool ngram_syll_dp(const std::string &code, const SyllLookup &syl,
   return i == m;
 }
 
-// 段内音节顶点（含 0 与 code.size()）：组句词边界权威 + 词内 DP。
-// 音节集合优先级：引擎 syllabary（2026-11-30，跨设备可用）→ syll_chars.tsv
-//（本机派生资产，兼供分层/偏置）→ 仅词边界。
+// 段内音节顶点（含 0 与 code.size()）：组句词边界权威 + 词内切分。
+// 词内切分优先级（2026-12-09 修 terra）：
+//   ① **引擎音节格**（RimeLattice 发布的 SyllableGraph 边，输入坐标）——
+//      带调方案（地球拼音）的引擎 syllabary 是**带调规范拼写**（jin1），
+//      而用户输入是无调形式（jin，algebra derive 出来的 spelling）→ 旧 DP
+//      一个字都认不出 → 只剩词边界（真机/沙箱实证 preedit
+//      'jinxing da zi ceshi'，2 字词都不切）。音节格边是引擎**实际切分**，
+//      带调/简拼/模糊音/双拼全对，按词段求一条连续路径取边界即可。
+//   ② 引擎 syllabary / syll_chars.tsv + 字数约束 DP（无 lattice 时兜底；
+//      全拼类方案在这里本来就正确）。
+//   ③ 都缺 → 仅词边界（Tab 按词跳，仍好于整段）。
 static void ngram_syll_vertices(
     const std::string &code,
     const std::vector<rime_llm_ngram::Sentence::Word> &words,
+    const std::vector<rime_llm_beam::LatEdge> *lat,
     std::vector<size_t> *verts) {
   verts->clear();
   verts->push_back(0);
@@ -4234,9 +4243,61 @@ static void ngram_syll_vertices(
     const size_t e = (size_t)w.code_end;
     if (e <= prev || e > code.size())
       continue;
-    if (syl.ok()) {
+    bool done = false;
+    const int n_ch = (int)utf8_len(w.word);
+    // ① 音节格：在 [prev, e) 内找一条「音节数 == 词字数」的连续边路径
+    //    （与旧 DP 的字数约束同义，消解 xian / xi'an 这类歧义）。
+    if (lat && !lat->empty() && n_ch > 0) {
+      const size_t span = e - prev;
+      // 边分两档：全拼（type==0）优先，简拼/模糊兜底——有全拼边时不要用
+      // abbrev 边拼出「c|e」这类非音节边界（错调输入实测 preedit 'c ē'）。
+      std::vector<std::vector<size_t>> nxt[2];
+      nxt[0].resize(span + 1);
+      nxt[1].resize(span + 1);
+      for (const auto &le : *lat) {
+        if (le.start < (int)prev || le.end > (int)e || le.end <= le.start)
+          continue;
+        const size_t s = (size_t)le.start - prev, t = (size_t)le.end - prev;
+        if (le.type == 0) nxt[0][s].push_back(t);
+        nxt[1][s].push_back(t);  // 兜底档也含全拼边
+      }
+      for (int tier = 0; tier < 2 && !done; tier++) {
+        std::vector<std::vector<char>> ok((size_t)n_ch + 1,
+                                          std::vector<char>(span + 1, 0));
+        ok[0][0] = 1;
+        for (int k = 0; k < n_ch; k++)
+          for (size_t p = 0; p <= span; p++) {
+            if (!ok[(size_t)k][p]) continue;
+            for (size_t t : nxt[tier][p]) ok[(size_t)k + 1][t] = 1;
+          }
+        if (!ok[(size_t)n_ch][span]) continue;
+        // 回溯（前缀取起点最小 = 末尾音节最长，取法稳定）
+        std::vector<size_t> path;
+        size_t t = span;
+        bool bad = false;
+        for (int k = n_ch; k > 0; k--) {
+          path.push_back(t);
+          size_t best = span + 1;
+          for (size_t p = 0; p < t; p++) {
+            if (!ok[(size_t)k - 1][p]) continue;
+            bool edge = false;
+            for (size_t tt : nxt[tier][p])
+              if (tt == t) { edge = true; break; }
+            if (edge) { best = p; break; }
+          }
+          if (best > span) { bad = true; break; }
+          t = best;
+        }
+        if (bad) continue;
+        for (size_t p : path)
+          if (p > 0 && p < span && verts->back() < prev + p)
+            verts->push_back(prev + p);
+        done = true;
+      }
+    }
+    // ② syllabary + 字数约束 DP
+    if (!done && syl.ok()) {
       std::vector<size_t> lens;
-      const int n_ch = (int)utf8_len(w.word);
       if (n_ch > 0 &&
           ngram_syll_dp(code.substr(prev, e - prev), syl, n_ch, &lens)) {
         size_t p = prev;
@@ -6512,8 +6573,12 @@ void LlmRerankTranslation::Collect() {
             ws.push_back(std::move(x));
           }
           std::vector<size_t> vts;
-          ngram_syll_vertices(input_, ws, &vts);
+          ngram_syll_vertices(input_, ws, &lat_edges, &vts);
           std::string pre = ngram_preedit(engine_, input_, vts);
+          // 2026-12-09 诊断：terra 真机「词间空格但词内不切」——区分
+          // 顶点算错（切分未命中）与 preedit 为空回落。debug_fusion 门内。
+          log_msg("beam_syll: code=%s words=%zu verts=%zu pre='%s'",
+                  input_.c_str(), ws.size(), vts.size(), pre.c_str());
           return New<NgramGroupPhrase>(seg_start_, seg_start_ + end_off, text,
                                        pre, std::move(vts));
         }
@@ -7253,7 +7318,7 @@ void LlmRerankTranslation::Collect() {
                   continue;
                 if (ngram_syll_on()) {
                   std::vector<size_t> vts;
-                  ngram_syll_vertices(input_, best->words, &vts);
+                  ngram_syll_vertices(input_, best->words, nullptr, &vts);
                   std::string pre = ngram_preedit(engine_, input_, vts);
                   c = New<NgramGroupPhrase>(seg_start_, seg_end_, best->text,
                                             pre, std::move(vts));
