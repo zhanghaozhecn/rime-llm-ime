@@ -448,6 +448,28 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
 
 ## 已修复（按时间倒序）
 
+### 2026-12-09 · 地球拼音编码区音节分隔/Tab + 配置 GUI 闪退 + 菜单改名
+
+- **地球拼音（terra_pinyin）整句编码区只有词间空格、Tab 不能按音节走**
+  （v2026.12.09-3）：组句候选 `NgramGroupPhrase` 的词内切分原用引擎
+  syllabary（`Table::GetSyllabary`，**带调规范拼写** `jin1`）+ 字数约束 DP；
+  terra 用户输入是无调形式（algebra `derive/^([a-z]+)[0-5]$/$1/` 派生出的
+  `jin`），DP 一个音节都认不出 → 只剩 LLM 词边界（`jinxing da zi ceshi`）。
+  修复 = 优先用**引擎音节格**（`live_lattice` 发布的 `SyllableGraph` 边，
+  输入坐标）按词段做「音节数 == 词字数」路径 DP 取边界，全拼边优先、简拼/
+  模糊边兜底，无音节格才回落旧 DP。验证：无调 `jinxingdaziceshi` →
+  `jin xing da zi ce shi`、Tab 3/8/11/14；带调 `jin>xing/da<zi>ce>shi>` →
+  `jìn xíng dǎ zì cè shì`、Tab 4/10/14/18；luna/简拼 preedit+Tab 不变。
+  细节见 `memory\terra-preedit-20261209.md`。
+- **「保存并生效」后配置窗口自己退出**（v2026.12.09-2）：`restart_weasel_server()`
+  把 `L"taskkill.exe /f /im WeaselServer.exe"` 字面量直接传 `CreateProcessW`
+  ——该 API 会改写命令行缓冲，字面量在只读页 → 0xC0000005。deploy 已完成，
+  所以现象是「部署生效了但窗口退了」。修复 = 可写栈数组；复现脚本
+  `probe-scratch\gui_sbx\test_save.ps1`。
+- **托盘/语言栏菜单改名「LLM 控制台」**（v2026.12.09-2，原「LLM 设置+调试」；
+  繁中「LLM 控制臺」、英文「LLM console」），Studio 窗口标题同步；装包后需
+  重启宿主程序才可见。
+
 ### 2026-12-04 · 统一解码 + OOV 注入 + 方案词典自动读音推导（未发布）
 
 - **统一上文规则**（1000 句万象同源语料实验定案，`probe-scratch/chime_conv`）：
