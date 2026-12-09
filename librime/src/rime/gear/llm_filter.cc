@@ -186,6 +186,14 @@ static bool g_sent_engine_order = [] {
   const char* e = getenv("RIME_LLM_SENT_FUSION");
   return !(e && e[0] == '1');
 }();
+// 满覆盖层 beam 排序（2026-12-09 用户令）：整句直通下，满覆盖候选按
+// 原生类型分层（span/精确-联想/整读）后，同层内把 LLM beam 到的字词按
+// share 名次提前、未命中保持引擎序。零额外推理（只用 beam rank_words）。
+// A/B：RIME_LLM_SENT_WORDRANK=0 关（回到纯引擎序）。
+static bool g_sent_wordrank = [] {
+  const char* e = getenv("RIME_LLM_SENT_WORDRANK");
+  return !(e && e[0] == '0');
+}();
 // script_translator 账本源招募的门（整句模式下账本源关闭，引擎范围回归
 // 原生——词频单字不再经缩写边入场）。
 bool g_llm_filter_sentence_mode() { return g_sentence_mode; }
@@ -2021,6 +2029,25 @@ static void user_stats_load_legacy_uni() {
   fclose(f);
 }
 
+// 用户词频 → beam token 先验（2026-12-09 用户令）：账本（重）载后全量重建
+// beam 侧镜像；bump/refund 走单条增量（见 user_stats_bump_at / refund）。
+// g_beam_uf_gen = 镜像对应的账本代次：载入/切方案/模型重建后首键对齐，
+// 增量路径同步推进，避免每键 O(N) 全量重灌。空账本 = 零扰动。
+static long long g_beam_uf_gen = -1;
+static void beam_uf_sync_all() {
+  // 模型未就绪（Beam 未 Init）时先跳过，首键由 Collect 的代次检查补灌。
+  if (!rime_llm_beam::Beam::Instance().ready()) return;
+  rime_llm_beam::Beam::Instance().UserFreqClear();
+  for (const auto &kv : g_user_stats) {
+    const size_t tab = kv.first.find('\t');
+    if (tab == std::string::npos) continue;
+    rime_llm_beam::Beam::Instance().UserFreqPut(
+        kv.first.substr(0, tab), kv.first.substr(tab + 1), kv.second.dee,
+        kv.second.tick);
+  }
+  g_beam_uf_gen = g_ledger_src_gen;
+}
+
 static void user_stats_ensure_loaded() {
   std::lock_guard<std::recursive_mutex> lk(g_ledger_mu);  // 回撤退款跨线程
   const std::string sid = llm_schema_dir_name();
@@ -2035,13 +2062,16 @@ static void user_stats_ensure_loaded() {
   g_stats_schema = sid;
   ++g_ledger_src_gen;   // 账本（重）载 → 有序源索引失效
   char path[MAX_PATH];
-  if (!user_ledger_file(path, sizeof(path)))
+  if (!user_ledger_file(path, sizeof(path))) {
+    beam_uf_sync_all();
     return;
+  }
   FILE *f = fopen(path, "r");
   if (!f) {
     // 首次升级：旧两账本一次性合并（只读, 旧文件保留；落盘写新账本）
     user_stats_load_legacy_eff();
     user_stats_load_legacy_uni();
+    beam_uf_sync_all();
     return;
   }
   char line[1024];
@@ -2088,6 +2118,7 @@ static void user_stats_ensure_loaded() {
     g_user_tick = tick_hdr;
   else if (g_user_tick <= 0)
     g_user_tick = max_tick;
+  beam_uf_sync_all();   // 账本镜像重建（2026-12-09）
 }
 
 // ── 词级聚合回退（2026-11-27，源码版；与插件版 word_agg 同构）──
@@ -2343,6 +2374,10 @@ static void user_stats_bump_at(const std::string &w, const std::string &code,
   e.tick = tick;
   ++e.cum;
   ++g_ledger_src_gen;   // 有序源索引失效
+  // 用户词频进 beam（2026-12-09）：增量同步 token 先验镜像。
+  rime_llm_beam::Beam::Instance().UserFreqPut(w, code, e.dee, e.tick);
+  if (rime_llm_beam::Beam::Instance().ready())
+    g_beam_uf_gen = g_ledger_src_gen;
   if (++g_user_stats_dirty >= 20) {
     user_stats_save();
     g_user_stats_dirty = 0;
@@ -2350,10 +2385,9 @@ static void user_stats_bump_at(const std::string &w, const std::string &code,
 }
 
 static void user_stats_bump(const std::string &w, const std::string &code) {
-  // 整句引擎原生直通（2026-12-06 用户定案）：整句模式不使用词频账本——
-  // 查询（层1 排序已关）与写入一并停，账本只由字词模式喂。
-  if (g_sentence_mode)
-    return;
+  // 2026-12-09 用户令：整句模式恢复入账（用户词频作为 beam token 先验）。
+  // 12-06 直通取消的是**层1 查询**，不是账本本身；查询路径仍跳过，所以
+  // 不会重现 fen/fei/fan 洪水。
   if (!user_stats_bump_gates(w))  // 门检在前：被拒提交不推 tick
     return;
   std::lock_guard<std::recursive_mutex> lk(g_ledger_mu);  // 回撤退款跨线程
@@ -2382,6 +2416,14 @@ static bool user_stats_refund(const std::string &w, const std::string &code,
   it->second.tick = s.t;
   it->second.cum = s.cum;
   ++g_ledger_src_gen;   // 有序源索引失效
+  // 用户词频进 beam（2026-12-09）：退款还原镜像（无账目 → 删除条目）。
+  if (it->second.dee > 0)
+    rime_llm_beam::Beam::Instance().UserFreqPut(w, code, it->second.dee,
+                                               it->second.tick);
+  else
+    rime_llm_beam::Beam::Instance().UserFreqErase(w, code);
+  if (rime_llm_beam::Beam::Instance().ready())
+    g_beam_uf_gen = g_ledger_src_gen;
   user_stats_save();
   g_user_stats_dirty = 0;
   return true;
@@ -3320,12 +3362,10 @@ static void load_model_async() {
       }
     }
 
-    // 统一整句模式：beam 接收共享 context 与全局锁（2026-12-04 单
-    // context 合并，beam 分区 seq [64..255]），并预建词表/读音 trie；
-    // 词表不是 36,864 时内部自动禁用。束宽用方案 sent_beam（2026-12-07
-    // 配置项；llm_apply_params 已钳 [4,8]——Init 后 SetBeam 覆盖 env 兜底）。
     rime_llm_beam::Beam::Instance().Init(g_model, g_vocab, g_n_threads,
                                          g_ctx, &g_mutex);
+    // 模型重建：beam 镜像清零，首键由代次检查全量重灌（2026-12-09）。
+    g_beam_uf_gen = -1;
     rime_llm_beam::Beam::Instance().SetBeam(g_sent_beam);
 
     g_loaded_from = g_model_path;  // 供路径变更检测（load_model_async 头部）
@@ -6409,6 +6449,14 @@ void LlmRerankTranslation::Collect() {
   if (g_sentence_mode)
     apply_dict_lex(engine_);
   if (g_sentence_mode && !input_.empty()) {
+    // 用户词频 token 先验（2026-12-09）：整句模式不走层1 查询，账本原先
+    // 只靠 commit 懒加载——这里显式 ensure（首键一次文件读；切方案自动
+    // 重载），再同步 beam 镜像/时钟。
+    user_stats_ensure_loaded();
+    if (rime_llm_beam::Beam::Instance().ready() &&
+        g_beam_uf_gen != g_ledger_src_gen)
+      beam_uf_sync_all();
+    rime_llm_beam::Beam::Instance().UserFreqSetNow(g_user_tick);
     std::vector<rime_llm_beam::LatEdge> lat_edges;
     auto lat = live_lattice(input_);
     if (lat) {
@@ -8841,6 +8889,98 @@ void LlmRerankTranslation::Collect() {
         out.push_back(seq[i]);
       for (auto &c : oov_tail)
         out.push_back(c);
+    } else if (g_sentence_mode && g_sent_engine_order && g_sent_wordrank &&
+               beam_ok && !beam_res.rank_words.empty()) {
+      // 满覆盖层 beam 排序（2026-12-09 用户令）：类型分层仍是第一优先级
+      //（满覆盖精确 > 联想/补全；单字整读 > 前缀简拼）；同层内 LLM beam
+      // 到的字词按 share 名次在前、未命中保持引擎序。只重排满覆盖
+      //（start==seg_start_ ∧ end==seg_end_）候选；其余候选与 OOV 保持原
+      // 相对次序（OOV 恒尾）。零额外推理：只用 beam 已有的 rank_words 池。
+      const long long full_off = (long long)(seg_end_ - seg_start_);
+      std::unordered_map<std::string, int> wrank;
+      wrank.reserve(beam_res.rank_words.size() * 2);
+      for (size_t i = 0; i < beam_res.rank_words.size(); i++) {
+        const auto &w = beam_res.rank_words[i];
+        std::string k = w.text;
+        k += '\x1f';
+        k += std::to_string(w.start);
+        k += '\x1f';
+        k += std::to_string(w.end);
+        wrank.emplace(std::move(k), (int)i);
+      }
+      const std::map<std::string, std::string> *syl = nullptr;
+      syll_chars_table(&syl);
+      std::vector<an<Candidate>> full, rest, oov;
+      auto classify = [&](const an<Candidate> &c) {
+        if (beam_texts.count(c->text())) return;   // 已置顶（候选 1/2）
+        if (c->type() == "llm_oov") {
+          oov.push_back(c);                        // OOV 恒菜单尾
+          return;
+        }
+        if (c->start() == seg_start_ && c->end() == seg_end_ &&
+            !cand_is_sentence(c))
+          full.push_back(c);
+        else
+          rest.push_back(c);
+      };
+      for (auto &c : candidates_) classify(c);
+      for (auto &c : tail) classify(c);
+      static const bool wr_dbg = [] {
+        const char *e = getenv("RIME_LLM_SENT_WORDRANK_DBG");
+        return e && e[0] == '1';
+      }();
+      if (wr_dbg)
+        fprintf(stderr, "wr: seg=%zu..%zu n=%zu/%zu/%zu\n", seg_start_,
+                seg_end_, full.size(), rest.size(), oov.size());
+      if (!full.empty()) {
+        std::vector<char> comp(full.size(), 0), tier(full.size(), 0);
+        std::vector<char> hit(full.size(), 0);
+        std::vector<int> rankv(full.size(), 0);
+        for (size_t i = 0; i < full.size(); i++) {
+          const an<Candidate> &c = full[i];
+          comp[i] = cand_is_completion(c) ? 1 : 0;
+          std::string k = c->text();
+          k += '\x1f';
+          k += "0";
+          k += '\x1f';
+          k += std::to_string(full_off);
+          auto it = wrank.find(k);
+          if (it != wrank.end()) {
+            hit[i] = 1;
+            rankv[i] = it->second;
+          }
+          if (syl && utf8_len(c->text()) == 1) {
+            const long long s0 =
+                (long long)c->start() - (long long)seg_start_;
+            const long long e0 = (long long)c->end() - (long long)seg_start_;
+            if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size()) {
+              std::string key;
+              if (!syll_judge(*syl, c->text(),
+                              input_.substr((size_t)s0, (size_t)(e0 - s0)),
+                              &key))
+                tier[i] = 1;
+            }
+          }
+        }
+        std::vector<size_t> di(full.size());
+        for (size_t i = 0; i < di.size(); i++) di[i] = i;
+        std::stable_sort(di.begin(), di.end(), [&](size_t a, size_t b) {
+          if (comp[a] != comp[b]) return comp[a] < comp[b];
+          if (tier[a] != tier[b]) return tier[a] < tier[b];
+          if (hit[a] != hit[b]) return hit[a] > hit[b];
+          if (rankv[a] != rankv[b]) return rankv[a] < rankv[b];
+          return false;
+        });
+        for (size_t i : di) out.push_back(full[i]);
+      }
+      for (auto &c : rest) out.push_back(c);
+      for (auto &c : oov) out.push_back(c);
+      if (wr_dbg) {
+        fprintf(stderr, "wr out:");
+        for (size_t i = 0; i < out.size() && i < 12; i++)
+          fprintf(stderr, " %s", out[i]->text().c_str());
+        fprintf(stderr, "\n");
+      }
     } else {
       for (auto &c : candidates_)
         out.push_back(c);
@@ -9308,10 +9448,9 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
               attr_full_code.c_str(), attr_path.c_str());
   }
   if (attr_ok) {
-    // 整句直通（2026-12-06）：提交级 tick 整句模式不推——账本只由字词模式
-    // 喂（与插件版 llm_processor 同构）；C 行 path 归因照写。
-    if (!g_sentence_mode)
-      ++g_user_tick;  // 提交级 tick：一次 commit 事件 +1，N 词共享
+    // 2026-12-09 用户令：整句模式恢复入账（用户词频进 beam token 先验）。
+    // 提交级 tick：一次 commit 事件 +1，N 词共享。
+    ++g_user_tick;
     const long long tick1 = g_user_tick;
     std::vector<std::pair<std::string, std::string>> word_pairs;
     word_pairs.reserve(attr_words.size());
@@ -9324,9 +9463,8 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
                       std::move(word_pairs));  // 回撤退款（组记录）
     for (const auto &aw : attr_words) {
       double eb = user_freq_eff(aw.w, aw.code);
-      // 整句直通（2026-12-06）：账本 bump 停（退款栈无账目自然无对象）。
-      if (!g_sentence_mode)
-        user_stats_bump_at(aw.w, aw.code, tick1);
+      // 2026-12-09 用户令：整句模式恢复逐词入账（beam token 先验数据源）。
+      user_stats_bump_at(aw.w, aw.code, tick1);
       double ea = user_freq_eff(aw.w, aw.code);
       if (g_debug_fusion) {
         debug_write_e(cid, eb, ea, dirty_before);

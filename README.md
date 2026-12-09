@@ -1,6 +1,16 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
-> **最新发版 2026-12-09（v2026.12.09-3）**——12-03 之后的主要变化：
+> **最新发版 2026-12-09（v2026.12.09-4）**——12-09 主要变化：
+>
+> - **整句满覆盖层 beam 排序**：整句模式下打词时，满覆盖候选在类型分层
+>   （span / 精确-联想 / 单字整读）内把 **LLM beam 到的字词按 share 名次
+>   前置**，未命中保持引擎序；候选 1/2 仍置顶、OOV 恒尾。零额外推理。
+>   A/B `RIME_LLM_SENT_WORDRANK=0`。
+> - **用户词频进 beam token**：词级 token 边加 `β·log1p(eff)`（仅多字词、
+>   单 token cap 6、β=2.0），让组句贴合用户习惯；整句模式恢复 commit
+>   入账（只写账本，层1/CE/融合仍关）。空账本逐位零扰动。
+>
+> v2026.12.09-3 及更早（12-03 之后）：
 >
 > - **配置 GUI 三档互斥**：字词 / **音码整句** / **形码整句**（形码 = 关词典
 >   繁→简归一化、异形词表与读音先验；12-08-3 起摊平为一级单选）。
@@ -908,8 +918,8 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
 
 ## 进行中（未发版）：纠错研究（2026-12-09）
 
-> 研究原型（源码 dev 树）；**源码已提交（同步纠错通道已封存/默认关闭）、
-> 未部署、未发版**，`bin/` 与安装包仍是 v2026.12.09-3。研究记录见
+> 研究原型（源码 dev 树）；**源码已随 v2026.12.09-4 发布（同步纠错通道
+> 已封存/默认关闭）**，`bin/` 与安装包为本版载荷。研究记录见
 > `../llm-rerank-research/纠错研究-2026-12-09.md`，实现/bug/命令见
 > `memory/typo-correction-20261209.md`。
 >
@@ -929,6 +939,44 @@ S 跳过原因、E 上屏落账、R 上文重置；字段定义见查看器源�
 - **延迟**：编辑边常开 +37.7ms、maxe=1 仍 +31.9ms、同键两遍门控 +40–70ms
   → 同步方案全部超出最坏键预算。下一步 = **空闲时单路径重打分**（key path 不变；
   idle 时独立 seq 单路径 suffix decode；margin 过才合并；最坏键 +≤2ms）。
+
+## v2026.12.09-4：整句字词重排 + 用户词频进 beam（2026-12-09）
+
+> 已随 **v2026.12.09-4** 发布；插件版同批同步（`rime_llm.dll`，smoke
+> 20/20 + `smoke_beam_uf`）。dev/载荷 dll sha1 `33d9d9c1`。
+
+**① 满覆盖层 beam 排序**（用户令：整句模式下打字词很常见，引擎默认序差）：
+
+- 只重排**满覆盖**（`start==seg_start ∧ end==seg_end`）候选；类型分层仍是
+  第一优先级（span / 精确-联想 / 单字整读，沿用 2026-11-27 规则）；同层内
+  **LLM beam 到的字词按 share 名次前置**，未命中保持引擎序；候选 1/2 仍置顶，
+  OOV 恒尾。零额外推理，排序 <0.1ms/键。
+- beam 侧新增 `Result.rank_words`（与 OOV 池同源，每 span ≤8 / cap 64）；
+  匹配键 `(text,start,end)` 精确相等；A/B `RIME_LLM_SENT_WORDRANK=0`。
+- 实测（沙箱 rime_ice）：`shijian` WORDRANK=0 → 时间,⌚,事件,实践…；
+  WORDRANK=1 → **时间,实践,事件,世间,始建**,⌚…（beam 命中提前、类型层不变）；
+  短码 `shuiwu` → 税务(beam)→水务→水雾；`jintiantianqi` 满句/补全序不变。
+
+**② 用户词频进 beam token 概率**（让组句贴合用户习惯）：
+
+- beam 每个词级 token 边加 `β·log1p(eff(word, code_slice))`（并入 `chan`）；
+  eff 与层1 同源：精确 `(词,码)` → miss 词级聚合，`dee·exp((tick−now)/400)`。
+  只给 ≥2 字的词、单 token cap 6 nats、β 默认 2.0；空账本 = 逐位零扰动。
+- **前提：整句模式恢复入账**。12-06 直通取消的是层1 查询，不是账本本身；
+  现在 commit 归因路径恢复 `++tick` 与逐词 bump（归因失败仍不整句入账）。
+  只增加 commit 时写入，不恢复层1/CE/融合 → 不会重现 fen/fei/fan 洪水。
+- 数据通路：源码 filter 把 `g_user_stats` 镜像进 beam（载入/切方案全量、
+  bump/refund 单条、`g_beam_uf_gen` 代次对齐首键/模型重建）；插件 lua 同理
+  （`llm.beam_uf_*` + `_G.llm_beam_uf_ensure`，账本在 beam 前 ensure）。
+- 旋钮：`RIME_LLM_BEAM_USERFREQ`（1=开）、`RIME_LLM_BEAM_FREQ_BETA`（2.0）、
+  `RIME_LLM_BEAM_FREQ_CAP`（6）、`RIME_LLM_BEAM_FREQ_MINLEN`（2）。
+- 实测（沙箱注入 `事件/shijian dee=500`）：USERFREQ=0 top1 时间 → =1
+  **事件**；清空账本恢复时间；空账本 0/1 输出逐位一致。
+- **Chime 对照**：现有可核实资料里 Chime Route A 打分 = `log P_LM +
+  log P_channel`，个性化在候选/UserStore 层，**没有** token 级用户词频项；
+  本条是我们的扩展，不按「复刻 Chime」预期。
+
+实现/bug/复现命令见 `memory/wordrank-userfreq-20261209.md`。
 
 ## 后续方向（2026-11-28 P1 清盘后）
 
