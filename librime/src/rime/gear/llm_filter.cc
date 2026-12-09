@@ -1728,6 +1728,11 @@ static void apply_dict_lex(Engine *engine) {
 
   // 整句读音/规范形先验（2026-12-07）：<方案>/sentence_bias.tsv。
   // A/B：RIME_LLM_SENT_BIAS=0 关（先验与 n-gram 都不启用，缓存按无先验键）。
+  // **形码不装**（2026-12-09 修）：先验表的键是「字 + 拼音读音」，形码的
+  // 字码是字母串，会与拼音字面撞键——巧码二码评测里 `C 的 di -12.0`（拼音
+  // 「的读 di 极不可能」）被当成「的的形码 di」的先验，的每处 -12 → beam
+  // 全句把 的 判给同码的 图/帆/峰/岁（wx1000 的 113 个错句里 的→图 59 次，
+  // 关掉先验后前 100 句 SER 9.0%→3.0%）。形码无多音问题，先验本就无意义。
   static const bool k_sent_bias = []() {
     const char *e = getenv("RIME_LLM_SENT_BIAS");
     return !(e && e[0] == '0');
@@ -1736,7 +1741,8 @@ static void apply_dict_lex(Engine *engine) {
   bpath[0] = '\0';
   llm_asset_path("sentence_bias.tsv", bpath, sizeof(bpath));
   const std::string prior_path =
-      (k_sent_bias && bpath[0]) ? std::string(bpath) : std::string();
+      (k_sent_bias && !g_xingma && bpath[0]) ? std::string(bpath)
+                                             : std::string();
   rime_llm_dict_lex::PriorTable prior;
   if (!prior_path.empty() &&
       !rime_llm_dict_lex::LoadPriorTable(prior_path, &prior)) {
