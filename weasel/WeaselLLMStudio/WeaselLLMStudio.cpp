@@ -2685,6 +2685,8 @@ struct Row {
   std::wstring pf;             // v5: 旧修正分 λ（负分幅度, 0=未命中）
   std::wstring sdelta;         // v6: 有符号 CE 偏置（+200/+100/-5/0）
   std::wstring seg;            // v7: token 边界段显（cm/ak；空=显示原词）
+  // v10（2026-12-09，整句直通）：层内 beam 命中 / 名次 / 单字非整读层
+  std::wstring whit, wrank, wtier;
   bool win0 = false;  // 尾窗透传（灰字）
 };
 // 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / CE（总 CE = 逐 token 求和）
@@ -2702,6 +2704,9 @@ struct Inv {
   std::vector<Row> rows;
   std::vector<SentRow> sent;
   std::vector<BeamRow> beam;  // v9: 整句模式区（B 行）
+  // v10（2026-12-09）：beam 用户词频状态 + 首选路径命中词（U 行）
+  std::wstring uf_on, uf_tick, uf_hits, uf_bonus, rank_n;
+  std::vector<BeamRow> uf;
   int seq = 0;   // 推理序号：合并流行经它关联回本调用（2026-11-17）
 };
 static std::deque<Inv> g_invs;          // 最近 50 次调用（新的在尾）
@@ -2978,6 +2983,29 @@ static std::wstring word_txt(const Row &r) {
   return base;
 }
 
+// 词列（协议 v10，2026-12-09）：在段显/原词前加证据标签——
+//   P1  = beam 候选 1（首选句置顶槽，避免与引擎首选混淆）
+//   B<n> = 层内 beam 命中，n = rank_words 名次（1 基）
+//   T1  = 单字前缀简拼/纠错层（排序里排在整读之后）
+//   ◇   = OOV 注入词（v9，紧跟词面）
+// 标签只加在格内文本、不单独占列（Studio 右列网格宽度已满）。
+static std::wstring word_cell(const Inv &inv, const Row &r) {
+  std::wstring pre;
+  bool p1 = false;
+  for (const auto &b : inv.beam)
+    if (b.slot == L"候选1" && b.text == r.word) {
+      p1 = true;
+      break;
+    }
+  if (p1) pre += L"P1 ";
+  if (r.whit == L"1" && !r.wrank.empty() && r.wrank != L"0")
+    pre += L"B" + r.wrank + L" ";
+  if (r.wtier == L"1") pre += L"T1 ";
+  std::wstring base = r.seg.empty() ? r.word : r.seg;
+  if (r.type == L"llm_oov") base = L"◇" + base;
+  return pre + base;
+}
+
 static void fill_grid(const Inv &inv) {
   ListView_DeleteAllItems(h_grid);
   ColW w;
@@ -2993,7 +3021,7 @@ static void fill_grid(const Inv &inv) {
     it.pszText = nb;
     it.lParam = (LPARAM)(r.win0 ? 1 : 0);
     int at = ListView_InsertItem(h_grid, &it);
-    std::wstring wtxt = word_txt(r);  // v9 ◇ 标记 → 返回值；必须落局部——
+    std::wstring wtxt = word_cell(inv, r);  // v10 标签 + ◇ → 返回值；必须落局部——
     // cells[] 存 c_str()，内联 word_txt(r).c_str() 会悬垂（临时亡 → 词列
     // 整列空白，2026-12-04 烟雾实测）
     std::wstring fu_txt = fused_proc(r, w.fu_l);
@@ -3044,7 +3072,7 @@ static std::wstring ce_sum_expr(const SentRow &r) {
 // （全自信标 ✓）；候选2 = 自信前缀@end。旧 T 行解析保留但不再驱动显示）
 static void fill_sent(const Inv &inv) {
   ListView_DeleteAllItems(h_sent);
-  if (inv.beam.empty()) {
+  if (inv.beam.empty() && inv.uf.empty() && inv.uf_on.empty()) {
     LVITEMW it = {};
     it.mask = LVIF_TEXT;
     it.iItem = 0;
@@ -3054,16 +3082,44 @@ static void fill_sent(const Inv &inv) {
     return;
   }
   int i = 0;
-  for (auto &b : inv.beam) {
+  auto add_row = [&](const BeamRow &b, bool sel) {
     LVITEMW it = {};
     it.mask = LVIF_TEXT | LVIF_PARAM;
     it.iItem = i;
     it.pszText = (LPWSTR)b.slot.c_str();
-    it.lParam = (LPARAM)(b.slot == L"候选1" ? 1 : 0);
+    it.lParam = (LPARAM)(sel ? 1 : 0);
     int at = ListView_InsertItem(h_sent, &it);
     ListView_SetItemText(h_sent, at, 1, (LPWSTR)b.text.c_str());
     ListView_SetItemText(h_sent, at, 2, (LPWSTR)b.conf.c_str());
     i++;
+  };
+  for (auto &b : inv.beam)
+    add_row(b, b.slot == L"候选1");
+  // 协议 v10（2026-12-09）：用户词频先验摘要 + 首选路径命中词（U 行）。
+  // 摘要一行把「开关 / 命中数 / bonus 合计 / 词池大小」压进文本+置信两列。
+  if (!inv.uf_on.empty()) {
+    const bool on = inv.uf_on == L"1";
+    double hits = 0, bonus = 0;
+    num_of(inv.uf_hits, hits);
+    num_of(inv.uf_bonus, bonus);
+    BeamRow s;
+    s.slot = L"先验";
+    if (!on) {
+      s.text = L"用户词频先验 关（RIME_LLM_BEAM_USERFREQ=0）";
+    } else if (hits <= 0) {
+      s.text = L"用户词频先验 开 · 本句无命中";
+    } else {
+      wchar_t b[96];
+      swprintf(b, 96, L"用户词频先验 开 · 命中 %d 词 +%.2f nats",
+               (int)hits, bonus);
+      s.text = b;
+    }
+    wchar_t c[64];
+    swprintf(c, 64, L"tick=%s · rank词 %s", inv.uf_tick.c_str(),
+             inv.rank_n.c_str());
+    s.conf = c;
+    add_row(s, false);
+    for (auto &u : inv.uf) add_row(u, false);
   }
 }
 
@@ -3284,6 +3340,12 @@ static void handle_line(const std::string &line) {
       r.tailw = u8w(f[21]);
     if (f.size() > 22)  // v9：候选类型（llm_oov = OOV 注入词）
       r.type = u8w(f[22]);
+    if (f.size() > 23)  // v10：层内 beam 命中（仅整句直通分支）
+      r.whit = u8w(f[23]);
+    if (f.size() > 24)  // v10：rank_words 名次（1 基，0=未命中）
+      r.wrank = u8w(f[24]);
+    if (f.size() > 25)  // v10：单字非整读层标记（1=前缀简拼/纠错）
+      r.wtier = u8w(f[25]);
     g_invs.back().rows.push_back(std::move(r));
     if (!g_paused) {
       if (g_view == (int)g_invs.size() - 1) update_current();
@@ -3317,6 +3379,26 @@ static void handle_line(const std::string &line) {
       p.conf = L"自信前缀";
       g_invs.back().beam.push_back(std::move(p));
     }
+    // 协议 v10（2026-12-09）：用户词频先验状态（尾五字段）
+    if (f.size() > 12) {
+      Inv &inv = g_invs.back();
+      inv.uf_on = u8w(f[8]);
+      inv.uf_tick = u8w(f[9]);
+      inv.uf_hits = u8w(f[10]);
+      inv.uf_bonus = u8w(f[11]);
+      inv.rank_n = u8w(f[12]);
+    }
+    if (!g_paused && g_view == (int)g_invs.size() - 1) update_current();
+    return;
+  }
+  if (f[0] == "U" && f.size() >= 8 && !g_invs.empty()) {
+    // 协议 v10（2026-12-09）：首选路径上的用户词频命中词。
+    // 槽位 U<序号> / 文本「词  slice」/ 置信「eff=.. +bonus」
+    BeamRow u;
+    u.slot = L"U" + u8w(f[3]);
+    u.text = u8w(f[4]) + (f[5].empty() ? L"" : L"  " + u8w(f[5]));
+    u.conf = L"eff=" + u8w(f[6]) + L"  +" + u8w(f[7]) + L" nats";
+    g_invs.back().uf.push_back(std::move(u));
     if (!g_paused && g_view == (int)g_invs.size() - 1) update_current();
     return;
   }

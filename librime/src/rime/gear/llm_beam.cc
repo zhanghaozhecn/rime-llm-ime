@@ -76,6 +76,9 @@ struct SEdge {
   // 2026-12-09 纠错实验：该 token 边途经的编辑数 / 最后一个编辑的音节起点
   int edits = 0;
   int last_edit = -1;
+  // 2026-12-10 OOV 生成门：该 token 的码是否**完整全拼**（途经音节边全为
+  // type 0 全拼、无纠错编辑）。false = 含简拼/补全/模糊边——OOV 池不收录。
+  bool full = false;
 };
 
 struct Hyp {
@@ -100,6 +103,8 @@ struct Hyp {
   // 2026-12-09 纠错实验：累计编辑数 / 最后编辑位置（分配策略与日志用）
   int edits = 0;
   int last_edit = -1;
+  // 2026-12-10 OOV 生成门：路径上全部 token 是否完整全拼（见 SEdge.full）
+  bool all_full = true;
   double total() const { return lm + chan; }
 };
 
@@ -118,6 +123,7 @@ struct CacheHyp {
   int src_pos = 0;
   int edits = 0;
   int last_edit = -1;
+  bool all_full = true;   // 2026-12-10 OOV 生成门（同 Hyp.all_full）
 };
 
 struct CacheState {
@@ -1154,6 +1160,18 @@ bool Beam::RunLocked(const std::string &code,
         continue;
       syl_ext[(size_t)le.start].push_back({le.end, le.syllable, le.type, edge_penalty(le.type), false});
       have_ext = true;
+      // 诊断（RIME_LLM_LAT_DBG=1）：零声母音节边在输入里的实际切片——
+      // 显式 ' 与隐式切分（xian = xi+an）在「OOV 完整全拼」门下的区分依据。
+      static const bool lat_dbg = [] {
+        const char *e = getenv("RIME_LLM_LAT_DBG");
+        return e && e[0] == '1';
+      }();
+      if (lat_dbg) {
+        beam_log("lat: %d-%d syl=%s type=%d slice='%s'", le.start, le.end,
+                 le.syllable.c_str(), le.type,
+                 code.substr((size_t)le.start,
+                             (size_t)(le.end - le.start)).c_str());
+      }
     }
   }
   for (int st = 0; st < n; st++) {
@@ -1300,6 +1318,25 @@ bool Beam::RunLocked(const std::string &code,
   }
 
   // ── token 边（trie × 音节格），按 (tid,end) 去重取最大 chan ──
+  // OOV「完整全拼」更严口径（2026-12-10 用户令，A/B RIME_LLM_OOV_ZERO_APOS=0）：
+  // 零声母音节（a/e/o 开头）只有输入里显式带 ' 才算完整全拼——隐式切分
+  // （xian = xi+an、fangan = fang+an）有歧义，不生成 OOV。只影响 OOV 池
+  // （full 标记），不影响 rank_words 与 beam 搜索本身。
+  static const bool zero_apos = [] {
+    const char *e = getenv("RIME_LLM_OOV_ZERO_APOS");
+    return !(e && e[0] == '0');
+  }();
+  auto edge_full = [&](int st, const SylEdge &e) {
+    if (e.type != 0 || e.typo) return false;
+    if (zero_apos && !e.syl.empty()) {
+      const char c0 = e.syl[0];
+      if (c0 == 'a' || c0 == 'e' || c0 == 'o')
+        // 显式分隔：零声母音节边前一字符是 '（Rime 把 ' 吸进前一个音节
+        // 的切片，如 xi' | an；官方 xi'an 顶部即 西安）。行首零声母无 '。
+        return st > 0 && code[(size_t)st - 1] == '\'';
+    }
+    return true;
+  };
   std::vector<std::vector<SEdge>> edges((size_t)n);
   for (int st = 0; st < n; st++) {
     if (syl[(size_t)st].empty()) continue;
@@ -1310,18 +1347,21 @@ bool Beam::RunLocked(const std::string &code,
       float pen;
       int edits;
       int last_edit;
+      bool full;   // 2026-12-10：本路径全为完整全拼音节边
     };
     std::vector<St> stack;
     for (const auto &e : syl[(size_t)st]) {
       auto it = s.trie[0].child.find(e.syl);
       if (it != s.trie[0].child.end())
         stack.push_back({e.end, it->second, 1, e.cost,
-                         e.typo ? 1 : 0, e.typo ? st : -1});
+                         e.typo ? 1 : 0, e.typo ? st : -1,
+                         edge_full(st, e)});
     }
     struct Best {
       float chan;
       int edits;
       int last_edit;
+      bool full;   // 任一到达路径为完整全拼（OOV 生成门）
     };
     std::unordered_map<uint64_t, Best> best;
     // 状态记忆化（2026-12-04 词典读音表）：同一 (trie 节点, code 位置)
@@ -1329,13 +1369,15 @@ bool Beam::RunLocked(const std::string &code,
     // (tid,end)→max(chan) 无增益，直接剪（否则 4^n 调组合把 walk 炸到
     // 秒级，实测 terra 换表后逐键 2.3s → 剪后回落）。
     // 2026-12-09：键加 edits 维（不同编辑数的路径保留各自标签，分配策略用）。
+    // 2026-12-10：再加 full 位（全拼/简拼路径的 full 标记不能互相覆盖）。
     std::unordered_map<uint64_t, float> visited;
     while (!stack.empty()) {
       St x = stack.back();
       stack.pop_back();
       uint64_t vk = ((uint64_t)x.node << 40) |
                     ((uint64_t)(uint32_t)x.cur << 8) |
-                    (uint64_t)(x.edits & 0xff);
+                    (uint64_t)(x.edits & 0x7f) |
+                    (x.full ? 0x80ull : 0ull);
       auto vit = visited.find(vk);
       if (vit != visited.end()) {
         if (x.pen <= vit->second) continue;
@@ -1351,9 +1393,17 @@ bool Beam::RunLocked(const std::string &code,
         if (s.trad[(size_t)tid]) c -= 4.80f;
         uint64_t key = ((uint64_t)tid << 32) | (uint32_t)x.cur;
         auto it = best.find(key);
-        if (it == best.end() || c > it->second.chan ||
-            (c == it->second.chan && x.edits < it->second.edits))
-          best[key] = {c, x.edits, x.last_edit};
+        if (it == best.end()) {
+          best[key] = {c, x.edits, x.last_edit, x.full};
+        } else {
+          // full 跨路径 OR：全拼路径即便不是最高 chan 也算「该词码可全拼」
+          const bool any_full = it->second.full || x.full;
+          if (c > it->second.chan ||
+              (c == it->second.chan && x.edits < it->second.edits))
+            it->second = {c, x.edits, x.last_edit, any_full};
+          else
+            it->second.full = any_full;
+        }
       }
       if (x.depth < kMaxDepth && x.cur < n) {
         for (const auto &e : syl[(size_t)x.cur]) {
@@ -1361,7 +1411,8 @@ bool Beam::RunLocked(const std::string &code,
           if (it != s.trie[(size_t)x.node].child.end())
             stack.push_back({e.end, it->second, x.depth + 1, x.pen + e.cost,
                              x.edits + (e.typo ? 1 : 0),
-                             e.typo ? x.cur : x.last_edit});
+                             e.typo ? x.cur : x.last_edit,
+                             x.full && edge_full(x.cur, e)});
         }
       }
     }
@@ -1379,7 +1430,7 @@ bool Beam::RunLocked(const std::string &code,
       edges[(size_t)st].push_back({(uint32_t)(kv.first >> 32),
                                    (int)(uint32_t)(kv.first & 0xffffffffu),
                                    kv.second.chan, kv.second.edits,
-                                   kv.second.last_edit});
+                                   kv.second.last_edit, kv.second.full});
     std::sort(edges[(size_t)st].begin(), edges[(size_t)st].end(),
               [](const SEdge &a, const SEdge &b) {
                 if (a.end != b.end) return a.end < b.end;
@@ -1549,6 +1600,7 @@ bool Beam::RunLocked(const std::string &code,
           h.src_pos = ch.src_pos;
           h.edits = ch.edits;
           h.last_edit = ch.last_edit;
+          h.all_full = ch.all_full;
           static const bool no_state = [] {
             const char *e = getenv("RIME_LLM_BEAM_NOSTATE");
             return e && e[0] == '1';
@@ -1583,9 +1635,13 @@ bool Beam::RunLocked(const std::string &code,
   // 终端的词级 piece 完成项，按路径质量 alpha（= h.total()，含繁体/通道罚）
   // 收集——OOV 注入的池原料，fill 时跨路径 logaddexp 合并并算 share。
   std::vector<WordCand> word_cands;
-  auto emit_word = [&](const SEdge &e, int wstart, double alpha) {
+  // full 标记：该 token（多 piece 拼词取全部 piece）码是否完整全拼。
+  // 2026-12-10 用户令：OOV 池只收 full=true（编码含简拼/补全/模糊不注入）；
+  // rank_words 层内提权池不过滤，简拼输入照常参与排序提权。
+  auto emit_word = [&](const SEdge &e, int wstart, double alpha, bool full) {
     if (s.sent_words <= 0) return;
-    word_cands.push_back({s.tok_text[(size_t)e.tid], wstart, e.end, alpha, 0.0});
+    word_cands.push_back(
+        {s.tok_text[(size_t)e.tid], wstart, e.end, alpha, 0.0, 1, full});
   };
   if (!rl.empty() && !edges[0].empty()) {
     // 根行归一化（免费行扩容）：根假设每步的绝对 CE 用动态行 lse 折算
@@ -1642,8 +1698,9 @@ bool Beam::RunLocked(const std::string &code,
       h.src_pos = 0;
       h.edits = e.edits;
       h.last_edit = e.last_edit;
+      h.all_full = e.full;
       buckets[(size_t)e.end].push_back(std::move(h));
-      emit_word(e, 0, (double)(lp + e.chan));
+      emit_word(e, 0, (double)(lp + e.chan), e.full);
     }
   }
 
@@ -1692,6 +1749,7 @@ bool Beam::RunLocked(const std::string &code,
           ex.state_logits = h.state_logits;
           ex.edits = h.edits;
           ex.last_edit = h.last_edit;
+          ex.all_full = h.all_full;
         }
         ex.lm = merged - ex.chan;
       }
@@ -1716,6 +1774,7 @@ bool Beam::RunLocked(const std::string &code,
         ch.src_pos = p.src_pos;
         ch.edits = p.edits;
         ch.last_edit = p.last_edit;
+        ch.all_full = p.all_full;
         next_out[(size_t)p.src_pos].push_back({pos, std::move(ch)});
       }
     }
@@ -2061,6 +2120,54 @@ bool Beam::RunLocked(const std::string &code,
         out->sentences.push_back(std::move(sent));
       }
       out->n_tokens = (int)top.tseq.size();
+      // 每句置信（2026-12-10）：终态位置快照（pos_hyps[code_len]，权重 = lm，
+      // 与 pj 同口径）里各句文本的质量占比。p_1 与 pfull 同源（token 边界
+      // 前缀 = 全句），可直接给候选 2 的「前缀 vs 第二句」决策标定用。
+      out->sentence_p.clear();
+      {
+        const auto &fs = pos_hyps[(size_t)code.size()];
+        double mx = -1e300;
+        for (const auto &kv : fs)
+          if (kv.second > mx) mx = kv.second;
+        double tot = 0.0;
+        for (const auto &kv : fs) tot += std::exp(kv.second - mx);
+        for (const auto &sent : out->sentences) {
+          double m = 0.0;
+          for (const auto &kv : fs)
+            if (kv.first == sent.text) m += std::exp(kv.second - mx);
+          out->sentence_p.push_back(tot > 0.0 ? m / tot : 0.0);
+        }
+      }
+      // 用户词频先验调试（2026-12-09 控制台协议 v10）：沿首选路径按终态
+      // token 边界重算 (eff, bonus)——与边生成同式（uf_bonus 是纯函数，
+      // 本键账本未变），只记 bonus>0 的多字词。uf_entries = 镜像 (词,码)
+      // 记录总数（0 = 空账本）。B/U 行数据源。
+      out->uf_on = s.uf_on;
+      out->uf_tick = s.uf_now;
+      out->uf_hits.clear();
+      {
+        std::lock_guard<std::mutex> lk(s.uf_mu);
+        size_t ne = 0;
+        for (const auto &kv : s.uf) ne += kv.second.size();
+        out->uf_entries = ne;
+      }
+      if (s.uf_on) {
+        for (size_t j = 0; j < top.tseq.size(); j++) {
+          const int st0 = j ? top.pend[j - 1] : 0;
+          const int en = top.pend[j];
+          if (en <= st0 || st0 < 0 || (size_t)en > code.size()) continue;
+          const std::string &w = s.tok_text[top.tseq[j]];
+          const float b = s.uf_bonus(w, code, st0, en);
+          if (b <= 0.0f) continue;
+          UserHit h;
+          h.text = w;
+          h.start = st0;
+          h.end = en;
+          h.eff = s.uf_eff(w, code, st0, en);
+          h.bonus = b;
+          out->uf_hits.push_back(std::move(h));
+        }
+      }
       // 免费行扩容（2026-12-05）：导出终态活性假设（token 路径 + 每步绝对
       // CE）——词候选 token 序列为某条路径前缀时，score_batch 零 decode 取
       // CE。与 sentences 同一批假设（total 降序）；cap 32。
@@ -2113,6 +2220,7 @@ bool Beam::RunLocked(const std::string &code,
             const double a = ex.alpha, b = w.alpha;
             const double mx = (std::max)(a, b);
             ex.alpha = mx + std::log(std::exp(a - mx) + std::exp(b - mx));
+            ex.full = ex.full || w.full;   // 任一全拼路径 → 可作 OOV
           }
         }
         for (auto &w : merged) {
@@ -2134,6 +2242,8 @@ bool Beam::RunLocked(const std::string &code,
         std::unordered_map<std::string, int> span_cnt;
         for (const auto &w : merged) {
           if ((int)out->words.size() >= s.sent_words) break;
+          // 2026-12-10 用户令：OOV 池只收完整全拼词（简拼/补全/模糊不注入）
+          if (!w.full) continue;
           std::string skey = std::to_string(w.start);
           skey += "\x1f";
           skey += std::to_string(w.end);
@@ -2325,6 +2435,9 @@ bool Beam::RunLocked(const std::string &code,
         h.edits = active[(size_t)i].edits + e.edits;
         h.last_edit =
             e.last_edit >= 0 ? e.last_edit : active[(size_t)i].last_edit;
+        // 2026-12-10 OOV 生成门：整条路径（含本 token）必须完整全拼
+        const bool cur_full = active[(size_t)i].all_full && e.full;
+        h.all_full = cur_full;
         // alpha = h.total()（h.lm+h.chan，经父路径累积）——h 下一行即 move，
         // 先按父假设显式算好（2026-12-04 OOV：步内分 → 路径质量）。
         const double walpha = active[(size_t)i].lm + (double)step_lp +
@@ -2333,6 +2446,8 @@ bool Beam::RunLocked(const std::string &code,
         // 1..N-1 个父 token 拼接成词——「span 限定的 beam 自身 k-best 路径」
         // （memory §6 原定案），零额外 decode；同一假设各深度共享 alpha/
         // share，(text,start,end) 在 fill 时合并。h 此处尚未 move。
+        // 2026-12-10：full 标记 = 整条路径是否完整全拼（OOV 池门；rank 池
+        // 仍全收）。
         if (s.oov_pieces > 1 && s.sent_words > 0) {
           const int m2 = (int)h.tseq.size();
           for (int p = 2; p <= s.oov_pieces; p++) {
@@ -2343,11 +2458,11 @@ bool Beam::RunLocked(const std::string &code,
             for (int j = b; j < m2; j++)
               wt += s.tok_text[(size_t)h.tseq[(size_t)j]];
             word_cands.push_back(
-                {std::move(wt), wstart, e.end, walpha, 0.0, p});
+                {std::move(wt), wstart, e.end, walpha, 0.0, p, cur_full});
           }
         }
         buckets[(size_t)e.end].push_back(std::move(h));
-        emit_word(e, pos, walpha);
+        emit_word(e, pos, walpha, cur_full);
       }
     }
   }
