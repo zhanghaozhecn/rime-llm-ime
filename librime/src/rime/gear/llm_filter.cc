@@ -9297,13 +9297,16 @@ void LlmRerankTranslation::Collect() {
                     (int)istop[i], ntok[i], (long long)seg_start_, (int)inq[i]);
           }
         }
-        // 2026-12-10 LTR 树模型排序（用户令：把 span/类型/CE/beam 命中/置信
-        // 全部作为特征交给 LambdaMART，替代手写分层；A/B RIME_LLM_SENT_LTR=1）。
-        // 特征顺序 = 研究库训练集（probe-scratch/ltr）；输入名次 i/i_norm/
-        // i_rev 实测会主导并退化为“模仿引擎序”，未入模。
+        // 2026-12-10 LTR 树模型排序（用户令：把 span/类型/CE/beam 命中/置信/
+        // 用户词频全部作为特征交给 LambdaMART，替代手写分层）。**默认开**：
+        // 同日公平复核确认用户词频有效（同 65 轮：with-uf valid top1 81.3%
+        // vs no-uf 77.3%，mean rank 0.52 vs 0.59）→ 只保留 with-uf 模型。
+        // A/B：RIME_LLM_SENT_LTR=0 回手写分层。特征顺序 = 研究库训练集
+        // （probe-scratch/ltr）；输入名次 i/i_norm/i_rev 实测会主导并退化为
+        // “模仿引擎序”，未入模。
         static const bool ltr_on = [] {
           const char *e = getenv("RIME_LLM_SENT_LTR");
-          return e && e[0] == '1';
+          return !(e && e[0] == '0');
         }();
         std::vector<double> ltr_sc;
         if (ltr_on) {

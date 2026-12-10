@@ -1,7 +1,19 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
-> **2026-12-10 已发版 v2026.12.10-1**——
-> - **层内重排扩到全窗口**（12-09 只重排满覆盖）：收集窗口内全部候选按
+> **2026-12-10 已发版 v2026.12.10-3**——
+> - **整句候选排序 = LTR 树模型（默认开，2026-12-10 用户令）**：直通模式下
+>   候选 1/2 之外的**全部候选**按 LightGBM LambdaMART 分数降序（36 特征 =
+>   span/类型/CE/beam 命中/置信/用户词频；输入名次 i 故意不入模，避免模仿
+>   引擎序）。CE 证据 = 免费行（beam 路径前缀 / 单 token 根行）+ 未覆盖者一次
+>   CE2+CE3 批量补算。**用户词频有效性公平复核**（同 65 轮：with-uf valid
+>   top1 81.3% / mean rank 0.52 / actions 157 vs no-uf 77.3% / 0.59 / 158）
+>   → 只保留 with-uf 模型。69 句 wx1000 失败集实际跑：LTR=0 135 动作/rank0 60
+>   → LTR=1 **129 动作 / rank0 72 / rank≥5 归零**，步数不变。A/B
+>   `RIME_LLM_SENT_LTR=0` 回手写分层。
+> - **v2026.12.10-2：字词 CE 固定 20 行/步**（CE2+CE3 两步；`ce_cands` 退出
+>   配置面，控制台删「评分候选数」）+ **bench_threads 生产口径**（20×3-token、
+>   CE2+CE3、ctx=0）。
+> - **v2026.12.10-1：层内重排扩到全窗口**（12-09 只重排满覆盖）：收集窗口内全部候选按
 >   **span 降序 → 精确在联想前 → 单字整读层 → beam 命中名次**排序，层间
 >   顺序不变；A/B `RIME_LLM_SENT_WORDRANK=0`。
 > - **OOV 生成收窄 + 不再恒尾 + 默认开**：`Result.words` 只收**完整全拼**词
@@ -13,10 +25,10 @@
 >   `Result.paths` 每步绝对 CE；**单 token 候选 → ctx 根行 CE1**（零 decode，
 >   n=1 时恰为加权 CE）。beam 首选句恒层内第一；未覆盖者不前移。
 >   A/B `RIME_LLM_SENT_FREECE=0`；诊断 `RIME_LLM_CE_PROBE=1`。
-> - **CE2 补算默认开（用户令：不绑 OOV 条件）**：未被免费行覆盖的 ≥2-token
->   候选批量补 CE——`RIME_LLM_SENT_CESTEPS=2`（0=关；**默认 2**）一次 step2
->   批 ≈6–20ms/键（候选数弱相关，q≤32）；3/4 步可配但 wx1000 失败集无额外
->   收益。0 成本近似 `RIME_LLM_SENT_CE1SUM=1`（逐 token 根行 CE1 加权和）
+> - **CE2/CE3 补算默认开（用户令：不绑 OOV 条件）**：未被免费行覆盖的 ≥2-token
+>   候选批量补 CE——`RIME_LLM_SENT_CESTEPS`（0=关；**默认 3** = CE1-3，覆盖全部
+>   2+ token 候选）一次 step2+step3 批 ≈6–20ms/键（候选数弱相关，q≤32）；4 步
+>   可配但无收益。0 成本近似 `RIME_LLM_SENT_CE1SUM=1`（逐 token 根行 CE1 加权和）
 >   仅保留作 A/B（弱于真 CE2）。
 > - **层间混排实验（结论：不做）**：`RIME_LLM_SENT_MIX=1` 取消 span 分层、
 >   同起点按 `CE + λ·覆盖字母数` 跨层比较（`RIME_LLM_SENT_MIX_LEN`）。
