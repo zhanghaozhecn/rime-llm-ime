@@ -1,6 +1,26 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
-> **2026-12-10 已发版 v2026.12.10-3**——
+> **2026-12-10 已发版 v2026.12.10-5**——
+> - **候选池 64→200 条 / 收集预算 30→10ms / 超出按引擎原序 drain**
+>   （默认 10ms·512 条；`RIME_LLM_COLLECT_*`、`RIME_LLM_DRAIN*` 可调）。
+>   雾凇 `yi`：引擎 841 → 菜单 712（旧 64）；collect_loop 200 条仅 0.6ms，
+>   10ms 预算不 binding。295 句 A/B top1 86.9% 相同、最坏键 336→200ms。
+> - **LTR 树模型重训为 62 维**（新候选池 761 组 / 55,219 行，71 树）：
+>   base36 + **CE 分量(8)** + **句子前缀质量族(16)** + **beam share(2)**；
+>   消融证明同终点 CE 分布（ss 9 维）有害，**剔除**。valid top1 80.25% /
+>   mean rank 0.503 / actions 164；step_sim 与旧模型持平（+1 动作级）。
+> - **插件版同批**：lua 特征构造扩到 62 维（CE 分量 / 句子前缀族 / share），
+>   `smoke_beam_filter` 27/27、`smoke_ltr` 新模型逐位对拍、`smoke_live_passthrough`
+>   13/13、`smoke_dict_lex` 13/13。
+>
+> **上一版 v2026.12.10-4**：①早段加宽默认 pos≤6→4（A/B top1 不变、rows max
+> 166→100、ms max 356→208；`RIME_LLM_BEAM_WIDEN_*` 可调）；②双句差异高亮
+> （候选 1/2 都是组句槽位时，第二句与第一句不同的字用
+> `style/sent_diff_text_color`（默认珊瑚红）标出；`RimeGetCandidateDiff` +
+> 候选 Text.attributes + WeaselPanel 分段绘制；前缀槽/旧协议兼容；插件版
+> 官方 rime.dll 无导出自动关）。
+>
+> **上一版 v2026.12.10-3**——
 > - **整句候选排序 = LTR 树模型（默认开，2026-12-10 用户令）**：直通模式下
 >   候选 1/2 之外的**全部候选**按 LightGBM LambdaMART 分数降序（36 特征 =
 >   span/类型/CE/beam 命中/置信/用户词频；输入名次 i 故意不入模，避免模仿
