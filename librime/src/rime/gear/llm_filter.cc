@@ -6411,12 +6411,25 @@ void LlmRerankTranslation::Collect() {
   // 一次性完整翻译所有候选——朙月大词库的候选爆炸主要来自连续声母简拼
   // （全拼串的 completion 有限，简拼串海量），单码秒级 CPU
   // （enabled=false 对照实测 40 倍差）→ 每键卡死。
-  // 双重限制：上限 + **30ms 时间预算**（个数闸管收多少、预算闸管贵不
+  // 双重限制：上限 + **10ms 时间预算**（个数闸管收多少、预算闸管贵不
   // 贵；深枚举的单次 Peek 内部秒级、预算无法打断——必须在深枚举发起前
   // 拦住）。2026-11-25：上限 16 → 64（覆盖档位配额需要更深的候选池；
   // 实测同一码拉 1 条与 64 条耗时相同——开销在译文构造，不在逐个取候选）。
-  constexpr size_t kMaxCollect = 64;
-  const auto collect_budget = std::chrono::milliseconds(30);
+  // 2026-12-10 用户令：上限 64 → 200（全拼类码余量充足），预算 30ms →
+  // 10ms（兜住简拼深枚举；超出部分由下方 drain 按引擎序补回）。
+  // A/B/回退用 env：RIME_LLM_COLLECT_MAX（200）/ RIME_LLM_COLLECT_MS（10）。
+  static const size_t kMaxCollect = [] {
+    const char *e = getenv("RIME_LLM_COLLECT_MAX");
+    int v = e ? atoi(e) : 200;
+    if (v < 1) v = 1;
+    if (v > 4096) v = 4096;
+    return (size_t)v;
+  }();
+  static const auto collect_budget = std::chrono::milliseconds([] {
+    const char *e = getenv("RIME_LLM_COLLECT_MS");
+    int v = e ? atoi(e) : 10;
+    return v < 0 ? 0 : v;
+  }());
   const auto collect_start = std::chrono::steady_clock::now();
   for (size_t n = 0; n < kMaxCollect; n++) {
     if (std::chrono::steady_clock::now() - collect_start > collect_budget)
@@ -6432,6 +6445,17 @@ void LlmRerankTranslation::Collect() {
       continue;
     }
     allc.push_back(cand);
+  }
+  // 收集段耗时/条数（2026-12-10 调参：区分"收集循环"与 Collect 总耗时的
+  // 唯一口径；CE_PROBE=1 才打印）
+  {
+    const char *e = getenv("RIME_LLM_CE_PROBE");
+    if (e && e[0] == '1')
+      fprintf(stderr, "collect_loop: %.1fms n=%zu\n",
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - collect_start)
+                  .count(),
+              allc.size());
   }
   // engine_top 用引擎原序（组句注入前捕获；语料 W 的 engine_top 字段口径不变）
   std::vector<std::string> engine_vec = texts_of(allc, 10);
@@ -9687,6 +9711,48 @@ void LlmRerankTranslation::Collect() {
         out.push_back(c);
     }
     candidates_.swap(out);
+    // 2026-12-10 用户令：收集上限（kMaxCollect=200 / 10ms）之外的候选**按
+    // 引擎原序补回菜单尾部**，不再丢弃。独立预算防简拼深枚举回归 2026-11-22
+    // 卡死（全量枚举单码秒级）：默认 10ms / 512 条，env 可调；=0 关。
+    //   RIME_LLM_DRAIN（默认 1）/ RIME_LLM_DRAIN_MS（10）/ RIME_LLM_DRAIN_MAX（512）
+    static const bool drain_on = [] {
+      const char *e = getenv("RIME_LLM_DRAIN");
+      return !(e && e[0] == '0');
+    }();
+    static const int drain_ms = [] {
+      const char *e = getenv("RIME_LLM_DRAIN_MS");
+      int v = e ? atoi(e) : 10;
+      return v < 0 ? 0 : v;
+    }();
+    static const size_t drain_max = [] {
+      const char *e = getenv("RIME_LLM_DRAIN_MAX");
+      int v = e ? atoi(e) : 512;
+      return v <= 0 ? (size_t)512 : (size_t)v;
+    }();
+    if (drain_on) {
+      const auto drain_t0 = std::chrono::steady_clock::now();
+      size_t added = 0;
+      while (added < drain_max) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - drain_t0)
+                .count() > (long long)drain_ms)
+          break;
+        auto cand = translation_ ? translation_->Peek() : nullptr;
+        if (!cand) break;
+        translation_->Next();
+        if (cand_text_garbage(cand->text())) continue;
+        candidates_.push_back(cand);
+        added++;
+      }
+      log_msg("drain: added=%zu total=%zu", added, candidates_.size());
+      const char *dp = getenv("RIME_LLM_CE_PROBE");
+      if (dp && dp[0] == '1')
+        fprintf(stderr, "drain: %.1fms added=%zu total=%zu\n",
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - drain_t0)
+                    .count(),
+                added, candidates_.size());
+    }
     // 2026-11-30 修（万象词典下整句模式「相同的字显示多个」）：sent_ce
     // 换选后的组句文本 B 往往同时存在于引擎池（万象 2.18M 词条把整句
     // 也收了）——注入只替换了初始显示句 A，B 的引擎候选仍在。最终按
