@@ -1,6 +1,16 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
-> **2026-12-10 已发版 v2026.12.10-5**——
+> **2026-12-10 已发版 v2026.12.10-6**——
+> - **llama.cpp 升级**：`b12388`+17（2026-11-15）→ **`758aae5ae`**
+>   （2026-12-10，llama.cpp 1.1.1-dev / ggml 1.2.0，746 commits）。本机补丁
+>   保留 CE_LSE 图内算子 + `llama_get_ce_lse`、decode phase/线程旋钮；
+>   原 qwen4 词表改动上游已合入。`build-mt`/`build` 与 GPU 两树同 HEAD 重编。
+> - **性能未倒退**：295 句逐键 top1 86.9% 不变；每键 mean 52.3–52.9ms
+>   （旧 52.6–53.2），p95/max 不升；CE 105,480 个同名候选 max|Δ|=0.04。
+> - 载荷 rime.dll **`abea37d1`**、bench_threads `50fa13a3`；setup
+>   15,773,967 B sha1 `7d194d89`。
+>
+> **上一版 2026-12-10 v2026.12.10-5**——
 > - **候选池 64→200 条 / 收集预算 30→10ms / 超出按引擎原序 drain**
 >   （默认 10ms·512 条；`RIME_LLM_COLLECT_*`、`RIME_LLM_DRAIN*` 可调）。
 >   雾凇 `yi`：引擎 841 → 菜单 712（旧 64）；collect_loop 200 条仅 0.6ms，
