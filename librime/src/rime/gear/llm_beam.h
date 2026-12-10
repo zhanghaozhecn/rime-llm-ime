@@ -124,6 +124,9 @@ struct Result {
   };
   std::vector<PathRow> paths;
   double ms = 0.0;
+  // 首选句累计纠错编辑数（2026-12-11 按键内预算纠错）：>0 = 首位假设途经
+  // 编辑边（只在纠错搜索里非零；按键 baseline 路径恒 0）。
+  int top_edits = 0;
 };
 
 // 词典读音表条目（2026-12-04 llm_dict_lex 推导产物）：token id → 音节
@@ -163,6 +166,35 @@ class Beam {
   void SetCorrection(bool on);
   // 引擎 corrector 边（type 3）保留开关：只影响全拼剪枝，不生成 beam 自己的边。
   void SetCorrectionEngine(bool on);
+
+  // ── 按键内预算纠错（2026-12-11 用户令）──
+  // 用户澄清的「闲时」= **每键自己的时间余量**：每键计算量有多有少，少的时候
+  // 拿剩余预算跑一点纠错推理，超过每键总预算（默认 100ms）就截断。
+  // 实现：本键 baseline 跑完后，filter 用「预算 − 本键已用」换算尾部可重搜的
+  // 位置数 tail（tail = 余量 ÷ 每位置实测成本 EMA，自校准），在同一线程里跑
+  // 一次**增量**纠错搜索（复用本键刚写好的缓存，只重搜尾部 tail 个位置，带
+  // 编辑边）。结果直接进本键候选表。
+  //   · 不写增量缓存（cache 归按键路径；seq 池快照借用、跑完原样还原）
+  //   · 每位置检查 deadline → 超预算立刻截断（粒度 = 一个 decode batch）
+  //   · 只认 edits ≤ RIME_LLM_CORR_MAXEDITS（默认 1）的首选假设
+  //   · 总分比 baseline 首选句高 ≥ RIME_LLM_CORR_MARGIN（默认 2.0 nats）才算命中
+  // 开关 RIME_LLM_IDLE_CORR（默认 1）；形码关闭（filter 侧判定）。
+  // root_logits 非空 = unified ctx 路径（ctx KV 在共享池 seq 0）；空 =
+  // legacy 路径（空上文等），前缀 token 由 beam 自建（与 baseline 同源）。
+  struct CorrOut {
+    bool ok = false;
+    std::string text;      // 修正句（未命中时也有值，供日志）
+    double gain = 0.0;     // 相对 baseline 首选句的总分增益（nats）
+    int edits = 0;         // 首选假设累计编辑数
+    int tail = 0;          // 实际重搜的尾部位置数
+    double ms = 0.0;       // 本次纠错耗时
+  };
+  bool CorrectionRun(const std::string &code, const std::string &ctx,
+                     const std::vector<uint32_t> &ctx_ids,
+                     const std::vector<float> &root_logits,
+                     const std::vector<LatEdge> &lattice,
+                     const std::string &base_text, double base_total,
+                     double budget_ms, CorrOut *out);
 
   // 用户词频先验（2026-12-09 用户令）：整句模式 token 边加
   // β·log1p(eff(word, code_slice))——让 beam 组句贴合用户习惯，不新增

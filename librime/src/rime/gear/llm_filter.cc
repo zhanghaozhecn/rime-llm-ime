@@ -6498,6 +6498,11 @@ void LlmRerankTranslation::Collect() {
   // 行、CE2+ 补算复用同一 ctx。仅 beam ok 且 unified ctx 时非空。
   std::vector<float> beam_root_keep;
   std::vector<llama_token> beam_ctx_keep;
+  // 按键内预算纠错（2026-12-11）：legacy 路径（空上文/非 unified）的归一化
+  // 上文 + 本键起点时间（预算 = 每键总预算 − 已用）。
+  bool beam_legacy_ctx_ok = false;
+  std::string beam_ctx_str;
+  const auto t_sent = std::chrono::steady_clock::now();
   // CE step1 合批交接（2026-12-05）：整句块内填充，评分提交点消费
   //（函数作用域——提交点在本块之外）。
   std::shared_ptr<HandedStep1> hand;
@@ -6670,8 +6675,10 @@ void LlmRerankTranslation::Collect() {
       }
     }
     if (beam_ids.empty()) {
+      beam_ctx_str = normalize_ctx(ctx_);
+      beam_legacy_ctx_ok = true;
       ok = rime_llm_beam::Beam::Instance().Run(
-          input_, normalize_ctx(ctx_), lat ? &lat_edges : nullptr, &beam_res);
+          input_, beam_ctx_str, lat ? &lat_edges : nullptr, &beam_res);
     }
     if (ok && !beam_ids.empty() && !beam_root.empty()) {
       // 免费 CE1 源快照（36,864 floats ≈ 144KB/键，一次性拷贝；仅 unified
@@ -6741,7 +6748,60 @@ void LlmRerankTranslation::Collect() {
           break;
         }
       }
+      {
+        static const bool idle_dbg = [] {
+          const char *e = getenv("RIME_LLM_IDLE_DBG");
+          return e && e[0] == '1';
+        }();
+        if (idle_dbg) {
+          std::string fw;
+          for (const auto &c : allc)
+            if (c && c->start() == seg_start_ && c->end() == seg_end_) {
+              fw += "[" + c->type() + "]";
+              fw += c->text();
+              if (fw.size() > 160) break;
+            }
+          fprintf(stderr,
+                  "idle: code=%s full_word=%d allc=%zu bid=%zu root=%zu fw=%s\n",
+                  input_.c_str(), (int)has_full_word, allc.size(),
+                  beam_ids.size(), beam_root.size(), fw.c_str());
+        }
+      }
       const size_t full_off = (size_t)(seg_end_ - seg_start_);
+      // ── 按键内预算纠错（2026-12-11 用户令）──
+      // 本键 baseline 跑完，用「每键总预算 − 本键已用」的余量，在同一线程里
+      // 跑一次**尾部增量**纠错搜索；结果直接替换候选 1。超预算/超窗口即截断。
+      // 门：整句模式、非形码、有 ctx 来源（unified 根行或 legacy 上文）、
+      //    短码满覆盖词场景（has_full_word 且 <6 码）不动（词级选择归用户）。
+      std::string corr_text;
+      if (g_sentence_mode && !g_xingma &&
+          (!has_full_word || input_.size() >= 6)) {
+        static const bool corr_on = [] {
+          const char *e = getenv("RIME_LLM_IDLE_CORR");
+          return !(e && e[0] == '0');
+        }();
+        static const double corr_budget = [] {
+          const char *e = getenv("RIME_LLM_CORR_BUDGET_MS");
+          return (e && *e) ? atof(e) : 100.0;
+        }();
+        const double used = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_sent)
+                                .count();
+        const double left = corr_budget - used - 8.0;   // 给 CE 收尾留 8ms
+        const bool uni = !beam_ids.empty() && !beam_root.empty();
+        if (corr_on && left >= 20.0 && (uni || beam_legacy_ctx_ok)) {
+          rime_llm_beam::Beam::CorrOut co;
+          const bool hit = rime_llm_beam::Beam::Instance().CorrectionRun(
+              input_, beam_ctx_str, beam_ids,
+              uni ? beam_root : std::vector<float>(), lat_edges, top.text,
+              top.score, left, &co);
+          log_msg("corr: key code=%s used=%.1f left=%.1f tail=%d hit=%d "
+                  "fix='%s' gain=%.2f edits=%d ms=%.1f",
+                  input_.c_str(), used, left, co.tail, (int)hit,
+                  co.text.c_str(), co.gain, co.edits, co.ms);
+          if (hit) corr_text = co.text;
+        }
+      }
       if (has_full_word) {
         beam_unpinned = true;
         // 同文本（非 sentence）候选已在引擎列表 → 不重复注入；否则补一条，
@@ -6751,26 +6811,37 @@ void LlmRerankTranslation::Collect() {
         // 不可见（充电宝 实证：beam top=充电宝、engine 无、菜单无）。清空
         // 后同台语义才成立；pinned 路径照旧排除置顶句。
         gen_disp_text.clear();
+        const std::string &t1u = corr_text.empty() ? top.text : corr_text;
         bool dup = false;
         for (const auto &c : allc)
-          if (!cand_is_sentence(c) && c->text() == top.text) {
+          if (!cand_is_sentence(c) && c->text() == t1u) {
             dup = true;
             break;
           }
         if (!dup) {
-          auto c1 = add_cand(full_off, top.text, top.words);
+          auto c1 = add_cand(full_off, t1u, top.words);
           if (c1) allc.push_back(c1);
+          if (!corr_text.empty()) gen_disp_text = corr_text;
         }
         log_msg("beam: sents=%zu top='%s' full=%d unpinned(full_word) %.1fms",
                 beam_res.sentences.size(), top.text.c_str(),
                 beam_res.full_confident ? 1 : 0, beam_res.ms);
       } else {
-        // 候选 1：LLM 句（满覆盖）
-        auto c1 = add_cand(full_off, top.text, top.words);
-        if (c1) {
-          beam_cands.push_back(c1);
-          beam_texts.insert(top.text);
-          add_path(top.text, top.words);
+        // 候选 1：LLM 句（满覆盖）；按键内预算纠错命中时用修正句替换。
+        {
+          const std::string &t1 = corr_text.empty() ? top.text : corr_text;
+          auto c1 = add_cand(full_off, t1, top.words);
+          if (c1) {
+            beam_cands.push_back(c1);
+            beam_texts.insert(t1);
+            beam_texts.insert(top.text);
+            add_path(t1, top.words);
+            if (!corr_text.empty()) {
+              gen_disp_text = corr_text;
+              log_msg("corr: applied code=%s top='%s' fix='%s'",
+                      input_.c_str(), top.text.c_str(), corr_text.c_str());
+            }
+          }
         }
         // 候选 2/3：**槽位可配置**（2026-12-10 用户令：竖排候选框下不再
         // 限制句子长度，目标 = 最少步数 + 翻页）。离线标定（c2_eval.py，

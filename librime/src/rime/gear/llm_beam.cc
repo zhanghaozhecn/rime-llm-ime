@@ -542,6 +542,26 @@ struct Beam::Impl {
   std::vector<char> seq_inuse;
   int max_seq = 1;
   BeamCache cache;
+
+  // ── 按键内预算纠错（2026-12-11 用户令）──
+  // 每键按下后的计算量本来就有多有少：本键 baseline 跑完后，用「每键总
+  // 预算（RIME_LLM_CORR_BUDGET_MS，默认 100ms）− 本键已用」的余量，在**同一
+  // 线程**里再跑一次纠错搜索，超预算/超尾部窗口立即截断。结果直接进本键
+  // 候选表（不必等用户停手）。
+  //   · bg=true            → RunLocked 不读不写增量缓存（cache 归按键路径）
+  //   · bg_reuse=true      → 读本键刚写好的缓存（尾部增量搜索，便宜）
+  //   · bg_tail>0          → 只重搜尾部 N 个位置（N 由剩余预算换算）
+  //   · cancel/deadline    → 每位置检查，超时立刻返回 false
+  bool bg = false;
+  bool bg_reuse = false;
+  int bg_tail = 0;
+  int bg_max_edits = 1;   // 首选假设累计编辑数上限（-1 = 不限）
+  const std::atomic<bool> *cancel = nullptr;
+  bool has_deadline = false;
+  std::chrono::steady_clock::time_point deadline;
+  // 每个位置的实测成本（EMA，ms）：尾部窗口按剩余预算 ÷ 它换算，自校准。
+  double corr_per_pos = 8.0;
+
   // 2026-12-07 整句非规范形惩罚：文本 n-gram 后缀命中即扣（负值；空 = 关）。
   // 由 filter 从 sentence_bias.tsv 的 N 行装入（Beam::SetNgrams）。
   // 2026-12-08 起被词形转换取代（生成端不再发 N 行）；机制保留供 A/B。
@@ -664,6 +684,64 @@ struct Beam::Impl {
     }
     for (int id = kSeqBase + 1; id < max_seq; id++)
       if (!keep.count(id)) ReleaseSeq(id);
+  }
+
+  // 闲时纠错（2026-12-10）：后台运行每个位置后释放不再被引用的 seq。
+  // 普通运行把整键父路径留到 PruneSeqs（供下一键重放），seq 峰值 ~beam×n；
+  // 后台运行不写缓存、下键也不复用它，只保留「仍被 buckets 父路径 / 缓存
+  // 状态 / 旧 cache.out 引用」的 seq——峰值降到 ~2×beam，短池（上键缓存
+  // 占用后只剩 ~40 个空闲）也跑得动长码。
+  void PruneBgSeqs(std::vector<std::vector<Hyp>> &buckets) {
+    std::unordered_set<int> keep;
+    for (auto &st : cache.states)
+      if (st.second.seq > kSeqBase) keep.insert(st.second.seq);
+    for (auto &v : cache.out)
+      for (auto &kv : v)
+        if (kv.second.parent_seq > kSeqBase) keep.insert(kv.second.parent_seq);
+    for (auto &v : buckets)
+      for (auto &h : v)
+        if (h.parent_seq > kSeqBase) keep.insert(h.parent_seq);
+    for (int id = kSeqBase + 1; id < max_seq; id++)
+      if (!keep.count(id)) ReleaseSeq(id);
+  }
+
+  // 是否存在「一次编辑就能变成合法音节」的非法窗口（= RunLocked 编排边的
+  // 必要条件）。闲时纠错开跑前判断：没有 → 后台重跑纯浪费（干净输入不触发）。
+  bool HasTypoWindow(const std::string &code) const {
+    const TypoTable &T = typo_table();
+    const int n = (int)code.size();
+    for (int st = 0; st < n; st++) {
+      const int maxL = (std::min)(max_syl, n - st);
+      for (int L = 2; L <= maxL; L++) {
+        std::string sub = code.substr((size_t)st, (size_t)L);
+        if (syls.count(sub)) continue;
+        for (int k = 0; k < L; k++) {
+          const int ti = typo_key_idx(sub[(size_t)k]);
+          if (ti < 0) continue;
+          const char orig = sub[(size_t)k];
+          for (int yi = 0; yi < 26; yi++) {
+            if (yi == ti || T.sub[ti][yi] <= -1e29f) continue;
+            sub[(size_t)k] = (char)('a' + yi);
+            const bool hit = syls.count(sub) != 0;
+            sub[(size_t)k] = orig;
+            if (hit) return true;
+          }
+        }
+        for (int k = 0; k + 1 < L; k++) {
+          const char a = sub[(size_t)k], b = sub[(size_t)k + 1];
+          if (a == b) continue;
+          const int ai = typo_key_idx(a), bi = typo_key_idx(b);
+          if (ai < 0 || bi < 0) continue;
+          std::swap(sub[(size_t)k], sub[(size_t)k + 1]);
+          const bool hit = syls.count(sub) != 0;
+          std::swap(sub[(size_t)k], sub[(size_t)k + 1]);
+          if (hit && T.trans[typo_left_hand(ai) == typo_left_hand(bi) ? 0 : 1] >
+                         -1e29f)
+            return true;
+        }
+      }
+    }
+    return false;
   }
 
   // EnsureCtx 已随单 context 合并移除（2026-12-04 Step A）：ctx 由
@@ -862,6 +940,121 @@ void Beam::ResetCache() {
   std::lock_guard<std::mutex> lk(*s.ctx_mu);
   if (s.ctx) s.ResetSeqAlloc();
   s.cache = BeamCache{};
+}
+
+// ────────────────────────────────────────────────────────────
+// 按键内预算纠错（2026-12-11 用户令：不是「停手等待」，而是用每键自己的
+// 时间余量）
+//   本键 baseline 跑完 → 剩余预算 = RIME_LLM_CORR_BUDGET_MS − 本键已用；
+//   余量换算成「尾部可重搜的位置数」tail ≈ 余量 / 每位置成本（约 7ms），
+//   在同一线程里跑一次带编辑边的**增量**搜索（复用本键刚写好的缓存），
+//   只扫尾部 tail 个位置；超 deadline 或超 tail 立即截断。
+//   命中条件：首选假设 ≤1 处编辑、总分比 baseline 首选句高 ≥margin。
+//   结果由 filter 直接放进本键候选表（不必等提交时刻）。
+// ────────────────────────────────────────────────────────────
+bool Beam::CorrectionRun(const std::string &code, const std::string &ctx,
+                         const std::vector<uint32_t> &ctx_ids,
+                         const std::vector<float> &root_logits,
+                         const std::vector<LatEdge> &lattice,
+                         const std::string &base_text, double base_total,
+                         double budget_ms, CorrOut *out) {
+  if (!impl_ || !ready_.load() || !out) return false;
+  out->ok = false;
+  Impl &s = *impl_;
+  if (!s.ctx || !s.ctx_mu) return false;
+  // 纯字母码才纠错（与 Stage 1 同门：形码/带调/分隔符不启用）
+  if (!is_letters_code(code)) return false;
+  if (budget_ms < 12.0) return false;
+  // 尾部窗口 = 剩余预算 ÷ 每位置实测成本（留 15% 余量）；自校准，无需手调。
+  int tail_pos = (int)(budget_ms / s.corr_per_pos);
+  const int max_tail = (int)code.size();
+  if (tail_pos > max_tail) tail_pos = max_tail;
+  if (tail_pos < 2) return false;
+  // unified：ctx token + 根行（KV 在共享池 seq 0）；legacy：beam 自建前缀
+  const bool ext = !root_logits.empty() && !ctx_ids.empty();
+  std::vector<uint32_t> pfx_ids;
+  if (ext) {
+    pfx_ids = ctx_ids;
+  } else {
+    pfx_ids = s.BuildPrefixIds(ctx);
+    if (pfx_ids.empty()) return false;
+  }
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  if (!s.ctx) return false;
+  // 增量搜索需要本键 baseline 的缓存（同一 code/ctx/beam）——
+  // 按键路径刚写完，正常都在；不在（冷启动/被清）直接放弃本次。
+  if (!s.cache.valid || s.cache.ctx_ids != pfx_ids ||
+      s.cache.beam != s.beam || s.cache.out.empty())
+    return false;
+  // 没有任何「一次编辑能修好」的非法窗口 → 不值得跑
+  if (!s.HasTypoWindow(code)) return false;
+  const std::vector<int> free_save = s.free_seqs;
+  const std::vector<char> inuse_save = s.seq_inuse;
+  const int max_save = s.max_seq;
+  const bool corr_save = s.corr;
+  s.bg = true;
+  s.bg_reuse = true;          // 读本键缓存（尾部增量）
+  s.bg_tail = tail_pos;
+  s.corr = true;              // 生成编辑边（仅非法窗口、每位置 cap）
+  s.cancel = nullptr;
+  s.has_deadline = true;
+  // 给最后一个位置留 4ms 宽限（避免「差一点」被截断在收尾处）
+  s.deadline = std::chrono::steady_clock::now() +
+               std::chrono::milliseconds((long long)(budget_ms + 4.0));
+  const char *me = getenv("RIME_LLM_CORR_MAXEDITS");
+  s.bg_max_edits = (me && *me) ? atoi(me) : 1;
+  const auto t0 = std::chrono::steady_clock::now();
+  Result r;
+  beam_log("corr: run code='%s' ext=%d pfx=%zu tail=%d budget=%.0fms",
+           code.c_str(), ext ? 1 : 0, pfx_ids.size(), tail_pos, budget_ms);
+  const bool ok = RunLocked(code, pfx_ids,
+                            ext ? root_logits : std::vector<float>(), ext,
+                            &lattice, &r);
+  s.bg = false;
+  s.bg_reuse = false;
+  s.bg_tail = 0;
+  s.corr = corr_save;
+  s.has_deadline = false;
+  s.bg_max_edits = 1;
+  // 释放本次新分配的 seq，恢复快照（cache 引用的 seq 在 inuse_save 里）
+  for (int id = 0; id < (int)s.seq_inuse.size(); id++) {
+    if (!s.seq_inuse[(size_t)id]) continue;
+    if (id < (int)inuse_save.size() && inuse_save[(size_t)id]) continue;
+    s.ReleaseSeq(id);
+  }
+  s.free_seqs = free_save;
+  s.seq_inuse = inuse_save;
+  s.max_seq = max_save;
+  out->ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+  out->tail = tail_pos;
+  if (!ok || !r.ok || r.sentences.empty()) {
+    // 被预算截断 → 上调每位置成本估计（下次自动缩窗）
+    if (!ok) s.corr_per_pos = (std::min)(20.0, s.corr_per_pos * 1.15 + 0.2);
+    beam_log("corr: none code='%s' ok=%d %.1fms per_pos=%.1f", code.c_str(),
+             (int)ok, out->ms, s.corr_per_pos);
+    return false;
+  }
+  if (tail_pos > 0 && out->ms > 0.5) {
+    const double per = out->ms / (double)tail_pos;
+    if (per > 1.0 && per < 40.0)
+      s.corr_per_pos = 0.6 * s.corr_per_pos + 0.4 * per;
+  }
+  const double gain = r.sentences[0].score - base_total;
+  const char *mv = getenv("RIME_LLM_CORR_MARGIN");
+  const double margin = (mv && *mv) ? atof(mv) : 2.0;
+  out->text = r.sentences[0].text;
+  out->gain = gain;
+  out->edits = r.top_edits;
+  const bool hit = !out->text.empty() && out->text != base_text &&
+                   r.top_edits >= 1 && gain >= margin;
+  beam_log("corr: cand code='%s' base='%s' fix='%s' gain=%.2f edits=%d "
+           "tail=%d %.1fms per_pos=%.1f%s",
+           code.c_str(), base_text.c_str(), out->text.c_str(), gain,
+           r.top_edits, tail_pos, out->ms, s.corr_per_pos, hit ? " HIT" : "");
+  out->ok = hit;
+  return hit;
 }
 
 // 束宽配置（2026-12-07 sent_beam 配置项，与插件版同构）：llm_apply_params
@@ -1464,7 +1657,10 @@ bool Beam::RunLocked(const std::string &code,
   int reuse_until = 0;
   int reuse_common = 0;
   BeamCache &cache = s.cache;
-  if (cache.valid && cache.ctx_ids == prefix_ids && cache.beam == s.beam &&
+  // 闲时纠错（2026-12-10）：后台运行恒冷跑（不读增量缓存——冻结区会带进
+  // baseline 的无编辑边假设，早期位置的错码就检不出来）。
+  if ((!s.bg || s.bg_reuse) && cache.valid &&
+      cache.ctx_ids == prefix_ids && cache.beam == s.beam &&
       !cache.out.empty()) {
     const std::string &old = cache.code;
     const bool append =
@@ -1488,6 +1684,14 @@ bool Beam::RunLocked(const std::string &code,
       // 兜底（PruneSeqs 预算同步收紧），质量不受影响、只是慢一点。
       if (back > 10) back = 10;
       int ru = common - back;
+      // 按键内预算纠错（2026-12-11）：只重搜尾部 bg_tail 个位置——冻结区
+      // 推到 common−tail，冻结区假设由下面的重放注入尾部桶（seq_cp 续算），
+      // 这样重搜成本 ≈ tail × 一个 decode，与剩余预算成正比。
+      if (s.bg && s.bg_tail > 0) {
+        int rm = common - s.bg_tail;
+        if (rm < 1) rm = 1;
+        if (rm > ru) ru = rm;
+      }
       if (ru >= 1 && (int)cache.out.size() >= ru) {
         reuse_until = ru;
         reuse_common = common;   // 结束于旧末位的转移不复用（格边已变）
@@ -1509,12 +1713,17 @@ bool Beam::RunLocked(const std::string &code,
   std::vector<float> root_own;
   const std::vector<float> *rootp = &root_logits_in;
   if (!reused) {
-    cache = BeamCache{};
-    s.ResetSeqAlloc();
+    // 闲时纠错（2026-12-10）：后台运行不碰增量缓存与 seq 池——cache 归
+    // 按键路径的 baseline 所有（复位/清池会让下一键退化为冷算），seq 由
+    // 调用方快照还原。root logits 由调用方显式传入（ext_prefix 恒 true）。
+    if (!s.bg) {
+      cache = BeamCache{};
+      s.ResetSeqAlloc();
+    }
     if (ext_prefix) {
       // 前缀交接：不下发本键用不到的根 logits 时也要落 cache，供下一键
       // reused 复用（cache.root_logits）。
-      cache.root_logits = root_logits_in;
+      if (!s.bg) cache.root_logits = root_logits_in;
     } else {
       llama_batch b = llama_batch_init((int)prefix_ids.size(), 0, 1);
       for (size_t i = 0; i < prefix_ids.size(); i++) {
@@ -1535,7 +1744,7 @@ bool Beam::RunLocked(const std::string &code,
       const float *lg = llama_get_logits_ith(s.ctx, prefix_len - 1);
       if (!lg) return false;
       std::memcpy(root_own.data(), lg, sizeof(float) * (size_t)s.n_vocab);
-      cache.root_logits = root_own;
+      if (!s.bg) cache.root_logits = root_own;
       rootp = &root_own;
     }
   }
@@ -1709,6 +1918,16 @@ bool Beam::RunLocked(const std::string &code,
     if (s.closure_ids[i] >= 0) cids.push_back((uint32_t)s.closure_ids[i]);
 
   for (int pos = start_pos; pos <= n; pos++) {
+    // 按键内预算纠错（2026-12-11）：位置边界检查「取消 / 超预算」——每步
+    // 最多一个 decode，截断粒度 = 一个 decode batch。
+    if (s.cancel && s.cancel->load()) {
+      beam_log("corr: cancel at pos=%d/%d", pos, n);
+      return false;
+    }
+    if (s.has_deadline && std::chrono::steady_clock::now() > s.deadline) {
+      beam_log("corr: budget hit at pos=%d/%d", pos, n);
+      return false;
+    }
     if (buckets[(size_t)pos].empty() || !can[(size_t)pos]) continue;
 
     // 同文本合并（logaddexp），保留 best_path_total 最高的路径做词边界
@@ -1755,8 +1974,9 @@ bool Beam::RunLocked(const std::string &code,
       }
     }
     // 全量入边落缓存（见 contrib 注释）：重放时再合并，避免冻结区次优路径
-    // 丢失。顺序无关（记录发生在排序/剪枝之前）。
-    for (size_t i = 0; i < active.size(); i++) {
+    // 丢失。顺序无关（记录发生在排序/剪枝之前）。闲时纠错的后台运行不写
+    // 缓存，跳过（省 CPU，也避免旧 seq 引用被 PruneBgSeqs 保活）。
+    for (size_t i = 0; !s.bg && i < active.size(); i++) {
       for (const auto &p : contrib[i]) {
         if (p.src_pos < 0 || p.src_pos >= n) continue;
         CacheHyp ch;
@@ -2072,6 +2292,17 @@ bool Beam::RunLocked(const std::string &code,
           active[(size_t)i].lm += 1.05 * cl;
         }
       }
+      // 闲时纠错（2026-12-10）：首选假设的累计编辑数上限。多编辑路径
+      // （Stage 1 的 23%）在闲时方案里不做——错码被改两处的句子容易整句
+      // 走样，用户硬约束是「原先正确的句子尽量不被误纠」。全部超限时
+      // 保留原样（无 0/1 编辑可达路径时仍给出 baseline 首选）。
+      if (s.bg && s.bg_max_edits >= 0) {
+        std::vector<Hyp> keep;
+        keep.reserve(active.size());
+        for (auto &h : active)
+          if (h.edits <= s.bg_max_edits) keep.push_back(std::move(h));
+        if (!keep.empty()) active.swap(keep);
+      }
       std::sort(active.begin(), active.end(), [](const Hyp &a, const Hyp &b) {
         double ta = a.total(), tb = b.total();
         if (ta != tb) return ta > tb;
@@ -2147,6 +2378,7 @@ bool Beam::RunLocked(const std::string &code,
         out->sentences.push_back(std::move(sent));
       }
       out->n_tokens = (int)top.tseq.size();
+      out->top_edits = top.edits;   // 2026-12-10 闲时纠错：首选假设编辑数
       // 每句置信（2026-12-10）：终态位置快照（pos_hyps[code_len]，权重 = lm，
       // 与 pj 同口径）里各句文本的质量占比。p_1 与 pfull 同源（token 边界
       // 前缀 = 全句），可直接给候选 2 的「前缀 vs 第二句」决策标定用。
@@ -2366,14 +2598,19 @@ bool Beam::RunLocked(const std::string &code,
       out->ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_start)
                     .count();
-      cache.valid = true;
-      cache.code = code;
-      cache.ctx_ids = prefix_ids;
-      cache.beam = s.beam;
-      cache.out = std::move(next_out);
-      cache.states = std::move(new_states);
-      cache.pos_hyps = std::move(pos_hyps);
-      s.PruneSeqs(cache.out, cache.states);
+      // 闲时纠错（2026-12-10）：后台运行**不写**增量缓存（cache 是按键
+      // 路径 baseline 的私有状态；写了会让下一键拿到带编辑边的假设）。
+      // seq 池由调用方快照还原（见 Beam::RunCorrection）。
+      if (!s.bg) {
+        cache.valid = true;
+        cache.code = code;
+        cache.ctx_ids = prefix_ids;
+        cache.beam = s.beam;
+        cache.out = std::move(next_out);
+        cache.states = std::move(new_states);
+        cache.pos_hyps = std::move(pos_hyps);
+        s.PruneSeqs(cache.out, cache.states);
+      }
       char dbuf[96] = {0};
       {
         int w = 0;
@@ -2492,6 +2729,8 @@ bool Beam::RunLocked(const std::string &code,
         emit_word(e, pos, walpha, cur_full);
       }
     }
+    // 闲时纠错（2026-12-10）：后台运行每位置后就地回收 seq（见 PruneBgSeqs）。
+    if (s.bg) s.PruneBgSeqs(buckets);
   }
   beam_log("beam: no final bucket code='%s' n=%d start=%d", code.c_str(), n,
            start_pos);
