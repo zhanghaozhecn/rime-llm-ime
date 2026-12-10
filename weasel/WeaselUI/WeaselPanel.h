@@ -101,6 +101,15 @@ class WeaselPanel
                 const size_t& cch,
                 const int& inColor,
                 IDWriteTextFormat1* const pTextFormat = NULL);
+  // 分段绘制（2026-12-10 双句差异字）：HIGHLIGHTED 区间用 hiColor，其余
+  // 用 normalColor；只按字符分段，不改变文本内容/宽度口径。
+  void _TextOutRuns(const CRect& rc,
+                    const std::wstring& psz,
+                    const std::vector<weasel::TextAttribute>& attrs,
+                    const int& normalColor,
+                    const int& hiColor,
+                    IDWriteTextFormat1* const pTextFormat = NULL);
+  CSize _MeasureRun(const std::wstring& run, IDWriteTextFormat1* fmt);
 
   void _LayerUpdate(const CRect& rc, CDCHandle dc);
 

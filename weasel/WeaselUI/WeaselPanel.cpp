@@ -2,6 +2,7 @@
 #include "WeaselPanel.h"
 
 #include <utility>
+#include <cmath>
 #include <ShellScalingApi.h>
 #include <VersionHelpers.hpp>
 #include <WeaselIPCData.h>
@@ -935,8 +936,15 @@ bool WeaselPanel::_DrawCandidates(CDCHandle& dc, bool back) {
         rect = m_layout->GetCandidateTextRect((int)i);
         if (m_istorepos)
           rect.OffsetRect(0, m_offsetys[i]);
-        _TextOut(rect, text.c_str(), text.length(), candidate_text_color,
-                 txtFormat.Get());
+        // 双句差异字（2026-12-10）：第二句与第一句不同的字用独立颜色
+        if (!candidates.at(i).attributes.empty() &&
+            COLORNOTTRANSPARENT(m_style.sent_diff_text_color))
+          _TextOutRuns(rect, text, candidates.at(i).attributes,
+                       candidate_text_color, m_style.sent_diff_text_color,
+                       txtFormat.Get());
+        else
+          _TextOut(rect, text.c_str(), text.length(), candidate_text_color,
+                   txtFormat.Get());
       }
       // Draw comment
       std::wstring comment = comments.at(i).str;
@@ -1336,4 +1344,88 @@ void WeaselPanel::_TextOut(const CRect& rc,
     pDWR->DrawRect(&rectf);
 #endif
   }
+}
+
+CSize WeaselPanel::_MeasureRun(const std::wstring& run,
+                               IDWriteTextFormat1* fmt) {
+  CSize sz(0, 0);
+  if (!fmt || run.empty())
+    return sz;
+  if (FAILED(pDWR->CreateTextLayout(run.c_str(), (int)run.size(), fmt,
+                                    100000.0f, 100000.0f)))
+    return sz;
+  if (m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT) {
+    DWRITE_FLOW_DIRECTION flow = m_style.vertical_text_left_to_right
+                                     ? DWRITE_FLOW_DIRECTION_LEFT_TO_RIGHT
+                                     : DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT;
+    pDWR->SetLayoutReadingDirection(DWRITE_READING_DIRECTION_TOP_TO_BOTTOM);
+    pDWR->SetLayoutFlowDirection(flow);
+  }
+  DWRITE_TEXT_METRICS tm;
+  if (SUCCEEDED(pDWR->GetLayoutMetrics(&tm))) {
+    sz.cx = (int)ceil(tm.widthIncludingTrailingWhitespace);
+    sz.cy = (int)ceil(tm.height);
+  }
+  return sz;
+}
+
+void WeaselPanel::_TextOutRuns(const CRect& rc,
+                               const std::wstring& psz,
+                               const std::vector<weasel::TextAttribute>& attrs,
+                               const int& normalColor,
+                               const int& hiColor,
+                               IDWriteTextFormat1* const pTextFormat) {
+  if (!pTextFormat || psz.empty()) {
+    return;
+  }
+  const int n = (int)psz.size();
+  std::vector<std::pair<int, int>> hi;
+  for (const auto& a : attrs) {
+    if (a.type != weasel::HIGHLIGHTED)
+      continue;
+    int s = (std::max)(0, a.range.start);
+    int e = (std::min)(n, a.range.end);
+    if (s < e)
+      hi.emplace_back(s, e);
+  }
+  if (hi.empty()) {
+    _TextOut(rc, psz, psz.size(), normalColor, pTextFormat);
+    return;
+  }
+  std::sort(hi.begin(), hi.end());
+  std::vector<std::pair<int, int>> merged;
+  for (const auto& r : hi) {
+    if (!merged.empty() && r.first <= merged.back().second)
+      merged.back().second = (std::max)(merged.back().second, r.second);
+    else
+      merged.push_back(r);
+  }
+  const bool vert = m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT;
+  int x = rc.left, y = rc.top;
+  auto draw = [&](int a, int b, int color) {
+    if (b <= a)
+      return;
+    std::wstring run = psz.substr((size_t)a, (size_t)(b - a));
+    CSize sz = _MeasureRun(run, pTextFormat);
+    const int w = (std::max)((int)sz.cx, 1);
+    const int h = (std::max)((int)sz.cy, 1);
+    CRect r = rc;
+    if (vert) {
+      r.top = y;
+      r.bottom = y + h + 2;
+      y = r.top + h;
+    } else {
+      r.left = x;
+      r.right = x + w + 2;
+      x = r.left + w;
+    }
+    _TextOut(r, run, run.size(), color, pTextFormat);
+  };
+  int pos = 0;
+  for (const auto& r : merged) {
+    draw(pos, r.first, normalColor);
+    draw(r.first, r.second, hiColor);
+    pos = r.second;
+  }
+  draw(pos, n, normalColor);
 }

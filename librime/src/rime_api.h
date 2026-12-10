@@ -582,6 +582,16 @@ RIME_API Bool RimeGetCandidateSentenceInfo(RimeSessionId session_id, int index,
                                            char* lead_buf, size_t lead_buf_size,
                                            double* weight, int* words,
                                            int* lead_end);
+
+//! Sentence diff highlight (2026-12-10; source-version UI). If candidate
+//! `index` and candidate 0 are both sentence slots (type sentence/ngram_group),
+//! write the codepoint spans of `index` text that differ from candidate 0 as
+//! "start,count;start,count" (0-based). Returns False when not applicable,
+//! when text is identical/a strict prefix, or when >8 chars differ.
+//! NOTE: ASCII only -- rime_api.h is compiled by plugin projects without
+//! /utf-8; keep Chinese out of this block.
+RIME_API Bool RimeGetCandidateDiff(RimeSessionId session_id, int index,
+                                   char* span_buf, size_t span_buf_size);
 //! Beam dict-lex validate/generate (2026-12-07; Setup GUI calls this on
 //! save with sentence mode): cache-key match = fresh; else derive + write
 //! beam_lex.bin (runtime first-key path unchanged, feeds via LoadCache).

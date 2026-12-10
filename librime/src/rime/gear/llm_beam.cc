@@ -1792,13 +1792,40 @@ bool Beam::RunLocked(const std::string &code,
       const char *e = getenv("RIME_LLM_BEAM_NOWIDEN");
       return e && e[0] == '1';
     }();
+    // 2026-12-10 用户令：早段加宽是最坏键延迟的重点，参数全部可调。
+    // 同日 A/B（wx1000 前 295 句，同一 dll）：pos≤4 与 pos≤6 top1 相同
+    // （87.1%），但每键 rows p95 60→54、max 166→100、ms max 356→208；
+    // m15/nowiden/m15pos4 都掉 1pp → **默认取 pos≤4**（设 WIDEN_POS=6 回旧）。
+    //   RIME_LLM_BEAM_WIDEN_POS    加宽位置上限（默认 4）
+    //   RIME_LLM_BEAM_WIDEN_SPREAD 触发价差阈值（默认 6.5；越小越少触发）
+    //   RIME_LLM_BEAM_WIDEN_MULT   加宽倍数（默认 2.0；cap = beam×mult）
+    //   RIME_LLM_BEAM_WIDEN_MARGIN 加宽时的 margin（默认 12.5）
+    static const int widen_pos = env_int("RIME_LLM_BEAM_WIDEN_POS", 4, 0, 64);
+    static const double widen_spread = [] {
+      const char *e = getenv("RIME_LLM_BEAM_WIDEN_SPREAD");
+      return (e && *e) ? atof(e) : 6.5;
+    }();
+    static const double widen_mult = [] {
+      const char *e = getenv("RIME_LLM_BEAM_WIDEN_MULT");
+      double v = (e && *e) ? atof(e) : 2.0;
+      if (v < 1.0) v = 1.0;
+      if (v > 3.0) v = 3.0;
+      return v;
+    }();
+    static const double widen_margin = [] {
+      const char *e = getenv("RIME_LLM_BEAM_WIDEN_MARGIN");
+      return (e && *e) ? atof(e) : 12.5;
+    }();
     bool early = false;
     int cap = s.beam;
     if (!no_widen && pos < n && (int)active.size() > s.beam) {
       double spread = active[0].total() - active[(size_t)s.beam - 1].total();
-      if (pos <= 6 && spread < 6.5) {
+      if (pos <= widen_pos && spread < widen_spread) {
         early = true;
-        cap = s.beam * 2;
+        int wcap = (int)((double)s.beam * widen_mult + 0.5);
+        if (wcap < s.beam) wcap = s.beam;
+        if (wcap > s.beam * 3) wcap = s.beam * 3;
+        cap = wcap;
       }
     }
     if ((int)active.size() > cap) {
@@ -1860,7 +1887,7 @@ bool Beam::RunLocked(const std::string &code,
     }();
     if (!no_margin && pos < n && active.size() > 2) {
       double best_active = active[0].total();
-      double margin = early ? 12.5 : 9.5;
+      double margin = early ? widen_margin : 9.5;
       size_t w = 0;
       for (size_t i = 0; i < active.size(); i++)
         if (active[i].total() >= best_active - margin) {

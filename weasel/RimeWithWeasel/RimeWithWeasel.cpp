@@ -492,8 +492,57 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
   rime_api->set_option(session_id, "soft_cursor", Bool(!inline_preedit));
 }
 
+namespace {
+// 双句差异高亮（2026-12-10 用户令）：librime 自定义导出按需解析。
+// 官方 rime.dll（插件版）没有该符号 → 特性静默关闭。
+typedef Bool (*RimeGetCandidateDiffFn)(RimeSessionId, int, char*, size_t);
+
+RimeGetCandidateDiffFn GetCandidateDiffFn() {
+  static RimeGetCandidateDiffFn fn = []() -> RimeGetCandidateDiffFn {
+    HMODULE h = GetModuleHandleW(L"rime.dll");
+    if (!h)
+      return nullptr;
+    return (RimeGetCandidateDiffFn)(void*)GetProcAddress(
+        h, "RimeGetCandidateDiff");
+  }();
+  return fn;
+}
+
+// "s,c;s,c"（Unicode 码点，0 基）→ 候选 Text 的 wchar 区间（HIGHLIGHTED）
+void AppendDiffAttrs(weasel::Text* text, const char* spans) {
+  if (!text || !spans || !spans[0])
+    return;
+  const std::wstring& w = text->str;
+  std::vector<int> wpos;  // 每个码点的 wchar 起点
+  wpos.reserve(w.size() + 1);
+  for (size_t k = 0; k < w.size();) {
+    wpos.push_back((int)k);
+    unsigned int c = (unsigned int)w[k];
+    k += (c >= 0xD800 && c <= 0xDBFF && k + 1 < w.size()) ? 2 : 1;
+  }
+  wpos.push_back((int)w.size());  // 哨兵
+  const char* p = spans;
+  while (*p) {
+    int s = 0, c = 0;
+    if (sscanf(p, "%d,%d", &s, &c) != 2 || s < 0 || c <= 0)
+      break;
+    const int nc = (int)wpos.size() - 1;
+    int ws = s < nc ? wpos[(size_t)s] : (int)w.size();
+    int we = (s + c) < nc ? wpos[(size_t)(s + c)] : (int)w.size();
+    if (ws < we)
+      text->attributes.push_back(
+          weasel::TextAttribute(ws, we, weasel::HIGHLIGHTED));
+    const char* q = strchr(p, ';');
+    if (!q)
+      break;
+    p = q + 1;
+  }
+}
+}  // namespace
+
 void RimeWithWeaselHandler::_GetCandidateInfo(CandidateInfo& cinfo,
-                                              RimeContext& ctx) {
+                                              RimeContext& ctx,
+                                              RimeSessionId session_id) {
   cinfo.candies.resize(ctx.menu.num_candidates);
   cinfo.comments.resize(ctx.menu.num_candidates);
   cinfo.labels.resize(ctx.menu.num_candidates);
@@ -502,6 +551,15 @@ void RimeWithWeaselHandler::_GetCandidateInfo(CandidateInfo& cinfo,
     if (ctx.menu.candidates[i].comment) {
       cinfo.comments[i].str =
           escape_string(u8tow(ctx.menu.candidates[i].comment));
+    }
+    if (i == 1) {
+      // 前二候选 = 前二句时，第二句与第一句不同的字加 HIGHLIGHTED 区间
+      RimeGetCandidateDiffFn fn = GetCandidateDiffFn();
+      if (fn) {
+        char spans[128] = {0};
+        if (fn(session_id, i, spans, sizeof(spans)) && spans[0])
+          AppendDiffAttrs(&cinfo.candies[i], spans);
+      }
     }
     if (RIME_STRUCT_HAS_MEMBER(ctx, ctx.select_labels) && ctx.select_labels) {
       cinfo.labels[i].str = escape_string(u8tow(ctx.select_labels[i]));
@@ -834,7 +892,7 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
     bool has_candidates = ctx.menu.num_candidates > 0;
     CandidateInfo cinfo;
     if (has_candidates) {
-      _GetCandidateInfo(cinfo, ctx);
+      _GetCandidateInfo(cinfo, ctx, session_id);
     }
     if (is_composing) {
       const auto& preedit = ctx.composition.preedit;
@@ -1456,6 +1514,8 @@ static bool _UpdateUIStyleColor(RimeConfig* config,
     COLOR("hilited_comment_text_color", style.hilited_comment_text_color,
           style.hilited_label_text_color);
     COLOR("hilited_mark_color", style.hilited_mark_color, 0);
+    // 双句差异字默认色（2026-12-10）：内部格式 0xAABBGGRR，默认珊瑚红
+    COLOR("sent_diff_text_color", style.sent_diff_text_color, 0xff3040e0);
 #undef COLOR
     return true;
   }
@@ -1537,7 +1597,7 @@ void RimeWithWeaselHandler::_GetContext(Context& weasel_context,
     }
     if (ctx.menu.num_candidates) {
       CandidateInfo& cinfo(weasel_context.cinfo);
-      _GetCandidateInfo(cinfo, ctx);
+      _GetCandidateInfo(cinfo, ctx, session_id);
     }
     rime_api->free_context(&ctx);
   }

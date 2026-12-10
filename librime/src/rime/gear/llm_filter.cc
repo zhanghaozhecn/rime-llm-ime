@@ -505,6 +505,14 @@ static double g_freq_beta = 14.0;
 static constexpr double kCeW[4] = {1.0, 1.10, 0.60, 0.45};
 static constexpr double kCeTailW = 0.20;
 
+// LTR 扩展特征（2026-12-10 用户令：按旧自动前缀确认的 76 维研究补特征）。
+// 前 kLtrFeatBase 个 = 现役 36 维（顺序不动，旧模型 kLtrScore 直接复用）；
+// 之后 kLtrExtN 个为新增（CE 分量/句前缀质量/beam share/同终点 CE 分布）。
+// dump 与推理同源：x[kLtrFeatBase + k] = xe[k]，模型重训后 kLtrFeatN 覆盖全量。
+static constexpr int kLtrFeatBase = 36;
+static constexpr int kLtrExtN = 35;
+static constexpr int kLtrFeatExtN = kLtrFeatBase + kLtrExtN;
+
 // debug_fusion 诊断 (2026-09-03 插件版先行、本文件移植): true = 逐块记录
 // 评分→词频融合→词长加成全过程写 rime_llm_debug.txt (与插件版同名同格式;
 // 差异: commit 行无码字段 — OnCommit 只收到上屏文本; reset 行按代次触发,
@@ -9122,6 +9130,11 @@ void LlmRerankTranslation::Collect() {
         std::vector<char> inq(seq.size(), 0);     // 进 CE 补算队列（dump 诊断）
         std::vector<std::vector<llama_token>> ce_fill_toks;  // CE2+ 补算队列
         std::vector<size_t> ce_fill_idx;
+        // CE 分量（2026-12-10 LTR 扩展特征）：免费路径/根行 CE1/批量补算
+        // 三来源原始分量；cesrc = 0 免费·根行 / 1 补算 / 2 无证据。
+        std::vector<std::array<double, 5>> cec(seq.size());
+        for (auto &a : cec) a.fill(0.0);
+        std::vector<char> cesrc(seq.size(), 2);
         for (size_t i = 0; i < seq.size(); i++) {
           const an<Candidate> &c = seq[i];
           comp[i] = cand_is_completion(c) ? 1 : 0;
@@ -9185,11 +9198,17 @@ void LlmRerankTranslation::Collect() {
                 if (n > 3) ce += 0.20 * (double)(n - 3);
                 cov[i] = 1;
                 cev[i] = ce;
+                for (size_t k = 0; k < 3 && k < pr.ces.size(); k++)
+                  cec[i][k] = pr.ces[k];
+                cesrc[i] = 0;
               } else if (toks.size() == 1 && ce_root_ok) {
                 // 单 token：加权式 = CE1（无尾长项）；根行解码 beam 已付
+                const double c1 = ce_target(beam_root_keep.data(), (int)toks[0],
+                                            beam_ce_m, beam_ce_lse);
                 cov[i] = 1;
-                cev[i] = ce_target(beam_root_keep.data(), (int)toks[0],
-                                   beam_ce_m, beam_ce_lse);
+                cev[i] = c1;
+                cec[i][0] = c1;
+                cesrc[i] = 0;
               } else if (ce1_sum && ce_root_ok) {
                 // 0 成本近似：逐 token 取根行 CE1 加权和（kCeW 同式，>3
                 // token 走 0.20/步尾长项）。词内条件被忽略，仅作排序证据。
@@ -9230,15 +9249,18 @@ void LlmRerankTranslation::Collect() {
           for (int sq = 1; sq <= 16; sq++)   // 直通 beam 合批遗留 1..16
             llama_memory_seq_rm(ce_mem, sq, 0, -1);
           std::vector<double> ce_fill_sc;
-          if (score_batch(beam_ctx_keep, ce_fill_toks, ce_fill_sc, nullptr,
-                          nullptr, nullptr, 0, ce_fill_steps, nullptr,
-                          nullptr)) {
+          std::vector<std::array<double, 5>> ce_fill_cec;
+          if (score_batch(beam_ctx_keep, ce_fill_toks, ce_fill_sc,
+                          &ce_fill_cec, nullptr, nullptr, 0, ce_fill_steps,
+                          nullptr, nullptr)) {
             for (size_t q = 0; q < ce_fill_sc.size() && q < ce_fill_idx.size();
                  q++) {
               if (ce_fill_sc[q] <= -1e9) continue;
               const size_t i = ce_fill_idx[q];
               cov[i] = 1;
               cev[i] = -ce_fill_sc[q];   // score = -加权 CE
+              if (q < ce_fill_cec.size()) cec[i] = ce_fill_cec[q];
+              cesrc[i] = 1;
             }
           }
           const char *cpd = getenv("RIME_LLM_CE_PROBE");
@@ -9250,9 +9272,176 @@ void LlmRerankTranslation::Collect() {
                         .count());
           }
         }
+        // ── LTR 扩展特征（2026-12-10 用户令：旧 76 维前缀研究的可加项）──
+        // 全部零新推理：只用 beam 句子/置信、已有 CE 证据与 rank_words。
+        // 与 dump 同源（xe 数组），训练/推理列序完全一致。
+        const size_t ns = seq.size();
+        const size_t n_gen = beam_res.sentences.size();
+        std::vector<int> tlen(ns, 0);
+        for (size_t i = 0; i < ns; i++)
+          tlen[i] = (int)utf8_len(seq[i]->text());
+        const int top_len = (int)utf8_len(top_text);
+        std::vector<double> p_t(ns, 0.0);
+        std::vector<int> cnt_t(ns, 0), best_len(ns, 0);
+        for (size_t i = 0; i < ns; i++) {
+          const std::string &t = seq[i]->text();
+          for (size_t s = 0; s < n_gen; s++) {
+            const std::string &st = beam_res.sentences[s].text;
+            if (st.size() >= t.size() && st.compare(0, t.size(), t) == 0) {
+              p_t[i] += s < beam_res.sentence_p.size()
+                            ? beam_res.sentence_p[s]
+                            : 0.0;
+              cnt_t[i]++;
+              const int sl = (int)utf8_len(st);
+              if (sl > best_len[i]) best_len[i] = sl;
+            }
+          }
+        }
+        int max_sent_len = 0;
+        for (auto &s : beam_res.sentences) {
+          const int sl = (int)utf8_len(s.text);
+          if (sl > max_sent_len) max_sent_len = sl;
+        }
+        double p_tot = 0.0, p_max = 0.0;
+        int max_tlen = 0;
+        for (size_t i = 0; i < ns; i++) {
+          p_tot += p_t[i];
+          if (p_t[i] > p_max) p_max = p_t[i];
+          if (tlen[i] > max_tlen) max_tlen = tlen[i];
+        }
+        double p_ent = 0.0;
+        if (p_tot > 0.0)
+          for (size_t i = 0; i < ns; i++) {
+            const double q = p_t[i] / p_tot;
+            if (q > 0.0) p_ent -= q * std::log(q);
+          }
+        std::vector<double> wshare(ns, 0.0);
+        for (size_t i = 0; i < ns; i++) {
+          if (!hit[i]) continue;
+          const size_t wi = (size_t)rankv[i];
+          if (wi < beam_res.rank_words.size())
+            wshare[i] = beam_res.rank_words[wi].share;
+        }
+        double wshare_mx = 0.0, wshare_sec = 0.0;
+        for (double v : wshare) {
+          if (v > wshare_mx) {
+            wshare_sec = wshare_mx;
+            wshare_mx = v;
+          } else if (v > wshare_sec) {
+            wshare_sec = v;
+          }
+        }
+        // 同终点 CE 分布（ss，旧 ss12 的可部署子集）：同一 end（同段码）内
+        // 竞争候选的 CE 质量/熵/间距。注意与全窗 ce_rank/gap 口径不同。
+        std::vector<double> ss_pmass(ns, 0.0), ss_ent(ns, 0.0),
+            ss_wgap(ns, 0.0), ss_near(ns, 0.0), ss_range(ns, 0.0),
+            ss_top2gap(ns, 0.0), ss_gap_ratio(ns, 0.0), ss_rankw(ns, 0.0),
+            ss_n(ns, 0.0);
+        for (size_t i = 0; i < ns; i++) {
+          if (!cov[i]) continue;
+          std::vector<double> g;
+          for (size_t j = 0; j < ns; j++)
+            if (cov[j] && seq[j]->end() == seq[i]->end())
+              g.push_back(cev[j]);
+          std::sort(g.begin(), g.end());
+          ss_n[i] = (double)g.size();
+          const double mn = g.front();
+          double sw = 0.0;
+          for (double v : g) sw += std::exp(-(v - mn));
+          if (sw <= 0.0) sw = 1.0;
+          ss_pmass[i] = std::exp(-(cev[i] - mn)) / sw;
+          double ent = 0.0;
+          for (double v : g) {
+            const double q = std::exp(-(v - mn)) / sw;
+            if (q > 0.0) ent -= q * std::log(q);
+          }
+          ss_ent[i] = ent;
+          ss_range[i] = g.back() - g.front();
+          ss_rankw[i] =
+              (double)(std::lower_bound(g.begin(), g.end(), cev[i]) -
+                       g.begin());
+          if (g.size() > 1) ss_top2gap[i] = g[1] - g[0];
+          double wgap = 0.0;
+          for (double v : g) {
+            if (v == cev[i]) continue;
+            const double d = v - cev[i];
+            if (d > 0.0 && (wgap == 0.0 || d < wgap)) wgap = d;
+          }
+          ss_wgap[i] = wgap;
+          ss_gap_ratio[i] = ss_range[i] > 0.0 ? wgap / ss_range[i] : 0.0;
+          int n_near = 0;
+          for (double v : g)
+            if (v <= cev[i] + 1.0) n_near++;
+          ss_near[i] = (double)n_near;
+        }
+        // 统一扩展向量（列序 = dump 列序 = 重训后模型列序）
+        std::vector<std::array<double, kLtrExtN>> xe(ns);
+        for (size_t i = 0; i < ns; i++) {
+          auto &e = xe[i];
+          e.fill(0.0);
+          const bool has = cov[i] != 0;
+          e[0] = has ? cec[i][0] : 0.0;
+          e[1] = has ? cec[i][1] : 0.0;
+          e[2] = has ? cec[i][2] : 0.0;
+          e[3] = (double)(std::max)(0, ntok[i] - 3);
+          e[4] = has ? cev[i] / (double)(std::max)(ntok[i], 1) : 0.0;
+          e[5] = has ? cev[i] / (double)(std::max)(tlen[i], 1) : 0.0;
+          e[6] = ntok[i] > 0 ? (double)tlen[i] / (double)ntok[i] : 0.0;
+          e[7] = (has && cesrc[i] == 1) ? 1.0 : 0.0;
+          e[8] = p_t[i];
+          e[9] = n_gen > 0 ? (double)cnt_t[i] / (double)n_gen : 0.0;
+          e[10] = (double)n_gen;
+          int prank = 0, nlong = 0;
+          double pmax_long = 0.0;
+          for (size_t j = 0; j < ns; j++) {
+            if (p_t[j] > p_t[i]) prank++;
+            if (tlen[j] > tlen[i]) {
+              nlong++;
+              if (p_t[j] > pmax_long) pmax_long = p_t[j];
+            }
+          }
+          e[11] = (double)prank;
+          e[12] = p_tot > 0.0 ? p_t[i] / p_tot : 0.0;
+          e[13] = p_ent;
+          e[14] = p_t[i] > 0.0
+                      ? std::pow(p_t[i], 1.0 / (double)(std::max)(tlen[i], 1))
+                      : 0.0;
+          e[15] = (double)nlong;
+          e[16] = pmax_long;
+          e[17] = pmax_long - p_t[i];
+          e[18] = (p_max > 0.0 && p_t[i] >= p_max - 1e-15) ? 1.0 : 0.0;
+          e[19] = (double)(std::max)(
+              0, (best_len[i] > 0 ? best_len[i] : max_sent_len) - tlen[i]);
+          e[20] = max_tlen > 0 ? (double)tlen[i] / (double)max_tlen : 0.0;
+          e[21] = (double)tlen[i] / (double)(std::max)((int)span[i], 1);
+          const std::string &t = seq[i]->text();
+          e[22] = (!top_text.empty() && t.size() < top_text.size() &&
+                   top_text.compare(0, t.size(), t) == 0)
+                      ? 1.0
+                      : 0.0;
+          e[23] = top_len > 0 ? (double)tlen[i] / (double)top_len : 0.0;
+          e[24] = wshare[i];
+          e[25] = wshare[i] - (wshare[i] == wshare_mx ? wshare_sec : wshare_mx);
+          e[26] = ss_n[i];
+          e[27] = ss_pmass[i];
+          e[28] = ss_ent[i];
+          e[29] = ss_wgap[i];
+          e[30] = ss_near[i];
+          e[31] = ss_range[i];
+          e[32] = ss_top2gap[i];
+          e[33] = ss_gap_ratio[i];
+          e[34] = ss_rankw[i];
+        }
         // 树模型特征 dump（2026-12-10，离线 LTR 数据集构造）：
         //   sdump_h  code nseq npaths p1 p2 pfull full_confident prefix_end prefix top
         //   sdump    code i text start end span type comp tier hit brank cov ce istop ntok
+        //            seg_start inq  xe=<逗号分隔 35 个扩展特征>
+        //   xe 列序（= 重训后模型列序，索引 36..70）：
+        //     ce1 ce2 ce3 ce_tail ce_per_tok ce_per_char chars_per_tok ce_src
+        //     p_t cnt_t n_gen p_rank p_share p_ent p_norm n_longer p_max_longer
+        //     p_gap_long p_argmax srem tl_ratio t_chars_cov is_prefix_of_top
+        //     prefix_cover_ratio wshare wshare_gap ss_n ss_pmass ss_ent ss_wgap
+        //     ss_near ss_range ss_top2gap ss_gap_ratio ss_lead_rank_w
         // 行序 = 排序前 seq（引擎/注入输入序）；i 即输入名次（模型特征，非
         // 现行策略输出名次）。生产默认关（RIME_LLM_SENT_DUMP=1 才输出）。
         if (sent_dump) {
@@ -9287,14 +9476,22 @@ void LlmRerankTranslation::Collect() {
                   esc_tab(s2).c_str(), esc_tab(s3).c_str(), p3);
           for (size_t i = 0; i < seq.size(); i++) {
             const std::string ty = seq[i]->type();
+            // 扩展特征一并 dump（列序 = xe 数组；训练/推理同源）
+            std::string xs;
+            xs.reserve((size_t)kLtrExtN * 8);
+            for (int k = 0; k < kLtrExtN; k++) {
+              if (k) xs += ',';
+              xs += std::to_string(xe[i][k]);
+            }
             fprintf(stderr,
                     "sdump\t%s\t%zu\t%s\t%d\t%d\t%lld\t%s\t%d\t%d\t%d\t%d"
-                    "\t%d\t%.4f\t%d\t%d\t%lld\t%d\n",
+                    "\t%d\t%.4f\t%d\t%d\t%lld\t%d\t%s\n",
                     input_.c_str(), i, esc_tab(seq[i]->text()).c_str(),
                     (int)seq[i]->start(), (int)seq[i]->end(), span[i],
                     ty.empty() ? "-" : esc_tab(ty).c_str(), (int)comp[i],
                     (int)tier[i], (int)hit[i], rankv[i], (int)cov[i], cev[i],
-                    (int)istop[i], ntok[i], (long long)seg_start_, (int)inq[i]);
+                    (int)istop[i], ntok[i], (long long)seg_start_, (int)inq[i],
+                    xs.c_str());
           }
         }
         // 2026-12-10 LTR 树模型排序（用户令：把 span/类型/CE/beam 命中/置信/
@@ -9368,7 +9565,9 @@ void LlmRerankTranslation::Collect() {
               if (s > span[i]) n_gt++;
               if (s == span[i]) n_eq++;
             }
-            std::vector<double> x((size_t)kLtrFeatN, 0.0);
+            // 前 kLtrFeatBase = 现役模型列；扩展列接在后面（重训后
+            // kLtrFeatN 覆盖全量时 kLtrScore 自动读到 xe）。
+            std::vector<double> x((size_t)kLtrFeatExtN, 0.0);
             x[kLtrF_span] = (double)span[i];
             x[kLtrF_tlen] = (double)tl;
             x[kLtrF_ntok] = (double)ntok[i];
@@ -9407,6 +9606,8 @@ void LlmRerankTranslation::Collect() {
             x[kLtrF_prefix_end] = (double)beam_res.prefix_end;
             x[kLtrF_code_p_len] = (double)input_.size();
             x[kLtrF_ctxk] = (double)beam_ctx_keep.size();
+            for (int k = 0; k < kLtrExtN; k++)
+              x[(size_t)(kLtrFeatBase + k)] = xe[i][k];
             ltr_sc[i] = kLtrScore(x.data());
           }
         }
@@ -10694,5 +10895,145 @@ extern "C" RIME_API Bool RimeGetCandidateSentenceInfo(
   }
   if (lead_end)
     *lead_end = sentence_lead_end(sent);
+  return True;
+}
+
+// ── 双句差异高亮（2026-12-10 用户令，源码版 UI）──────────────────────
+// 第一/第二候选都是组句槽位（type sentence/ngram_group）时，返回第二候选
+// 文本中与第一候选不同的字符区间（Unicode 码点，0 基，形如 "2,1;5,2"），
+// UI 侧只给这些字换颜色。只标不同的字（LCS 对齐，公共字不动）；第二槽是
+// "前缀"（首句严格前缀）→ 无差异返回 False；差异 >8 字（两句话基本无关）
+// 也返回 False，避免大面积变色。实现放本 TU（同 SentenceInfo 的 ODR 约束）。
+namespace {
+bool utf8_to_codepoints(const std::string &s, std::vector<uint32_t> *out) {
+  out->clear();
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char c = (unsigned char)s[i];
+    uint32_t cp = 0;
+    int n = 0;
+    if (c < 0x80) {
+      cp = c;
+      n = 1;
+    } else if ((c & 0xE0) == 0xC0) {
+      cp = c & 0x1F;
+      n = 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      cp = c & 0x0F;
+      n = 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      cp = c & 0x07;
+      n = 4;
+    } else {
+      return false;
+    }
+    if (i + (size_t)n > s.size())
+      return false;
+    for (int k = 1; k < n; k++) {
+      unsigned char cc = (unsigned char)s[i + (size_t)k];
+      if ((cc & 0xC0) != 0x80)
+        return false;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    out->push_back(cp);
+    i += (size_t)n;
+  }
+  return true;
+}
+}  // namespace
+
+extern "C" RIME_API Bool RimeGetCandidateDiff(RimeSessionId session_id,
+                                              int index, char *span_buf,
+                                              size_t span_buf_size) {
+  using namespace rime;
+  if (!span_buf || span_buf_size == 0)
+    return False;
+  span_buf[0] = 0;
+  if (index <= 0)
+    return False;
+  an<Session> session(Service::instance().GetSession(session_id));
+  if (!session)
+    return False;
+  Context *ctx = session->context();
+  if (!ctx || !ctx->HasMenu())
+    return False;
+  auto base = ctx->composition().back().menu->GetCandidateAt(0);
+  auto cand = ctx->composition().back().menu->GetCandidateAt((size_t)index);
+  if (!base || !cand)
+    return False;
+  // 组句槽位判定：simplified/uniquified/shadow 包装（简繁/去重）剥到真身
+  // 再看 type——与 cand_is_sentence 同口径；文本仍用包装后的显示文本。
+  auto sent_like = [](const an<Candidate> &c) {
+    std::string t = c->type();
+    if (t == "uniquified" || t == "shadow" || t == "simplified") {
+      auto gs = Candidate::GetGenuineCandidates(c);
+      if (gs.empty() || !gs.front())
+        return false;
+      t = gs.front()->type();
+    }
+    return t == "sentence" || t == "ngram_group";
+  };
+  if (!sent_like(base) || !sent_like(cand))
+    return False;
+  const std::string ta = base->text();
+  const std::string tb = cand->text();
+  if (ta.empty() || tb.empty() || ta == tb)
+    return False;
+  std::vector<uint32_t> ca, cb;
+  if (!utf8_to_codepoints(ta, &ca) || !utf8_to_codepoints(tb, &cb))
+    return False;
+  // 第二槽是"前缀"时 = 首句的严格前缀 → 没有"不同字"可标
+  if (cb.size() < ca.size() && std::equal(cb.begin(), cb.end(), ca.begin()))
+    return False;
+  const int n = (int)ca.size(), m = (int)cb.size();
+  if (n == 0 || m == 0 || n > 64 || m > 64)
+    return False;
+  // LCS 对齐：b 中未匹配的码点 = 不同字（公共字保持原色）
+  std::vector<std::vector<short>> dp((size_t)n + 1,
+                                     std::vector<short>((size_t)m + 1, 0));
+  for (int i = 1; i <= n; i++)
+    for (int j = 1; j <= m; j++)
+      dp[(size_t)i][(size_t)j] =
+          ca[(size_t)i - 1] == cb[(size_t)j - 1]
+              ? (short)(dp[(size_t)i - 1][(size_t)j - 1] + 1)
+              : (std::max)(dp[(size_t)i - 1][(size_t)j],
+                           dp[(size_t)i][(size_t)j - 1]);
+  std::vector<char> same((size_t)m, 0);
+  int i = n, j = m;
+  while (i > 0 && j > 0) {
+    if (ca[(size_t)i - 1] == cb[(size_t)j - 1]) {
+      same[(size_t)j - 1] = 1;
+      i--;
+      j--;
+    } else if (dp[(size_t)i - 1][(size_t)j] >=
+               dp[(size_t)i][(size_t)j - 1]) {
+      i--;
+    } else {
+      j--;
+    }
+  }
+  std::vector<std::pair<int, int>> spans;
+  int diff = 0;
+  for (int k = 0; k < m; k++) {
+    if (same[(size_t)k])
+      continue;
+    diff++;
+    if (!spans.empty() && spans.back().first + spans.back().second == k)
+      spans.back().second++;
+    else
+      spans.emplace_back(k, 1);
+  }
+  if (diff == 0 || diff > 8)
+    return False;
+  std::string out;
+  char buf[32];
+  for (auto &sp : spans) {
+    snprintf(buf, sizeof(buf), "%s%d,%d", out.empty() ? "" : ";", sp.first,
+             sp.second);
+    out += buf;
+  }
+  if (out.size() + 1 > span_buf_size)
+    return False;
+  memcpy(span_buf, out.c_str(), out.size() + 1);
   return True;
 }
