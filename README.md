@@ -1,6 +1,20 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
-> **2026-12-11 已发版 v2026.12.11-2（最小推理引擎切片 · 稀疏 head）**——
+> **2026-12-11 已发版 v2026.12.11-3（编码区音节切分修复）**——
+> - **纠错命中后 preedit/Tab 顶点错**：typo `jintiandetinaqi` 被修正成
+>   「今天的天气」时，编码区显示 `jintian de ti na qi`（今天整段不切）。
+>   根因 = `ngram_syll_vertices` ①/③b 的边界回溯是**降序**收集、写入却按原序
+>   push，单调守卫丢掉前面较小的边界；另外纠错文本「天气」2 字覆盖输入
+>   tinaqi 的 3 个音节，字数约束必然失败，且注入时用了 baseline 的
+>   `top.words`。
+> - 修复：`CorrOut` 返回修正句自己的词边界；①/③b 改为反向（升序）写入；
+>   新增无字数约束兜底（syllabary DP → 全拼格路径），保证 preedit 始终按
+>   实际键击切。验证：typo → `jin tian de ti na qi`；正确码 →
+>   `jin tian de tian qi`。`beam_syll` 日志补词边界明细。
+> - 载荷 rime.dll **`257b8102`**（其余 12 载荷同 12.11-2）；setup 15,802,724 B
+>   sha1 `4ffb0e14`。插件版本批无改动。细节 `memory/preedit-corr-20261211.md`。
+>
+> **上一版 2026-12-11 v2026.12.11-2（最小推理引擎切片 · 稀疏 head）**——
 > - **稀疏 head**：beam 步不再算满 36,864 词表——镜像新增
 >   `llama_set_logits_ids`，图内 `ggml_get_rows(output, ids)` +
 >   `mul_mat(final hidden)` 只算 lattice 边/闭合标点；宿主 scatter 回稠密行
