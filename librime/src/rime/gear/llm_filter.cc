@@ -3377,6 +3377,8 @@ static void load_model_async() {
       }
       if (!wt.empty()) {
         llama_batch batch = llama_batch_get_one(wt.data(), (int)wt.size());
+        llama_set_logits_ids(g_ctx, nullptr, 0);
+        llama_set_ce_lse(g_ctx, false);
         llama_decode(g_ctx, batch);
       }
     }
@@ -4886,6 +4888,8 @@ static const float *ensure_ctx_kv(const std::vector<llama_token> &ctx_ids,
     b.logits[row] = (j + 1 == ctx_len) ? 1 : 0;
   }
   b.n_tokens = row;
+  llama_set_logits_ids(g_ctx, nullptr, 0);
+  llama_set_ce_lse(g_ctx, false);  // ctx 预填只用 logits，宿主算 normalizer
   bool ok = llama_decode(g_ctx, b) == 0;
   llama_batch_free(b);
   if (!ok) {
@@ -5117,6 +5121,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
     if (v == (int)rows3.size()) rows3.push_back({base, cands[ci][1], {}, 0});
     rows3[v].cands.push_back(ci);
   }
+  const int V = (int)rows3.size();
 
   bool step2_ok = false;
   bool step3_ok = false;
@@ -5132,7 +5137,150 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
   }
   std::vector<int> r2_seq(U, 0);
   int fresh = 0;  // 已分配到的最大 worker seq（handed 占 1..n_seq）
-  if (U > 0) {
+
+  // CE2+CE3 单批合并（2026-12-11 阶段 0）：普通路径 step2/step3 是两次
+  // decode，各付一次权重流地板（~4.5ms/次）。把每个 (c0,c1) 对拆成同一
+  // seq 的两个连续位置（ctx_len / ctx_len+1）一次 decode，同时拿到
+  // CE2/CE3；代价是多 (V-covered) 行（split=U+V 行，merge=2V+orphan 行）。
+  // 仅当多出的行数 ≤ slack 时启用（首 token 高度分叉时拆开更便宜）。
+  // handed 合批路径（CE_MERGE 默认关）KV 已带 c0，不能走 2-position。
+  // A/B: 未设 = 仅 extra==0（纯省一次地板）；=N 放宽；=-1 关闭。
+  static const int kMerge23Slack = []() {
+    const char *e = getenv("RIME_LLM_MERGE23");
+    return e ? atoi(e) : 0;
+  }();
+  std::vector<int> first_pair((size_t)U, -1);
+  int covered = 0;
+  bool pair_bad = false;
+  for (int v = 0; v < V; v++) {
+    const int b = rows3[(size_t)v].base;
+    if (b < 0 || b >= U) {
+      pair_bad = true;
+      break;
+    }
+    if (first_pair[(size_t)b] < 0) {
+      first_pair[(size_t)b] = v;
+      covered++;
+    }
+  }
+  const int orphan = U - covered;
+  const int merge_extra = (2 * V + orphan) - (U + V);
+  const bool merge23 = !hand_ok && !pair_bad && V > 0 &&
+                       merge_extra <= kMerge23Slack;
+  if (merge23) {
+    auto ts23_0 = std::chrono::high_resolution_clock::now();
+    std::vector<int> o_seq((size_t)U, 0);
+    auto *mem23 = llama_get_memory(g_ctx);
+    for (int v = 0; v < V; v++) {
+      rows3[(size_t)v].seq = ++fresh;
+      llama_memory_seq_cp(mem23, 0, rows3[(size_t)v].seq, 0, -1);
+    }
+    for (int u = 0; u < U; u++) {
+      if (first_pair[(size_t)u] >= 0) continue;
+      o_seq[(size_t)u] = ++fresh;
+      llama_memory_seq_cp(mem23, 0, o_seq[(size_t)u], 0, -1);
+    }
+    seq_top = fresh;
+    const int total = 2 * V + orphan;
+    llama_batch b23 = llama_batch_init(total, 0, 1);
+    std::vector<int> rowA((size_t)V, -1), rowB((size_t)V, -1),
+        rowO((size_t)U, -1);
+    int rr = 0;
+    for (int v = 0; v < V; v++) {
+      const llama_seq_id sq = (llama_seq_id)rows3[(size_t)v].seq;
+      rowA[(size_t)v] = rr;
+      b23.token[rr] = r2_tok[(size_t)rows3[(size_t)v].base];
+      b23.pos[rr] = (llama_pos)ctx_len;
+      b23.n_seq_id[rr] = 1;
+      b23.seq_id[rr][0] = sq;
+      b23.logits[rr] = 1;
+      rr++;
+      rowB[(size_t)v] = rr;
+      b23.token[rr] = rows3[(size_t)v].tok1;
+      b23.pos[rr] = (llama_pos)(ctx_len + 1);
+      b23.n_seq_id[rr] = 1;
+      b23.seq_id[rr][0] = sq;
+      b23.logits[rr] = 1;
+      rr++;
+    }
+    for (int u = 0; u < U; u++) {
+      if (first_pair[(size_t)u] >= 0) continue;
+      rowO[(size_t)u] = rr;
+      b23.token[rr] = r2_tok[(size_t)u];
+      b23.pos[rr] = (llama_pos)ctx_len;
+      b23.n_seq_id[rr] = 1;
+      b23.seq_id[rr][0] = (llama_seq_id)o_seq[(size_t)u];
+      b23.logits[rr] = 1;
+      rr++;
+    }
+    b23.n_tokens = rr;
+    llama_set_logits_ids(g_ctx, nullptr, 0);
+    llama_set_ce_lse(g_ctx, true);  // CE2/CE3 需要图内 (max,lse)
+    const bool ok23 = llama_decode(g_ctx, b23) == 0;
+    if (ok23) {
+      // CE2：每个首 token 取一条 c0 行（有 pair 用首 pair 的 rowA，否则
+      // orphan 行）。同一 c0 的各 pair rowA 数值相同，取首条即可。
+      for (int u = 0; u < U; u++) {
+        const int row = first_pair[(size_t)u] >= 0
+                            ? rowA[(size_t)first_pair[(size_t)u]]
+                            : rowO[(size_t)u];
+        const double *cl = llama_get_ce_lse(g_ctx, row);
+        float *l = llama_get_logits_ith(g_ctx, row);
+        if (!cl || !l) {
+          for (int ci : r2_cands[(size_t)u]) {
+            ce_sum[ci] = -1e10;
+            if (ce3_out)
+              (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
+          }
+          continue;
+        }
+        const float rm = (float)cl[0];
+        const double rlse = cl[1];
+        for (int ci : r2_cands[(size_t)u]) {
+          const double c2 = -((double)(l[cands[ci][1]] - rm) - rlse);
+          ce_sum[ci] += kCeW[1] * c2;
+          if (ce3_out)
+            (*ce3_out)[ci][1] = c2;
+        }
+      }
+      // CE3：每个 pair 的 c1 行
+      for (int v = 0; v < V; v++) {
+        const int row = rowB[(size_t)v];
+        const double *cl = llama_get_ce_lse(g_ctx, row);
+        float *l = llama_get_logits_ith(g_ctx, row);
+        if (!cl || !l) {
+          for (int ci : rows3[(size_t)v].cands) {
+            ce_sum[ci] = -1e10;
+            if (ce3_out)
+              (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
+          }
+          continue;
+        }
+        const float rm = (float)cl[0];
+        const double rlse = cl[1];
+        for (int ci : rows3[(size_t)v].cands) {
+          const double c3 = -((double)(l[cands[ci][2]] - rm) - rlse);
+          ce_sum[ci] += kCeW[2] * c3;
+          if (ce3_out)
+            (*ce3_out)[ci][2] = c3;
+        }
+      }
+      step2_ok = step3_ok = true;
+    } else {
+      for (int ci : idx2) ce_sum[ci] = -1e10;
+      if (ce3_out)
+        for (int ci : idx2) (*ce3_out)[ci] = {NAN, NAN, NAN, NAN, NAN};
+      log_error("step23 decode failed");
+      g_prep_ready = false;
+    }
+    llama_batch_free(b23);
+    auto ts23_1 = std::chrono::high_resolution_clock::now();
+    ms2b = std::chrono::duration<double, std::milli>(ts23_1 - ts23_0).count();
+    log_msg("merge23: U=%d V=%d orphan=%d rows=%d seqs=%d ok=%d", U, V,
+            orphan, total, fresh, (int)step2_ok);
+  }
+
+  if (!merge23 && U > 0) {
     auto ts2_0 = std::chrono::high_resolution_clock::now();
     if (hand_ok) fresh = handed->n_seq;
     // 分配 seq：命中 handed 直接用其 seq；缺失行分配新 seq 待补 decode
@@ -5166,6 +5314,8 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
         rr++;
       }
       b2.n_tokens = rr;
+      llama_set_logits_ids(g_ctx, nullptr, 0);
+      llama_set_ce_lse(g_ctx, true);
       step2_ok = llama_decode(g_ctx, b2) == 0;
       if (step2_ok) {
         // CE 标量抽取（2026-11-28 P0-2 第 2 段，与插件版同构）：归一化
@@ -5234,8 +5384,7 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
   }
 
   // Step 3: 前缀 (c0,c1) 去重 decode
-  const int V = (int)rows3.size();
-  if (V > 0 && step2_ok) {
+  if (!merge23 && V > 0 && step2_ok) {
     // 中断检查（Step3 前）：step2 worker seq 已分配，先释放再退出
     if (cancelled()) {
       auto *mem0 = llama_get_memory(g_ctx);
@@ -5272,6 +5421,8 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
       b3.logits[v] = 1;
     }
     b3.n_tokens = V;
+    llama_set_logits_ids(g_ctx, nullptr, 0);
+    llama_set_ce_lse(g_ctx, true);
     step3_ok = llama_decode(g_ctx, b3) == 0;
     if (step3_ok) {
       for (int v = 0; v < V; v++) {
@@ -5387,6 +5538,8 @@ static bool score_batch(const std::vector<llama_token> &ctx_ids,
           b4.logits[w] = 1;
         }
         b4.n_tokens = R4;
+        llama_set_logits_ids(g_ctx, nullptr, 0);
+        llama_set_ce_lse(g_ctx, true);
         if (llama_decode(g_ctx, b4) == 0) {
           for (int w = 0; w < R4; w++) {
             const double *cl = llama_get_ce_lse(g_ctx, w);
@@ -5513,6 +5666,8 @@ static const float *ensure_sent_base(const std::vector<llama_token> &ctx_ids,
     b.logits[j] = (j + 1 == n) ? 1 : 0;
   }
   b.n_tokens = n;
+  llama_set_logits_ids(g_ctx, nullptr, 0);
+  llama_set_ce_lse(g_ctx, false);  // 宿主 normalizer 扫描
   bool ok = llama_decode(g_ctx, b) == 0;
   llama_batch_free(b);
   if (!ok) {
@@ -5643,6 +5798,8 @@ static bool score_full_batch(const std::vector<llama_token> &ctx_ids,
     }
   }
   b.n_tokens = row;
+  llama_set_logits_ids(g_ctx, nullptr, 0);
+  llama_set_ce_lse(g_ctx, false);  // 宿主 normalizer 扫描
   bool ok = llama_decode(g_ctx, b) == 0;
   if (ok) {
     for (int i = 0; i < n; i++) {
