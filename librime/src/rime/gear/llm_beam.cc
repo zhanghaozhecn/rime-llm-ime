@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -13,7 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -155,6 +158,9 @@ struct BeamCache {
   std::string code;
   std::vector<uint32_t> ctx_ids;  // 上文键（Step B：统一为 token 序列比较）
   int beam = 0;
+  // 有效前缀长度（2026-12-12 空闲宽束宽）：out/pos_hyps 只有 code[0..filled)
+  // 完整（worker 被下一键截断时）。<0 = out.size()（普通完整缓存）。
+  int filled = -1;
   std::vector<std::vector<std::pair<int, CacheHyp>>> out;
   // (位置, 文本) → 该位置已 decode 完 pending 的状态（末 16 个位置）
   std::vector<std::pair<std::string, CacheState>> states;
@@ -581,6 +587,30 @@ struct Beam::Impl {
   // 每个位置的实测成本（EMA，ms）：尾部窗口按剩余预算 ÷ 它换算，自校准。
   double corr_per_pos = 8.0;
 
+  // ── 空闲宽束宽（2026-12-12 Phase 2 原型，默认关）──
+  // 候选显示后（所有前台推理已完成）用更宽的束 W 继续推进本键码：独立缓存
+  // cache_wide（不碰按键路径的 cache），每完成一个位置更新 filled——下一键
+  // 到达时 cancel+join，宽缓存覆盖住冻结窗口就用它起跑（W 宽的冻结前缀），
+  // 否则回落按键缓存。见 RIME_LLM_BEAM_IDLEW。
+  BeamCache cache_wide;
+  int wide_beam = 0;          // cache_wide 的束宽
+  int beam_override = 0;      // worker 内覆盖 s.beam（0 = 用 s.beam）
+  bool write_wide = false;    // RunLocked 写 cache_wide（worker 专用）
+  bool keep_pool = false;     // worker 不自建/清空 seq 池（快照还原由调用方）
+  std::thread wide_th;
+  std::mutex wide_mu;         // 保护 wide_th 生命周期
+  std::atomic<bool> wide_cancel{false};
+  bool wide_running = false;
+  int wide_budget_ms = 150;
+  // worker 参数（StartIdleWide 拷贝；filter 的 lattice/root 生命周期只到本键）
+  struct WideJob {
+    std::string code;
+    std::vector<uint32_t> ctx_ids;
+    std::vector<float> root_logits;
+    std::vector<LatEdge> lattice;
+    int width = 8;
+  } wide_job;
+
   // 2026-12-07 整句非规范形惩罚：文本 n-gram 后缀命中即扣（负值；空 = 关）。
   // 由 filter 从 sentence_bias.tsv 的 N 行装入（Beam::SetNgrams）。
   // 2026-12-08 起被词形转换取代（生成端不再发 N 行）；机制保留供 A/B。
@@ -668,8 +698,8 @@ struct Beam::Impl {
   // 超出预算的旧父路径把 parent_seq 置 -1（下次重放时从 prefix+tseq 重
   // decode，正确但慢一点）；预算留 64 个给本键新分配的 seq。
   void PruneSeqs(std::vector<std::vector<std::pair<int, CacheHyp>>> &out,
-                 const std::vector<std::pair<std::string, CacheState>> &states) {
-    const size_t budget = (size_t)kMaxSeqs - 160;  // 留 160 给本键新分配
+                 const std::vector<std::pair<std::string, CacheState>> &states,
+                 size_t budget = (size_t)kMaxSeqs - 160) {
     std::unordered_set<int> keep;
     // 状态缓存里的 KV 必须保活（下一键直接复用，不再 decode）
     for (auto &st : states) {
@@ -705,6 +735,54 @@ struct Beam::Impl {
       if (!keep.count(id)) ReleaseSeq(id);
   }
 
+  // 双缓存 prune（2026-12-12 空闲宽）：按键缓存与宽缓存的 parent_seq/state
+  // 引用并集保活；超预算的旧父路径在**两边**都置 -1（不能只释放——另一个
+  // 缓存还引用着同一个 seq id）。预算放宽到 kMaxSeqs−128（留 128 给下一键
+  // 新分配：beam_eff×back ≈ 60–80）。
+  void PruneSeqs2(std::vector<std::vector<std::pair<int, CacheHyp>>> &outA,
+                  const std::vector<std::pair<std::string, CacheState>> &stA,
+                  std::vector<std::vector<std::pair<int, CacheHyp>>> &outB,
+                  const std::vector<std::pair<std::string, CacheState>> &stB) {
+    const size_t budget = (size_t)kMaxSeqs - 128;
+    std::unordered_set<int> keep;
+    for (const auto *stp : {&stA, &stB})
+      for (const auto &st : *stp) {
+        int s = st.second.seq;
+        if (s > kSeqBase && s < max_seq) keep.insert(s);
+      }
+    struct Ref {
+      int which;
+      int src;
+      size_t idx;
+      int seq;
+    };
+    std::vector<Ref> refs;
+    auto add = [&](int which, std::vector<std::vector<std::pair<int, CacheHyp>>> &o) {
+      for (size_t s = 0; s < o.size(); s++)
+        for (size_t i = 0; i < o[s].size(); i++) {
+          int q = o[s][i].second.parent_seq;
+          if (q > kSeqBase && q < max_seq)
+            refs.push_back({which, (int)s, i, q});
+        }
+    };
+    add(0, outA);
+    add(1, outB);
+    std::sort(refs.begin(), refs.end(), [](const Ref &a, const Ref &b) {
+      if (a.src != b.src) return a.src > b.src;
+      return a.idx > b.idx;
+    });
+    for (const auto &r : refs) {
+      if (keep.count(r.seq)) continue;
+      if (keep.size() >= budget) {
+        (r.which ? outB : outA)[(size_t)r.src][r.idx].second.parent_seq = -1;
+        continue;
+      }
+      keep.insert(r.seq);
+    }
+    for (int id = kSeqBase + 1; id < max_seq; id++)
+      if (!keep.count(id)) ReleaseSeq(id);
+  }
+
   // 闲时纠错（2026-12-10）：后台运行每个位置后释放不再被引用的 seq。
   // 普通运行把整键父路径留到 PruneSeqs（供下一键重放），seq 峰值 ~beam×n；
   // 后台运行不写缓存、下键也不复用它，只保留「仍被 buckets 父路径 / 缓存
@@ -717,6 +795,15 @@ struct Beam::Impl {
     for (auto &v : cache.out)
       for (auto &kv : v)
         if (kv.second.parent_seq > kSeqBase) keep.insert(kv.second.parent_seq);
+    // 空闲宽缓存（2026-12-12）：它的 seq 同样不能回收——纠错后台运行不能
+    // 顺手把宽缓存的 KV 清掉（ReleaseSeq 会 seq_rm，引用随即变悬垂）。
+    if (cache_wide.valid) {
+      for (auto &st : cache_wide.states)
+        if (st.second.seq > kSeqBase) keep.insert(st.second.seq);
+      for (auto &v : cache_wide.out)
+        for (auto &kv : v)
+          if (kv.second.parent_seq > kSeqBase) keep.insert(kv.second.parent_seq);
+    }
     for (auto &v : buckets)
       for (auto &h : v)
         if (h.parent_seq > kSeqBase) keep.insert(h.parent_seq);
@@ -938,9 +1025,13 @@ void Beam::Shutdown() {
   Impl &s = *impl_;
   // 单 context（Step A）：调用方（unload_model）已持 g_mutex，本函数
   // **不再加锁**、也不再 llama_free——ctx 由 filter 释放，这里只解除引用。
+  // 空闲宽 worker：置 cancel 后 join（worker 持锁时只会在位置边界退出；
+  // 若调用方持锁，worker 在 try_lock 轮询里即时退出）。
+  CancelIdleWide();
   s.ctx = nullptr;
   s.ctx_mu = nullptr;
   s.cache = BeamCache{};
+  s.cache_wide = BeamCache{};
   s.model = nullptr;
   s.vocab = nullptr;
   s.tok_text.clear();
@@ -956,9 +1047,11 @@ void Beam::ResetCache() {
   if (!impl_) return;
   Impl &s = *impl_;
   if (!s.ctx_mu) return;
+  CancelIdleWide();   // 先截断 worker（join），再清池
   std::lock_guard<std::mutex> lk(*s.ctx_mu);
   if (s.ctx) s.ResetSeqAlloc();
   s.cache = BeamCache{};
+  s.cache_wide = BeamCache{};
 }
 
 // ────────────────────────────────────────────────────────────
@@ -1077,6 +1170,152 @@ bool Beam::CorrectionRun(const std::string &code, const std::string &ctx,
   return hit;
 }
 
+// ────────────────────────────────────────────────────────────
+// 空闲宽束宽（2026-12-12 Phase 2 原型，RIME_LLM_BEAM_IDLEW，默认关）
+//   候选显示后（前台 beam6 + 纠错 + CE + 排序都已完成）起一个 worker，
+//   以 width > beam 继续推进本键码；每完成一个位置 flushed 到 cache_wide
+//   （filled = 已完成位置数）。下一键 Collect 入口 CancelIdleWide()：
+//   cancel 标志 + join（最多一个 decode 步）；宽缓存覆盖住安全冻结窗口
+//   （common − back）时，下一键直接用它起跑（W 宽冻结前缀），否则回落
+//   按键缓存。worker 只读 cache_wide、共享按键缓存的 state（W 搜索与
+//   beam6 假设高度重叠，命中即免 decode）。
+// ────────────────────────────────────────────────────────────
+void Beam::StartIdleWide(const std::string &code, const std::string &ctx,
+                         const std::vector<uint32_t> &ctx_ids,
+                         const std::vector<float> &root_logits,
+                         const std::vector<LatEdge> &lattice, int width,
+                         double budget_ms) {
+  if (!impl_ || !ready_.load()) return;
+  Impl &s = *impl_;
+  if (!s.ctx || !s.ctx_mu) return;
+  beam_log("idlew: req code='%s' w=%d beam=%d pfx=%zu root=%zu budget=%.0f",
+           code.c_str(), width, s.beam, ctx_ids.size(), root_logits.size(),
+           budget_ms);
+  if (width <= s.beam) return;                        // 不比按键宽就不跑
+  if (ctx_ids.empty() || root_logits.empty()) return;  // 只做 unified 路径
+  if (budget_ms < 20.0) return;
+  {
+    // 同码 worker 在跑 → 不重复启动（宽缓存字段由 worker 在 ctx 锁内写，
+    // 这里只读 worker 生命周期状态，不碰 cache_wide）。
+    std::lock_guard<std::mutex> lk(s.wide_mu);
+    if (s.wide_running && s.wide_job.code == code) return;
+  }
+  CancelIdleWide();   // 收掉上一个码的 worker（其缓存留着，不删）
+  {
+    // 此时没有 worker 在写 cache_wide，可以安全读它。
+    std::lock_guard<std::mutex> lk(s.wide_mu);
+    if (s.cache_wide.valid && s.cache_wide.ctx_ids == ctx_ids &&
+        s.cache_wide.code == code &&
+        (s.cache_wide.filled < 0 ||
+         s.cache_wide.filled >= (int)code.size()))
+      return;
+    s.wide_job.code = code;
+    s.wide_job.ctx_ids = ctx_ids;
+    s.wide_job.root_logits = root_logits;
+    s.wide_job.lattice = lattice;
+    s.wide_job.width = width;
+    s.wide_budget_ms = (int)budget_ms;
+    s.wide_cancel.store(false);
+    s.wide_running = true;
+    s.wide_th = std::thread([this] { WideWorkerMain(); });
+  }
+}
+
+void Beam::CancelIdleWide() {
+  if (!impl_) return;
+  Impl &s = *impl_;
+  const auto t0 = std::chrono::steady_clock::now();
+  s.wide_cancel.store(true);
+  std::thread th;
+  {
+    std::lock_guard<std::mutex> lk(s.wide_mu);
+    if (s.wide_th.joinable()) th = std::move(s.wide_th);
+  }
+  if (th.joinable()) th.join();
+  {
+    std::lock_guard<std::mutex> lk(s.wide_mu);
+    s.wide_running = false;
+  }
+  // 截断等待（下一键感知到的额外延迟）：≤ 一个 decode 步。诊断用。
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  if (ms > 0.5) beam_log("idlew: join %.2fms", ms);
+}
+
+// worker 主体：引擎线程不等待；只持 ctx_mu 做推理（try_lock + cancel 轮询，
+// 保证 CancelIdleWide 在调用方持锁时也不会死等）。
+void Beam::WideWorkerMain() {
+  Impl &s = *impl_;
+  Impl::WideJob job;
+  {
+    std::lock_guard<std::mutex> lk(s.wide_mu);
+    job = s.wide_job;
+  }
+  if (!s.ctx || !s.ctx_mu) return;
+  // 等锁期间也响应取消（调用方可能持锁 teardown）。
+  std::unique_lock<std::mutex> lk(*s.ctx_mu, std::defer_lock);
+  while (!lk.try_lock()) {
+    if (s.wide_cancel.load()) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (s.wide_cancel.load()) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool bg_save = s.bg;
+  const bool reuse_save = s.bg_reuse;
+  const int tail_save = s.bg_tail;
+  const int bo_save = s.beam_override;
+  const bool ww_save = s.write_wide;
+  const int wb_save = s.wide_beam;
+  const std::atomic<bool> *cancel_save = s.cancel;
+  const bool dl_save = s.has_deadline;
+  const auto dl_save_tp = s.deadline;
+  s.bg = true;
+  s.bg_reuse = true;
+  s.bg_tail = 0;
+  s.beam_override = job.width;
+  s.wide_beam = job.width;
+  s.write_wide = true;
+  s.cancel = &s.wide_cancel;
+  s.has_deadline = true;
+  s.deadline = t0 + std::chrono::milliseconds(s.wide_budget_ms);
+  Result r;
+  const bool ok = RunLocked(job.code, job.ctx_ids, job.root_logits, true,
+                            job.lattice.empty() ? nullptr : &job.lattice, &r);
+  s.bg = bg_save;
+  s.bg_reuse = reuse_save;
+  s.bg_tail = tail_save;
+  s.beam_override = bo_save;
+  s.write_wide = ww_save;
+  s.wide_beam = wb_save;
+  s.cancel = cancel_save;
+  s.has_deadline = dl_save;
+  s.deadline = dl_save_tp;
+  // 释放 worker 独占的 seq；两个缓存的引用一起保活。
+  const auto tp = std::chrono::steady_clock::now();
+  if (s.cache_wide.valid) {
+    if (s.cache.valid && s.cache.ctx_ids == job.ctx_ids)
+      s.PruneSeqs2(s.cache.out, s.cache.states, s.cache_wide.out,
+                   s.cache_wide.states);
+    else
+      s.PruneSeqs(s.cache_wide.out, s.cache_wide.states,
+                  (size_t)kMaxSeqs - 128);
+  }
+  beam_log("wide: exit prune %.2fms",
+           std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - tp)
+               .count());
+  beam_log("wide: code='%s' n=%zu w=%d ok=%d filled=%d used=%d top='%s' "
+           "score=%.3f pfull=%.3f %.1fms",
+           job.code.c_str(), job.code.size(), job.width, (int)ok,
+           s.cache_wide.filled, s.max_seq - kSeqBase,
+           r.sentences.empty() ? "" : r.sentences[0].text.c_str(),
+           r.sentences.empty() ? 0.0 : r.sentences[0].score, r.pfull,
+           std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+               .count());
+}
+
 // 束宽配置（2026-12-07 sent_beam 配置项，与插件版同构）：llm_apply_params
 // 后调用。增量缓存键 cache.beam 使变宽自动冷跑，无需额外失效。
 void Beam::SetBeam(int beam) {
@@ -1099,6 +1338,29 @@ void Beam::SetCorrection(bool on) {
 void Beam::SetCorrectionEngine(bool on) {
   if (!impl_) return;
   impl_->corr_engine = on;
+}
+
+// 2026-12-11：按键内纠错门控的**诊断信号**（原门控，「只不可覆盖」已被
+// 自信度门取代——可覆盖型 typo 需纠错）。干净全拼码几乎总能被某条全音节
+// 路径覆盖（wx1000 1000/1000）；不可覆盖仍是「码本身有错」的强证据，供
+// `RIME_LLM_CORR_GATE=cover/both` A/B 与调试日志使用。
+// 音节表可能被 ApplyLex 换表，读时持 ctx_mu（短）。
+bool Beam::Coverable(const std::string &code) const {
+  if (!impl_ || !impl_->ctx || !impl_->ctx_mu) return true;  // 保守：不纠错
+  Impl &s = *impl_;
+  const int n = (int)code.size();
+  if (n <= 0) return true;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  std::vector<char> ok((size_t)n + 1, 0);
+  ok[0] = 1;
+  for (int i = 0; i < n; i++) {
+    if (!ok[(size_t)i]) continue;
+    const int maxL = (std::min)(s.max_syl, n - i);
+    for (int L = 1; L <= maxL; L++)
+      if (s.syls.count(code.substr((size_t)i, (size_t)L)))
+        ok[(size_t)i + L] = 1;
+  }
+  return ok[(size_t)n] != 0;
 }
 
 // 用户词频 token 先验（2026-12-09 用户令，插件版同构）：增量账本镜像。
@@ -1197,11 +1459,13 @@ bool Beam::ApplyLex(const std::vector<LexEntry> &entries) {
   if (tmp.trie.empty() || tmp.trie[0].child.empty()) return false;
   // ② 锁内换表 + 重置增量状态缓存（KV seq 复用 / pos_hyps 快照跨读音
   // 表不可信；prefix seq 在 beam 分区，ResetSeqAlloc 连它一起清）。
+  CancelIdleWide();
   std::lock_guard<std::mutex> lk(*s.ctx_mu);
   s.trie = std::move(tmp.trie);
   s.syls = std::move(tmp.syls);
   s.max_syl = tmp.max_syl;
   s.cache = BeamCache{};
+  s.cache_wide = BeamCache{};
   s.ResetSeqAlloc();
   beam_log("lex: applied entries=%d trie_nodes=%d syls=%d max_syl=%d",
            (int)flat.size(), (int)s.trie.size(), (int)s.syls.size(), s.max_syl);
@@ -1344,8 +1608,10 @@ bool Beam::RunLocked(const std::string &code,
   Impl &s = *impl_;
   const int n = (int)code.size();
   if (n == 0) return false;
-  beam_log("beam: enter code='%s' n=%d lat=%d ext=%d", code.c_str(), n,
-           lattice ? (int)lattice->size() : -1, ext_prefix ? 1 : 0);
+  // 空闲宽束宽（2026-12-12）：worker 用更宽的 W，按键路径用 s.beam。
+  const int beam_eff = s.beam_override > 0 ? s.beam_override : s.beam;
+  beam_log("beam: enter code='%s' n=%d lat=%d ext=%d beam=%d", code.c_str(), n,
+           lattice ? (int)lattice->size() : -1, ext_prefix ? 1 : 0, beam_eff);
   const auto t_start = std::chrono::steady_clock::now();
 
   llama_memory_t mem = s.mem();
@@ -1677,17 +1943,26 @@ bool Beam::RunLocked(const std::string &code,
   int reuse_until = 0;
   int reuse_common = 0;
   BeamCache &cache = s.cache;
-  // 闲时纠错（2026-12-10）：后台运行恒冷跑（不读增量缓存——冻结区会带进
-  // baseline 的无编辑边假设，早期位置的错码就检不出来）。
-  if ((!s.bg || s.bg_reuse) && cache.valid &&
-      cache.ctx_ids == prefix_ids && cache.beam == s.beam &&
-      !cache.out.empty()) {
-    const std::string &old = cache.code;
-    const bool append =
-        code.size() >= old.size() && code.compare(0, old.size(), old) == 0;
-    const bool shrink =
-        old.size() >= code.size() && old.compare(0, code.size(), code) == 0;
-    if (append || shrink) {
+  // 空闲宽束宽（2026-12-12）：worker 只读 cache_wide；按键路径在宽缓存覆盖
+  // 住安全冻结窗口时优先用它（W 宽的冻结前缀，质量 ≥ 纯 beam_eff 前缀）。
+  static const int idle_w = [] {
+    const char *e = getenv("RIME_LLM_BEAM_IDLEW");
+    return (e && *e) ? atoi(e) : 0;
+  }();
+  BeamCache *sel = &cache;
+  {
+    // 候选缓存 → 安全窗口；命中时写 reuse_until/reuse_common 并选中 sel。
+    auto try_pick = [&](BeamCache &c, bool allow_wider) -> bool {
+      if (!c.valid || c.ctx_ids != prefix_ids || c.out.empty()) return false;
+      if (allow_wider ? (c.beam < beam_eff) : (c.beam != beam_eff))
+        return false;
+      const int filled = c.filled >= 0 ? c.filled : (int)c.out.size();
+      const std::string &old = c.code;
+      const bool append =
+          code.size() >= old.size() && code.compare(0, old.size(), old) == 0;
+      const bool shrink =
+          old.size() >= code.size() && old.compare(0, code.size(), code) == 0;
+      if (!append && !shrink) return false;
       const int common = (int)(std::min)(code.size(), old.size());
       int back = 8;
       // 2026-12-03：**0 起点的边不参与 back**——root 展开每键都用缓存的
@@ -1712,13 +1987,27 @@ bool Beam::RunLocked(const std::string &code,
         if (rm < 1) rm = 1;
         if (rm > ru) ru = rm;
       }
-      if (ru >= 1 && (int)cache.out.size() >= ru) {
-        reuse_until = ru;
-        reuse_common = common;   // 结束于旧末位的转移不复用（格边已变）
-        reused = true;
+      if (ru < 1 || filled < ru) return false;
+      reuse_until = ru;
+      reuse_common = common;   // 结束于旧末位的转移不复用（格边已变）
+      sel = &c;
+      return true;
+    };
+    if (!s.bg || s.bg_reuse) {
+      bool ok = false;
+      if (s.write_wide) {
+        ok = try_pick(s.cache_wide, false);   // worker：只读宽缓存
+      } else {
+        if (idle_w > 0) ok = try_pick(s.cache_wide, true);  // 宽前缀优先
+        if (!ok) ok = try_pick(cache, false);
       }
+      reused = ok;
     }
   }
+  // 宽缓存与当前上文不一致 → 作废（其 seq 由后续 prune 回收）。
+  if (!s.write_wide && s.cache_wide.valid &&
+      s.cache_wide.ctx_ids != prefix_ids)
+    s.cache_wide = BeamCache{};
   {
     static const bool no_reuse = [] {
       const char *e = getenv("RIME_LLM_BEAM_NOREUSE");
@@ -1736,14 +2025,16 @@ bool Beam::RunLocked(const std::string &code,
     // 闲时纠错（2026-12-10）：后台运行不碰增量缓存与 seq 池——cache 归
     // 按键路径的 baseline 所有（复位/清池会让下一键退化为冷算），seq 由
     // 调用方快照还原。root logits 由调用方显式传入（ext_prefix 恒 true）。
-    if (!s.bg) {
+    if (!s.bg && !s.write_wide) {
       cache = BeamCache{};
+      s.cache_wide = BeamCache{};   // 池要整体清空，宽缓存引用随之作废
       s.ResetSeqAlloc();
     }
     if (ext_prefix) {
       // 前缀交接：不下发本键用不到的根 logits 时也要落 cache，供下一键
-      // reused 复用（cache.root_logits）。
+      // reused 复用（cache.root_logits）。worker 落 cache_wide。
       if (!s.bg) cache.root_logits = root_logits_in;
+      if (s.write_wide) s.cache_wide.root_logits = root_logits_in;
     } else {
       llama_batch b = llama_batch_init((int)prefix_ids.size(), 0, 1);
       for (size_t i = 0; i < prefix_ids.size(); i++) {
@@ -1769,6 +2060,7 @@ bool Beam::RunLocked(const std::string &code,
       if (!lg) return false;
       std::memcpy(root_own.data(), lg, sizeof(float) * (size_t)s.n_vocab);
       if (!s.bg) cache.root_logits = root_own;
+      if (s.write_wide) s.cache_wide.root_logits = root_own;
       rootp = &root_own;
     }
   }
@@ -1783,9 +2075,9 @@ bool Beam::RunLocked(const std::string &code,
   std::vector<double> pos_total((size_t)n + 1, -INFINITY);
   // 增量：冻结区（< reuse_until）的位置快照直接复用上一轮——这些位置的
   // 活性假设本键不再重算，缺了会让早期 token 边界的 p_j=0、自信前缀变短。
-  if (reused && cache.pos_hyps.size() > (size_t)reuse_until) {
+  if (reused && sel->pos_hyps.size() > (size_t)reuse_until) {
     for (int i = 0; i < reuse_until; i++)
-      pos_hyps[(size_t)i] = cache.pos_hyps[(size_t)i];
+      pos_hyps[(size_t)i] = sel->pos_hyps[(size_t)i];
   }
   std::vector<std::pair<std::string, CacheState>> new_states;
   int dbg_rows = 0, dbg_hits = 0, dbg_miss = 0;
@@ -1793,16 +2085,22 @@ bool Beam::RunLocked(const std::string &code,
   if (reused) {
     // 状态索引：上一轮末 8 位置已 decode 的 (pos,text) → KV seq + logits。
     std::unordered_map<std::string, const CacheState *> smap;
-    smap.reserve(cache.states.size() * 2 + 1);
-    for (const auto &st : cache.states) smap.emplace(st.first, &st.second);
-    beam_log("beam: cache states=%zu out_src=%zu", cache.states.size(),
-             cache.out.size());
+    smap.reserve(sel->states.size() * 2 + 1);
+    for (const auto &st : sel->states) smap.emplace(st.first, &st.second);
+    // worker 额外挂上按键缓存的状态：W 宽搜索与 beam6 假设高度重叠，
+    // 命中即免 decode（新增的 seq 只给「宽搜索独有」的假设）。
+    if (s.write_wide && cache.valid && cache.ctx_ids == prefix_ids)
+      for (const auto &st : cache.states) smap.emplace(st.first, &st.second);
+    beam_log("beam: cache states=%zu out_src=%zu wide=%d filled=%d",
+             sel->states.size(), sel->out.size(),
+             (int)(sel == &s.cache_wide),
+             sel->filled >= 0 ? sel->filled : (int)sel->out.size());
     // 重放**所有** src 的转移：dst ≥ reuse_until 的进入 bucket（并尝试挂上
     // 状态缓存）；dst < reuse_until 且 src < reuse_until 的保留在 next_out
     // 供新缓存使用。这样复用窗口内每个位置都能直接命中缓存状态，不再逐位
     // 重新 decode。
-    for (int src = 0; src < (int)cache.out.size(); src++) {
-      for (const auto &kv : cache.out[(size_t)src]) {
+    for (int src = 0; src < (int)sel->out.size(); src++) {
+      for (const auto &kv : sel->out[(size_t)src]) {
         int dst = kv.first;
         const CacheHyp &ch = kv.second;
         if (src == 0) {
@@ -1861,9 +2159,41 @@ bool Beam::RunLocked(const std::string &code,
       if (e.end == 10) e510++;
     beam_log("dbg n=10 edges5=%zu to10=%d ru=%d reused=%d root_sz=%zu",
              edges[5].size(), e510, reuse_until, (int)reused,
-             reused ? cache.root_logits.size() : rootp->size());
+             reused ? sel->root_logits.size() : rootp->size());
   }
-  const std::vector<float> &rl = reused ? cache.root_logits : *rootp;
+  const std::vector<float> &rl = reused ? sel->root_logits : *rootp;
+  // ── 空闲宽 worker：部分缓存（按位置写检查点）──
+  // 任何提前退出（cancel/deadline/decode 失败）都把「已完成的前 cur_done
+  // 个位置」落进 cache_wide，供下一键从这里续跑（filled = cur_done）。
+  int cur_done = 0;
+  bool wide_final = false;
+  auto flush_wide = [&](int done) {
+    if (!s.write_wide || done <= 0 || wide_final) return;
+    const auto tf = std::chrono::steady_clock::now();
+    BeamCache &w = s.cache_wide;
+    w.valid = true;
+    w.code = code;
+    w.ctx_ids = prefix_ids;
+    w.beam = beam_eff;
+    w.filled = done;
+    if (sel != &w) w.root_logits = rl;   // 复用宽缓存时 root 已在原地
+    w.out = next_out;
+    w.states = new_states;
+    w.pos_hyps.assign(pos_hyps.begin(),
+                      pos_hyps.begin() + (std::min)((size_t)done + 1,
+                                                    pos_hyps.size()));
+    beam_log("wide: flush done=%d %.2fms", done,
+             std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - tf)
+                 .count());
+  };
+  struct FlushOnExit {
+    std::function<void()> fn;
+    ~FlushOnExit() {
+      if (fn) fn();
+    }
+  } flush_on_exit;
+  flush_on_exit.fn = [&] { flush_wide(cur_done); };
   // 词边界 emit（2026-12-04 统一解码 Step C）：假设每步的 token 都是 trie
   // 终端的词级 piece 完成项，按路径质量 alpha（= h.total()，含繁体/通道罚）
   // 收集——OOV 注入的池原料，fill 时跨路径 logaddexp 合并并算 share。
@@ -2011,8 +2341,9 @@ bool Beam::RunLocked(const std::string &code,
     }
     // 全量入边落缓存（见 contrib 注释）：重放时再合并，避免冻结区次优路径
     // 丢失。顺序无关（记录发生在排序/剪枝之前）。闲时纠错的后台运行不写
-    // 缓存，跳过（省 CPU，也避免旧 seq 引用被 PruneBgSeqs 保活）。
-    for (size_t i = 0; !s.bg && i < active.size(); i++) {
+    // 缓存，跳过（省 CPU，也避免旧 seq 引用被 PruneBgSeqs 保活）；空闲宽
+    // worker（write_wide）要写宽缓存，照常收集。
+    for (size_t i = 0; (!s.bg || s.write_wide) && i < active.size(); i++) {
       for (const auto &p : contrib[i]) {
         if (p.src_pos < 0 || p.src_pos >= n) continue;
         CacheHyp ch;
@@ -2073,14 +2404,14 @@ bool Beam::RunLocked(const std::string &code,
       return (e && *e) ? atof(e) : 12.5;
     }();
     bool early = false;
-    int cap = s.beam;
-    if (!no_widen && pos < n && (int)active.size() > s.beam) {
-      double spread = active[0].total() - active[(size_t)s.beam - 1].total();
+    int cap = beam_eff;
+    if (!no_widen && pos < n && (int)active.size() > beam_eff) {
+      double spread = active[0].total() - active[(size_t)beam_eff - 1].total();
       if (pos <= widen_pos && spread < widen_spread) {
         early = true;
-        int wcap = (int)((double)s.beam * widen_mult + 0.5);
-        if (wcap < s.beam) wcap = s.beam;
-        if (wcap > s.beam * 3) wcap = s.beam * 3;
+        int wcap = (int)((double)beam_eff * widen_mult + 0.5);
+        if (wcap < beam_eff) wcap = beam_eff;
+        if (wcap > beam_eff * 3) wcap = beam_eff * 3;
         cap = wcap;
       }
     }
@@ -2213,7 +2544,10 @@ bool Beam::RunLocked(const std::string &code,
     // 该位置解锁新长词 token 时 logits 仍是 -inf → 路径不可达（实测
     // zheli…rong 的「值得分享」整词消失、句分 -54→-71，wx1000 93%→47%）。
     // 不缓存的早期位置仍用稀疏（省 head 扫描），缓存窗口用满 head。
-    const bool cacheable_pos = pos >= n - 16;
+    // 空闲宽 worker（write_wide）：部分运行可能被下一键截断，必须给**每个**
+    // 已完成位置留状态（宽缓存下次从这里续跑），故全位置满 head + 记录状态，
+    // 由 new_states 的按位置裁剪控制到末 16 位置。
+    const bool cacheable_pos = s.write_wide ? true : (pos >= n - 16);
     const bool sparse_step =
         kSparseHead && !kBeamRows && n_extra == 0 && !cacheable_pos;
     std::vector<int32_t> sparse_ids;
@@ -2275,6 +2609,13 @@ bool Beam::RunLocked(const std::string &code,
         b.logits[row] = 1;
       }
       b.n_tokens = row;
+      // 空闲宽 worker：decode 前最后一道取消检查（扩展已跑完，未付 decode
+      // 成本 → 截断等待 ≈ 当前 decode 步 + flush）。
+      if (s.write_wide && s.cancel && s.cancel->load()) {
+        llama_batch_free(b);
+        beam_log("wide: cancel before decode pos=%d/%d", pos, n);
+        return false;
+      }
       // CE step1 合批行（默认关）才需要图内 (max,lse)；纯 beam 行跳过扫描
       if (sparse_step && !sparse_ids.empty())
         llama_set_logits_ids(s.ctx, sparse_ids.data(), (int32_t)sparse_ids.size());
@@ -2285,6 +2626,13 @@ bool Beam::RunLocked(const std::string &code,
         beam_log("beam: decode failed pos=%d m=%d rows=%d max_seq=%d reused=%d",
                  pos, m, row, s.max_seq, (int)reused);
         llama_batch_free(b);
+        return false;
+      }
+      // 空闲宽 worker：decode 之后、扩展循环（trie walk + 词边界 emit，可能
+      // 数 ms）之前再查一次取消——截断等待 ≈ 一个 decode batch。
+      if (s.write_wide && s.cancel && s.cancel->load()) {
+        llama_batch_free(b);
+        beam_log("wide: cancel after decode pos=%d/%d", pos, n);
         return false;
       }
       // 抓取 extra 行的 logits + CE_LSE（下一次 decode 会覆盖输出缓冲，
@@ -2318,7 +2666,7 @@ bool Beam::RunLocked(const std::string &code,
       return llama_get_logits_ith(s.ctx, logit_row[(size_t)i]);
     };
     // 末 16 位置的状态入缓存（覆盖 back 窗口；下一键直接复用，不再 decode）
-    if (pos >= n - 16) {
+    if (s.write_wide || pos >= n - 16) {
       for (int i = 0; i < m; i++) {
         const float *lg = logits_of(i);
         if (!lg) continue;
@@ -2327,6 +2675,14 @@ bool Beam::RunLocked(const std::string &code,
         st.logits.assign(lg, lg + s.n_vocab);
         new_states.push_back({state_key(pos, active[(size_t)i].tseq),
                               std::move(st)});
+      }
+      // worker 部分运行：只留末 16 个位置的条目（否则长码状态内存线性涨到
+      // 数十 MB，且旧位置的状态对续跑无用）。
+      if (s.write_wide) {
+        const size_t keepn = (size_t)(16 * beam_eff);
+        if (new_states.size() > keepn)
+          new_states.erase(new_states.begin(),
+                           new_states.end() - (long)keepn);
       }
     }
 
@@ -2418,7 +2774,7 @@ bool Beam::RunLocked(const std::string &code,
         p_full = conf_steps == (int)top.tseq.size() ? 1.0 : 0.0;
       }
       out->sentences.clear();
-      const int outn = (std::min)((int)active.size(), (std::max)(s.beam, 5));
+      const int outn = (std::min)((int)active.size(), (std::max)(beam_eff, 5));
       std::unordered_set<std::string> seen;
       for (int i = 0; i < outn; i++) {
         if (!seen.insert(active[(size_t)i].text).second) continue;
@@ -2654,15 +3010,27 @@ bool Beam::RunLocked(const std::string &code,
       // 闲时纠错（2026-12-10）：后台运行**不写**增量缓存（cache 是按键
       // 路径 baseline 的私有状态；写了会让下一键拿到带编辑边的假设）。
       // seq 池由调用方快照还原（见 Beam::RunCorrection）。
-      if (!s.bg) {
+      // 空闲宽 worker：完整宽缓存落 cache_wide（filled = n 即完整）。
+      if (s.write_wide) {
+        flush_wide(n);
+        wide_final = true;
+        flush_on_exit.fn = nullptr;
+      } else if (!s.bg) {
         cache.valid = true;
         cache.code = code;
         cache.ctx_ids = prefix_ids;
-        cache.beam = s.beam;
+        cache.beam = beam_eff;
+        cache.filled = -1;
         cache.out = std::move(next_out);
         cache.states = std::move(new_states);
         cache.pos_hyps = std::move(pos_hyps);
-        s.PruneSeqs(cache.out, cache.states);
+        // 空闲宽缓存还活着 → 双缓存一起 prune（否则这里会把宽缓存的 seq
+        // 释放掉，下一键/worker 拿到悬垂 parent_seq）。
+        if (idle_w > 0 && s.cache_wide.valid)
+          s.PruneSeqs2(cache.out, cache.states, s.cache_wide.out,
+                       s.cache_wide.states);
+        else
+          s.PruneSeqs(cache.out, cache.states);
       }
       char dbuf[96] = {0};
       {
@@ -2782,8 +3150,10 @@ bool Beam::RunLocked(const std::string &code,
         emit_word(e, pos, walpha, cur_full);
       }
     }
+    cur_done = pos;   // 部分缓存检查点（见 flush_wide）
     // 闲时纠错（2026-12-10）：后台运行每位置后就地回收 seq（见 PruneBgSeqs）。
-    if (s.bg) s.PruneBgSeqs(buckets);
+    // 空闲宽 worker 例外：它的 next_out 父路径 seq 还要活到退出时落宽缓存。
+    if (s.bg && !s.write_wide) s.PruneBgSeqs(buckets);
   }
   beam_log("beam: no final bucket code='%s' n=%d start=%d", code.c_str(), n,
            start_pos);

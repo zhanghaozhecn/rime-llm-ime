@@ -553,6 +553,24 @@ static int g_sent_beam = 6;        // 组句束宽（2026-12-07 sent_beam 配置
                                    //   仅整句模式消费，钳 [4,8]；默认 6 =
                                    //   2026-12-07 用户性价比定案）
 
+// 空闲宽束宽（2026-12-12 Phase 2 原型，默认关）：显示后 worker 用更宽的
+// 束推进本键码，下一键复用其冻结前缀。RIME_LLM_BEAM_IDLEW = 宽度（0=关）；
+// RIME_LLM_BEAM_IDLEW_MS = 每键后台预算（默认 150ms）。
+static int idle_wide_width() {
+  static const int v = [] {
+    const char *e = getenv("RIME_LLM_BEAM_IDLEW");
+    return (e && *e) ? atoi(e) : 0;
+  }();
+  return v;
+}
+static double idle_wide_budget_ms() {
+  static const double v = [] {
+    const char *e = getenv("RIME_LLM_BEAM_IDLEW_MS");
+    return (e && *e) ? atof(e) : 150.0;
+  }();
+  return v;
+}
+
 // ==== 参数来源（2026-09-30 用户定案：两版统一回归 Rime 原生做法）====
 // **只读方案 schema.yaml 的 llm_rerank: 配置节**（部署期快照 Apply/Initialize）。
 // 全局 %APPDATA%\Rime\llm_rerank.yaml 层**已取消**：与插件版一样，配置写在
@@ -6607,6 +6625,10 @@ an<Candidate> LlmRerankTranslation::Peek() {
 }
 
 void LlmRerankTranslation::Collect() {
+  // 空闲宽束宽（2026-12-12 Phase 2 原型，默认关）：本键进入前台计算前先
+  // 截断上一键的后台宽 beam worker（cancel + join，最多等一个 decode 步）。
+  if (idle_wide_width() > 0)
+    rime_llm_beam::Beam::Instance().CancelIdleWide();
   // 2026-12-10 实验诊断：Collect 总耗时（CE_PROBE=1 时打印到 stderr）。
   struct CollDbg {
     std::chrono::high_resolution_clock::time_point t0 =
@@ -6730,6 +6752,13 @@ void LlmRerankTranslation::Collect() {
   // 上文 + 本键起点时间（预算 = 每键总预算 − 已用）。
   bool beam_legacy_ctx_ok = false;
   std::string beam_ctx_str;
+  // 空闲宽束宽（Phase 2 原型，默认关）：beam 段填充，Collect 尾启动 worker
+  //（filter 的 lattice/root 只活到本键，必须拷贝进任务）。
+  bool wide_pending = false;
+  std::string wide_code, wide_ctx;
+  std::vector<uint32_t> wide_ctx_ids;
+  std::vector<float> wide_root;
+  std::vector<rime_llm_beam::LatEdge> wide_lat;
   const auto t_sent = std::chrono::steady_clock::now();
   // CE step1 合批交接（2026-12-05）：整句块内填充，评分提交点消费
   //（函数作用域——提交点在本块之外）。
@@ -6913,6 +6942,16 @@ void LlmRerankTranslation::Collect() {
       // ctx 路径有根 logits，legacy 路径跳过 → 层内排序退回纯 hit/rank）。
       beam_root_keep = beam_root;
       beam_ctx_keep.assign(beam_ids.begin(), beam_ids.end());
+      // 空闲宽束宽（Phase 2 原型）：记下待启动任务，Collect 尾（CE/LTR 与
+      // 候选排序都完成后）再起 worker——提前起会抢推理锁、拖慢本键。
+      if (idle_wide_width() > g_sent_beam && beam_res.ok) {
+        wide_pending = true;
+        wide_code = input_;
+        wide_ctx = beam_ctx_str;
+        wide_ctx_ids = beam_ids;
+        wide_root = beam_root;
+        wide_lat = lat_edges;
+      }
     }
     if (ok && beam_res.ok && !beam_res.sentences.empty()) {
       beam_ok = true;
@@ -7026,7 +7065,62 @@ void LlmRerankTranslation::Collect() {
                                 .count();
         const double left = corr_budget - used - 8.0;   // 给 CE 收尾留 8ms
         const bool uni = !beam_ids.empty() && !beam_root.empty();
-        if (corr_on && left >= 20.0 && (uni || beam_legacy_ctx_ok)) {
+        // 2026-12-11 用户令（本轮定案）：纠错门控 = **自信度门**——beam 整句
+        // 置信 pfull < τ 才跑。干净码首选句质量占比高（跳过，省 ~43ms/键）；
+        // typo 码的码形被强行切成别的音节 → 竞争句分数接近、pfull 低。
+        // 实测（wx1000 100 句 + personal12 150 句，2026-12-12）：
+        //   clean 全码 p50 0.98（p05 0.63）；typo 全码 p10 0.45；
+        //   错位进入尾部窗口的键 p50 0.33（<0.5 占 70%，<0.25 占 44%）。
+        //   τ=0.30：clean 翻错率高但旗舰 tinaqi 不触发（pfull 0.3–0.5）；
+        //   τ=0.50：旗舰两类 tinaqi 都修复，clean 只 +190ms/句（+5ms/键）。
+        // 旧「只不可覆盖」门对可覆盖型 typo（jintiandetinaqi = jin|tian|de|
+        // ti|na|qi）失效，故改判据；Coverable 保留作诊断与 A/B。
+        // RIME_LLM_CORR_GATE: pfull(默认) / cover / both(pfull∨不可覆盖) /
+        // always（= 旧无门行为，A/B 基线）。
+        // RIME_LLM_CORR_COVER=1：额外要求「码落在音节边界」（cover=1）——
+        // 抑制逐键低置信前缀（打字中未完成的音节天然 pfull 低）的白跑；
+        // clean mean 1987 vs 2113ms（τ=0.5），代价是 typo30 少 1 例修复。
+        static const std::string corr_gate = [] {
+          const char *e = getenv("RIME_LLM_CORR_GATE");
+          return std::string(e && *e ? e : "pfull");
+        }();
+        static const double corr_pfull_thr = [] {
+          const char *e = getenv("RIME_LLM_CORR_PFULL");
+          return (e && *e) ? atof(e) : 0.50;
+        }();
+        static const bool corr_need_cover = [] {
+          const char *e = getenv("RIME_LLM_CORR_COVER");
+          return e && e[0] == '1';
+        }();
+        static const bool corr_dbg = [] {
+          const char *e = getenv("RIME_LLM_CORR_DBG");
+          return e && e[0] == '1';
+        }();
+        bool coverable = true;
+        if (corr_on && (corr_gate == "cover" || corr_gate == "both" ||
+                        corr_need_cover || corr_dbg))
+          coverable = rime_llm_beam::Beam::Instance().Coverable(input_);
+        const bool low_conf = beam_res.pfull < corr_pfull_thr;
+        bool gate_ok =
+            !corr_on ? false
+                     : corr_gate == "always" ? true
+                     : corr_gate == "cover" ? !coverable
+                     : corr_gate == "both" ? (low_conf || !coverable)
+                                            : low_conf;
+        if (corr_on && corr_need_cover) gate_ok = gate_ok && coverable;
+        if (corr_dbg)
+          fprintf(stderr,
+                  "corrgate: code=%s n=%zu pfull=%.4f thr=%.2f low=%d "
+                  "cover=%d gate=%s left=%.1f uni=%d top=%s\n",
+                  input_.c_str(), input_.size(), beam_res.pfull,
+                  corr_pfull_thr, (int)low_conf, (int)coverable,
+                  corr_gate.c_str(), left, (int)uni, top.text.c_str());
+        if (corr_on && !gate_ok && left >= 20.0)
+          log_msg("corr: skip gate=%s pfull=%.3f thr=%.2f cover=%d code=%s "
+                  "left=%.1f",
+                  corr_gate.c_str(), beam_res.pfull, corr_pfull_thr,
+                  (int)coverable, input_.c_str(), left);
+        if (gate_ok && left >= 20.0 && (uni || beam_legacy_ctx_ok)) {
           rime_llm_beam::Beam::CorrOut co;
           const bool hit = rime_llm_beam::Beam::Instance().CorrectionRun(
               input_, beam_ctx_str, beam_ids,
@@ -9381,23 +9475,24 @@ void LlmRerankTranslation::Collect() {
       //   ② 单 token 候选 → CE1 取 ctx 根行（beam_root_keep，零 decode；
       //      n=1 时加权式恰为 CE1）——**所有 span** 的同起点候选都覆盖，
       //      不再只限满覆盖层；
-      //   ③ 未覆盖的 ≥2-token 候选 → 可选批量补算 CE2..N：一次 step 一个
+      //   ③ 未覆盖的 2-token 候选 → 可选批量补算 CE2：一次 step 一个
       //      decode 批（≈8.7ms/步，与候选数弱相关），env
-      //      RIME_LLM_SENT_CESTEPS=0/2/3/4（**默认 3** = 覆盖全部 2+ token
-      //      候选；0=关；2=只补 2-token 的旧档；4=A/B）。
+      //      RIME_LLM_SENT_CESTEPS=0/2/3/4（**默认 2** = 只补 2-token；
+      //      0=关；3/4=A/B 档，3+ token 未覆盖候选也算 CE3）。
+      //      2026-12-11 用户令：**不再算收费的 CE3**（Phase 3 消融：并列口径
+      //      SER/动作数零收益，CE3 每键 +6–9ms），CE2 保留（整句选词鲁棒性）。
       // A/B：RIME_LLM_SENT_FREECE=0 关免费行；RIME_LLM_SENT_MIX=1 层间混排。
       static const bool free_ce = [] {
         const char *e = getenv("RIME_LLM_SENT_FREECE");
         return !(e && e[0] == '0');
       }();
       // 2026-12-10 用户令：CE2 不再绑 OOV 条件，未覆盖的 2+ token 候选尽量
-      // 都补；**默认 3**（2026-12-10 晚用户令「免费 3-token 候选的 CE 也要
-      // 算进去」）：score_batch 对 ≥3-token 候选恒跑 step3，ce_steps=2 只能
-      // 收 2-token（否则尾长项与 step3 重复计权），3 才让 3+ token 未覆盖
-      // 候选拿到完整 CE1–3。一次 step3 批 ≈6–9ms/键（q≈7 实测 6ms）。
+      // 都补。2026-12-11 用户令：默认 3→**2**——CE3 是付费档（步 3 decode），
+      // 消融显示对最终选择零收益、对逐前缀名次仅 +2 rank/百步，不值 6–9ms/键；
+      // CE2 保留（鲁棒性）。3/4 仅作 A/B。
       static const int ce_fill_steps = [] {
         const char *e = getenv("RIME_LLM_SENT_CESTEPS");
-        int v = e ? atoi(e) : 3;
+        int v = e ? atoi(e) : 2;
         if (v < 0) v = 0;
         if (v > 4) v = 4;
         return v;
@@ -10232,6 +10327,24 @@ void LlmRerankTranslation::Collect() {
             texts_of(candidates_, 20), g_user_tick, wstatus, wskip, prep_hit,
             wflags, wcomp);
     w_written = true;
+  }
+  // 空闲宽束宽（Phase 2 原型，默认关）：本键所有推理（beam/纠错/CE/LTR/排序）
+  // 都已结束、候选即将显示 → 起后台 worker 以更宽的束推进本键码；下一键
+  // Collect 入口 CancelIdleWide 截断并复用其完成的冻结前缀。
+  if (wide_pending) {
+    static const bool wdbg = [] {
+      const char *e = getenv("RIME_LLM_BEAM_DBG");
+      return e && e[0] == '1';
+    }();
+    if (wdbg)
+      fprintf(stderr,
+              "idlew: start code=%s n=%zu w=%d beam=%d pfx=%zu root=%zu\n",
+              wide_code.c_str(), wide_code.size(), idle_wide_width(),
+              g_sent_beam, wide_ctx_ids.size(), wide_root.size());
+    rime_llm_beam::Beam::Instance().StartIdleWide(
+        wide_code, wide_ctx, wide_ctx_ids, wide_root, wide_lat,
+        idle_wide_width(), idle_wide_budget_ms());
+    wide_pending = false;
   }
 }
 

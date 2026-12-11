@@ -167,6 +167,12 @@ class Beam {
   // 引擎 corrector 边（type 3）保留开关：只影响全拼剪枝，不生成 beam 自己的边。
   void SetCorrectionEngine(bool on);
 
+  // 整句码是否可被当前音节表完整覆盖（2026-12-11）。**诊断/A-B 用**：
+  // 生产纠错门控已改自信度门（pfull < τ，见 llm_filter.cc），本函数保留给
+  // `RIME_LLM_CORR_GATE=cover/both` 与 `RIME_LLM_CORR_DBG=1` 日志。
+  // beam 未就绪时返回 true。
+  bool Coverable(const std::string &code) const;
+
   // ── 按键内预算纠错（2026-12-11 用户令）──
   // 用户澄清的「闲时」= **每键自己的时间余量**：每键计算量有多有少，少的时候
   // 拿剩余预算跑一点纠错推理，超过每键总预算（默认 100ms）就截断。
@@ -199,6 +205,21 @@ class Beam {
                      const std::vector<LatEdge> &lattice,
                      const std::string &base_text, double base_total,
                      double budget_ms, CorrOut *out);
+
+  // ── 空闲宽束宽（2026-12-12 Phase 2 原型，RIME_LLM_BEAM_IDLEW，默认关）──
+  // 候选显示后（前台 beam + 纠错 + CE + 排序都完成）调用：后台 worker 以
+  // width（> 当前 sent_beam）继续推进本键码，写独立宽缓存 cache_wide；
+  // 每完成一个位置更新 filled（按位置落检查点），可随时被下一键截断。
+  // 下一键 Collect 入口必须先调 CancelIdleWide()（cancel + join，最多等一个
+  // decode 步）；宽缓存覆盖住安全冻结窗口（common − back）时，下一键用它
+  // 起跑（W 宽冻结前缀），否则回落按键缓存。只支持 unified 上文路径
+  // （ctx_ids/root_logits 非空）。
+  void StartIdleWide(const std::string &code, const std::string &ctx,
+                     const std::vector<uint32_t> &ctx_ids,
+                     const std::vector<float> &root_logits,
+                     const std::vector<LatEdge> &lattice, int width,
+                     double budget_ms);
+  void CancelIdleWide();
 
   // 用户词频先验（2026-12-09 用户令）：整句模式 token 边加
   // β·log1p(eff(word, code_slice))——让 beam 组句贴合用户习惯，不新增
@@ -283,6 +304,9 @@ class Beam {
                  const std::vector<LatEdge> *lattice, Result *out,
                  const std::vector<ExtraRow> *extra = nullptr,
                  ExtraOut *extra_out = nullptr);
+
+  // 空闲宽 worker 主体（线程内：持 ctx_mu、只写 cache_wide）。
+  void WideWorkerMain();
 };
 
 // 词典读音推导源快照（vocab 直取版，2026-12-07 GUI 词表校验/生成用；
