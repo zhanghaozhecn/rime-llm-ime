@@ -1064,6 +1064,7 @@ bool Beam::CorrectionRun(const std::string &code, const std::string &ctx,
   const char *mv = getenv("RIME_LLM_CORR_MARGIN");
   const double margin = (mv && *mv) ? atof(mv) : 2.0;
   out->text = r.sentences[0].text;
+  out->words = r.sentences[0].words;   // 修正句自己的词边界（供 preedit 顶点）
   out->gain = gain;
   out->edits = r.top_edits;
   const bool hit = !out->text.empty() && out->text != base_text &&

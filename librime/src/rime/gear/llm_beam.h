@@ -184,6 +184,10 @@ class Beam {
   struct CorrOut {
     bool ok = false;
     std::string text;      // 修正句（未命中时也有值，供日志）
+    // 修正句自己的词边界（2026-12-11 修）：filter 注入候选 1 时用它算
+    // preedit/Tab 顶点。旧实现拿 baseline 首选句的 top.words 套修正文本，
+    // 输入有错切（tian→ti na）时 preedit 会显示错误路径的音节切分。
+    std::vector<Word> words;
     double gain = 0.0;     // 相对 baseline 首选句的总分增益（nats）
     int edits = 0;         // 首选假设累计编辑数
     int tail = 0;          // 实际重搜的尾部位置数

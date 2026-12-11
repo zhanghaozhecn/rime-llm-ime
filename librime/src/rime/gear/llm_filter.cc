@@ -4351,13 +4351,19 @@ static void ngram_syll_vertices(
           t = best;
         }
         if (bad) continue;
-        for (size_t p : path)
+        // path 是从末位往前回溯收集的（降序），必须反向写入，否则
+        // verts->back() < p 的单调守卫会把前面较小的音节边界全丢掉
+        // （今天 2 字只留 7 → preedit 整段 jintian；2026-12-11 真机报障）。
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+          const size_t p = *it;
           if (p > 0 && p < span && verts->back() < prev + p)
             verts->push_back(prev + p);
+        }
         done = true;
       }
     }
     // ② syllabary + 字数约束 DP
+    bool exact_ok = false;
     if (!done && syl.ok()) {
       std::vector<size_t> lens;
       if (n_ch > 0 &&
@@ -4368,6 +4374,71 @@ static void ngram_syll_vertices(
           if (p > prev && p < e && verts->back() < p)
             verts->push_back(p);
         }
+        exact_ok = true;
+      }
+    }
+    // ③ 无字数约束（2026-12-11 修）：纠错候选的文本与输入音节数不一致
+    //    （tianqi 打成 tinaqi，修正句「天气」2 字覆盖 3 个输入音节），
+    //    ①/② 的字数约束必然失败 → 整段粘成 tinaqi、今天也可能只剩词边界。
+    //    preedit 描述的是**键击**，这里按输入本身能切出的音节再补一次。
+    if (!done && !exact_ok && syl.ok()) {
+      std::vector<size_t> lens;
+      if (ngram_syll_dp(code.substr(prev, e - prev), syl, 0, &lens)) {
+        size_t p = prev;
+        for (size_t l : lens) {
+          p += l;
+          if (p > prev && p < e && verts->back() < p)
+            verts->push_back(p);
+        }
+        exact_ok = true;   // 无约束 DP 已成功：不要再走 ③b 的格路径
+      }
+    }
+    // ③b 音节格兜底：syl 缺失时按格边任意路径切（不约束边数）。
+    // 先只用全拼边（type 0），避免简拼/纠错长边把「jintiande」切成
+    // jintian|de（最短边数优先会挑到跨音节长边）；无全拼路径再放开。
+    if (!done && !exact_ok && lat && !lat->empty()) {
+      const size_t span = e - prev;
+      for (int tier = 0; tier < 2 && !done; tier++) {
+        std::vector<std::vector<size_t>> nx(span + 1);
+        for (const auto &le : *lat) {
+          if (le.start < (int)prev || le.end > (int)e || le.end <= le.start)
+            continue;
+          if (tier == 0 && le.type != 0) continue;
+          nx[(size_t)le.start - prev].push_back((size_t)le.end - prev);
+        }
+        const int kInf = 1 << 20;
+        std::vector<int> dist(span + 1, kInf);
+        dist[0] = 0;
+        for (size_t p = 0; p <= span; p++) {
+          if (dist[p] >= kInf) continue;
+          for (size_t t : nx[p])
+            if (dist[t] > dist[p] + 1) dist[t] = dist[p] + 1;
+        }
+        if (dist[span] >= kInf) continue;
+        std::vector<size_t> path;
+        size_t t = span;
+        bool ok_path = true;
+        while (t > 0) {
+          size_t best = span + 1;
+          for (size_t p = 0; p < t; p++) {
+            if (dist[p] + 1 != dist[t]) continue;
+            bool edge = false;
+            for (size_t tt : nx[p])
+              if (tt == t) { edge = true; break; }
+            if (edge) { best = p; break; }
+          }
+          if (best > span) { ok_path = false; break; }
+          path.push_back(best);
+          t = best;
+        }
+        if (!ok_path) continue;
+        // 同 ①：path 降序，反向写入
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+          const size_t p = *it;
+          if (p > 0 && p < span && verts->back() < prev + p)
+            verts->push_back(prev + p);
+        }
+        done = true;
       }
     }
     if (verts->back() != e)
@@ -6874,10 +6945,18 @@ void LlmRerankTranslation::Collect() {
           std::vector<size_t> vts;
           ngram_syll_vertices(input_, ws, &lat_edges, &vts);
           std::string pre = ngram_preedit(engine_, input_, vts);
+          std::string wdbg;
+          for (const auto &x : ws) {
+            if (!wdbg.empty()) wdbg.push_back(',');
+            wdbg += x.word;
+            wdbg.push_back('@');
+            wdbg += std::to_string(x.code_end);
+          }
           // 2026-12-09 诊断：terra 真机「词间空格但词内不切」——区分
           // 顶点算错（切分未命中）与 preedit 为空回落。debug_fusion 门内。
-          log_msg("beam_syll: code=%s words=%zu verts=%zu pre='%s'",
-                  input_.c_str(), ws.size(), vts.size(), pre.c_str());
+          log_msg("beam_syll: code=%s words=%zu [%s] verts=%zu pre='%s'",
+                  input_.c_str(), ws.size(), wdbg.c_str(), vts.size(),
+                  pre.c_str());
           return New<NgramGroupPhrase>(seg_start_, seg_start_ + end_off, text,
                                        pre, std::move(vts));
         }
@@ -6931,6 +7010,7 @@ void LlmRerankTranslation::Collect() {
       // 门：整句模式、非形码、有 ctx 来源（unified 根行或 legacy 上文）、
       //    短码满覆盖词场景（has_full_word 且 <6 码）不动（词级选择归用户）。
       std::string corr_text;
+      std::vector<rime_llm_beam::Word> corr_words;   // 修正句自己的词边界
       if (g_sentence_mode && !g_xingma &&
           (!has_full_word || input_.size() >= 6)) {
         static const bool corr_on = [] {
@@ -6956,7 +7036,7 @@ void LlmRerankTranslation::Collect() {
                   "fix='%s' gain=%.2f edits=%d ms=%.1f",
                   input_.c_str(), used, left, co.tail, (int)hit,
                   co.text.c_str(), co.gain, co.edits, co.ms);
-          if (hit) corr_text = co.text;
+          if (hit) { corr_text = co.text; corr_words = co.words; }
         }
       }
       if (has_full_word) {
@@ -6976,7 +7056,8 @@ void LlmRerankTranslation::Collect() {
             break;
           }
         if (!dup) {
-          auto c1 = add_cand(full_off, t1u, top.words);
+          auto c1 = add_cand(full_off, t1u,
+                             corr_words.empty() ? top.words : corr_words);
           if (c1) allc.push_back(c1);
           if (!corr_text.empty()) gen_disp_text = corr_text;
         }
@@ -6987,12 +7068,13 @@ void LlmRerankTranslation::Collect() {
         // 候选 1：LLM 句（满覆盖）；按键内预算纠错命中时用修正句替换。
         {
           const std::string &t1 = corr_text.empty() ? top.text : corr_text;
-          auto c1 = add_cand(full_off, t1, top.words);
+          const auto &w1 = corr_words.empty() ? top.words : corr_words;
+          auto c1 = add_cand(full_off, t1, w1);
           if (c1) {
             beam_cands.push_back(c1);
             beam_texts.insert(t1);
             beam_texts.insert(top.text);
-            add_path(t1, top.words);
+            add_path(t1, w1);
             if (!corr_text.empty()) {
               gen_disp_text = corr_text;
               log_msg("corr: applied code=%s top='%s' fix='%s'",
