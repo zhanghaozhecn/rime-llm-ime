@@ -6064,6 +6064,51 @@ static int g_oov_max_cov = []() {
   int v = atoi(e);
   return v < 0 ? 12 : v;
 }();
+// OOV 摆放臂（2026-12-11 用户令的消融）：
+//   tree（默认）= 注入词进层内排序 / LTR 树，与同层候选同台竞争；
+//   class_tail  = 注入词**不进排序**，落在「同类（同 span 层）末尾」——
+//                 非 OOV 候选保持原有排序，OOV 插到 span >= 自身的最后一个
+//                 非 OOV 之后（无同层则落菜单尾）。
+// 「同类」按 span（覆盖输入字符数）分层，与显示序的层定义一致。
+// A/B：RIME_LLM_OOV_ORDER=class_tail｜tree。
+static const std::string g_oov_order = []() {
+  const char *e = getenv("RIME_LLM_OOV_ORDER");
+  return std::string(e && *e ? e : "tree");
+}();
+
+static bool oov_cand_is(const an<Candidate> &c) {
+  return c && c->type() == "llm_oov";
+}
+
+// OOV「同类末尾」摆放（RIME_LLM_OOV_ORDER=class_tail）：
+// 非 OOV 候选保持 di 的既有排序；每个 OOV 插到「span >= 自身」的最后一个
+// 非 OOV 之后（= 同 span 层末尾，层内不再是树/CE 名次），无同层则落尾。
+// 多个 OOV 按注入序保持相对顺序。
+static void oov_place_class_tail(std::vector<size_t> &di,
+                                 const std::vector<an<Candidate>> &seq,
+                                 const std::vector<long long> &span) {
+  std::vector<size_t> non, oov;
+  non.reserve(di.size());
+  oov.reserve(di.size());
+  for (size_t i : di) {
+    if (oov_cand_is(seq[i]))
+      oov.push_back(i);
+    else
+      non.push_back(i);
+  }
+  if (oov.empty()) return;
+  for (size_t k : oov) {
+    size_t at = non.size();
+    for (size_t j = non.size(); j-- > 0;) {
+      if (span[non[j]] >= span[k]) {
+        at = j + 1;
+        break;
+      }
+    }
+    non.insert(non.begin() + (long)at, k);
+  }
+  di.swap(non);
+}
 
 // CE step1 合批交接（2026-12-05）：定义见 score_batch 上方（须先于其
 // 引用）；AsyncTask 以 shared_ptr 携带。
@@ -9442,6 +9487,8 @@ void LlmRerankTranslation::Collect() {
           return tier1[a] < tier1[b];
         return false;
       });
+      // OOV 摆放臂（2026-12-11 消融）：class_tail = 同类（同 span 层）末尾
+      if (g_oov_order == "class_tail") oov_place_class_tail(di, seq, span);
       for (size_t i : di)
         out.push_back(seq[i]);
     } else if (g_sentence_mode && g_sent_engine_order && g_sent_wordrank &&
@@ -10090,6 +10137,9 @@ void LlmRerankTranslation::Collect() {
           if (rankv[a] != rankv[b]) return rankv[a] < rankv[b];
           return false;
         });
+        // OOV 摆放臂（2026-12-11 消融）：class_tail = 同类（同 span 层）末尾
+        // ——非 OOV 保持树/层内的相对序，注入词只摆位、不参与名次竞争。
+        if (g_oov_order == "class_tail") oov_place_class_tail(di, seq, span);
         for (size_t i : di) out.push_back(seq[i]);
         const char *cp = getenv("RIME_LLM_CE_PROBE");
         if (cp && cp[0] == '1') {   // 层内 CE 证据（2026-12-10 实验诊断）

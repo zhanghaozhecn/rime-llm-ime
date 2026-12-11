@@ -1237,10 +1237,12 @@ void Beam::CancelIdleWide() {
     s.wide_running = false;
   }
   // 截断等待（下一键感知到的额外延迟）：≤ 一个 decode 步。诊断用。
+  // 2026-12-11：改记录**全部** join（不设 0.5ms 下限）——达标判据 ≤5ms 需要
+  // 完整分布；beam_log 在 RIME_LLM_BEAM_DBG 关时零输出零开销。
   const double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
-  if (ms > 0.5) beam_log("idlew: join %.2fms", ms);
+  beam_log("idlew: join %.2fms", ms);
 }
 
 // worker 主体：引擎线程不等待；只持 ctx_mu 做推理（try_lock + cancel 轮询，
@@ -2236,6 +2238,10 @@ bool Beam::RunLocked(const std::string &code,
     const float floor = best - 14.5f;
     for (const auto &e : edges[0]) {
       if (!can[(size_t)e.end] || e.end < start_pos) continue;
+      // 空闲宽 worker：根扩展（冷起跑最贵的一段）内取消
+      if (s.write_wide && s.cancel &&
+          s.cancel->load(std::memory_order_relaxed))
+        return false;
       float lp = rl[(size_t)e.tid] - kLogZ;
       if (lp + e.chan < floor) continue;
       float delta = 20.0f;
@@ -2306,6 +2312,10 @@ bool Beam::RunLocked(const std::string &code,
     active.reserve(buckets[(size_t)pos].size());
     contrib.reserve(buckets[(size_t)pos].size());
     for (auto &h : buckets[(size_t)pos]) {
+      // 空闲宽 worker：合并循环内取消（每个入边一份拷贝，长码可能数 ms）
+      if (s.write_wide && s.cancel &&
+          s.cancel->load(std::memory_order_relaxed))
+        return false;
       auto it = merge.find(h.text);
       if (it == merge.end()) {
         merge.emplace(h.text, (int)active.size());
@@ -2344,6 +2354,11 @@ bool Beam::RunLocked(const std::string &code,
     // 缓存，跳过（省 CPU，也避免旧 seq 引用被 PruneBgSeqs 保活）；空闲宽
     // worker（write_wide）要写宽缓存，照常收集。
     for (size_t i = 0; (!s.bg || s.write_wide) && i < active.size(); i++) {
+      // 空闲宽 worker：缓存入边循环内取消（每入边拷贝 tseq/pend/pdelta…
+      // 可能数 ms，不能等位置边界）
+      if (s.write_wide && s.cancel &&
+          s.cancel->load(std::memory_order_relaxed))
+        return false;
       for (const auto &p : contrib[i]) {
         if (p.src_pos < 0 || p.src_pos >= n) continue;
         CacheHyp ch;
@@ -3061,7 +3076,13 @@ bool Beam::RunLocked(const std::string &code,
     }
 
     // 扩展
+    // 空闲宽 worker：取消检查嵌进扩展循环（2026-12-11）——截断等待从
+    // 「一个 decode 步 + 整段扩展」压到一个假设/一条边的开销（目标 ≤5ms）。
+    // cur_done 仍是**上一个**完整位置：RAII flush 只落已完成位置的检查点。
     for (int i = 0; i < m; i++) {
+      if (s.write_wide && s.cancel &&
+          s.cancel->load(std::memory_order_relaxed))
+        return false;
       const float *lg = logits_of(i);
       if (!lg) continue;
       // 行归一化（免费行扩容）：该假设本步 decode 行的动态 lse
@@ -3089,6 +3110,9 @@ bool Beam::RunLocked(const std::string &code,
       const float floor = best_delta - 12.5f;
       for (const auto &e : es) {
         if (!can[(size_t)e.end]) continue;
+        if (s.write_wide && s.cancel &&
+            s.cancel->load(std::memory_order_relaxed))
+          return false;   // 边内截断：本位置未完成，flush 只到 cur_done
         const float step_lp = lg[e.tid] - kLogZ;
         if (step_lp + e.chan < floor) continue;
         float delta = 20.0f;

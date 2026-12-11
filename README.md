@@ -18,6 +18,21 @@
 >   15,817,648 B sha1 `2286b606`。插件版无对应代码路径。
 >   细节 `memory/corr-gate-widen-20261211.md`。
 >
+> **2026-12-11 晚实验（未发版，工作树）——OOV 摆放消融 + 空闲宽复测**——
+> - **OOV 三臂**（`RIME_LLM_OOV=0` / `RIME_LLM_OOV_ORDER=class_tail` /
+>   默认 tree）：100 句对照逐句零差异（top1 85/85/85、87.0 动作/百句）；
+>   69 失败句 step_sim 动作 130/131/**129**、rank_sum 74/85/**73**；对齐步
+>   注入词名次 tail 中位 14 → tree 中位 6（8 好 1 差）。**默认保持 tree**；
+>   `class_tail` 仅作 A/B。注意「同类末尾」不是菜单尾——OOV 长 span 常落
+>   1–2 位，但整体仍不如树。
+> - **空闲宽 cancel 嵌进扩展/合并/入边循环**：30ms 截断 join p50 **0**、
+>   p95 12.9ms（剩余为一次不可中断 `llama_decode`；旧版 p50 6.2/p95 15.1）；
+>   113ms 真实间隔下 worker 99.6% 跑完，top1 **8/65 = 直接 beam8**，
+>   flat b6 仅 1/65。≤5ms p95 受 decode 粒度限制未达。
+> - **口径更正**：12-11-5 记录的「4→14/65、p95 15ms」今日同沙箱不可复现
+>   （release dll 与当前构建 flat b6 均 1/65、OOV=0 也 1/65）；以本块同 dll
+>   三臂 1/8/8 为准。细节 `memory/oov-ablation-idlew-20261211.md`。
+>
 > **上一版 2026-12-11 v2026.12.11-4（稀疏 head 缓存修复）**——
 > - **整句 beam 准确率系统性下跌**：12-11-2 的稀疏 head 只把格边 token 的
 >   logits 写进稠密行、其余 `-inf`；跨键增量缓存 `CacheState.logits` 直接
