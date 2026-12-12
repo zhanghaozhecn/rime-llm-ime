@@ -556,7 +556,8 @@ static std::wstring ce_sum_expr(const SentRow &r) {
 
 // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——12.03 句子 CE 退役
 // 后 T 行不再发送，区域改由 B 行驱动：候选1 = beam 首选句 + pfull 置信
-// （全自信标 ✓）；候选2 = 自信前缀@end。旧 T 行解析保留但不再驱动显示）
+// （全自信标 ✓）；前缀槽已退役（2026-12-13），引擎 B 行前缀字段恒空，
+// 候选2 行不再出现。旧 T 行解析保留但不再驱动显示）
 static void fill_sent(const Inv &inv) {
   ListView_DeleteAllItems(h_sent);
   if (inv.beam.empty() && inv.uf.empty() && inv.uf_on.empty()) {
@@ -1028,7 +1029,7 @@ static void make_ui() {
   // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——T 行不再发送；
   // 改三列 槽位/文本/置信，数据 = 协议 v9 B 行：候选1 = beam 首选句 +
   // pfull、候选2 = 自信前缀）。
-  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 候选2 = 自信前缀）", SS_LEFT,
+  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 6–10 字提交按数字键 6–0）", SS_LEFT,
          8, 552, 700, 16, IDC_SENTLBL, g_font_hint);
   h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
                                       LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,

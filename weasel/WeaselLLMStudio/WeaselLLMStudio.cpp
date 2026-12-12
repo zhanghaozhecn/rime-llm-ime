@@ -725,13 +725,49 @@ static bool insert_llm_filter(std::vector<std::string>* lines,
   return true;
 }
 
+// processors 块内幂等插入 "    - llm_pkeys"（selector 之前；无 processors
+// 块返回 false）。67890 长度键处理器（2026-12-13 用户定案）。
+static bool insert_llm_pkeys(std::vector<std::string>* lines) {
+  for (auto& ln : *lines) {
+    std::string t = trim(ln);
+    if (t == "llm_pkeys" || t.rfind("- llm_pkeys", 0) == 0) return true;
+  }
+  int proc_start = -1, proc_end = -1, selector = -1;
+  for (int i = 0; i < (int)lines->size(); i++) {
+    const std::string& ln = (*lines)[i];
+    if (proc_start < 0) {
+      size_t first = ln.find_first_not_of(" \t");
+      if (first != std::string::npos && first > 0 &&
+          ln.compare(first, 11, "processors:") == 0)
+        proc_start = i;
+      continue;
+    }
+    if (!ln.empty() && !isspace((unsigned char)ln[0])) { proc_end = i - 1; break; }
+    if (ln.empty()) continue;
+    std::string t = trim(ln);
+    if (t.rfind("- ", 0) == 0) {
+      std::string item = trim(t.substr(2));
+      if (item == "selector" || item.rfind("selector@", 0) == 0) {
+        selector = i;
+        break;
+      }
+    }
+    proc_end = i;
+  }
+  if (proc_start < 0 || proc_end < proc_start) return false;
+  int at = selector >= 0 ? selector : proc_end + 1;
+  lines->insert(lines->begin() + at, "    - llm_pkeys  # 67890 长度键（2026-12-13）");
+  return true;
+}
+
 // 方案是否需要"重建接入"（缺节 / 缺本版组件行 / 残留插件版组件行）
 static bool schema_needs_rebuild(const std::vector<std::string>& lines, wchar_t* why) {
   bool has_sec = llm_section_start(lines) >= 0;
-  bool has_filter = false, has_plugin = false;
+  bool has_filter = false, has_plugin = false, has_pkeys = false;
   for (auto& ln : lines) {
     std::string t = trim(ln);
     if (t == "llm_filter" || t == "- llm_filter") has_filter = true;
+    if (t == "llm_pkeys" || t.rfind("- llm_pkeys", 0) == 0) has_pkeys = true;
     if (t.find("lua_processor@*llm_processor") != std::string::npos ||
         t.find("lua_filter@*llm_filter") != std::string::npos)
       has_plugin = true;
@@ -739,6 +775,7 @@ static bool schema_needs_rebuild(const std::vector<std::string>& lines, wchar_t*
   std::vector<std::wstring> parts;
   if (!has_sec) parts.push_back(L"无配置节");
   if (!has_filter) parts.push_back(L"缺 llm_filter 组件行");
+  if (!has_pkeys) parts.push_back(L"缺 llm_pkeys 组件行");
   if (has_plugin) parts.push_back(L"残留插件版组件行");
   std::wstring w;
   for (size_t i = 0; i < parts.size(); i++) {
@@ -1217,6 +1254,9 @@ static void save_schema_params() {
       log_error(L"[保存] 未找到 engine/filters 块：%s", path.c_str());
       return;
     }
+    if (!insert_llm_pkeys(&lines))
+      log_error(L"[保存] 未找到 engine/processors 块，67890 长度键未接入：%s",
+                path.c_str());
     if (!lines.empty() && !lines.back().empty()) lines.push_back("");
     std::vector<std::string> sec = build_llm_section();
     lines.insert(lines.end(), sec.begin(), sec.end());
@@ -3062,7 +3102,8 @@ static std::wstring ce_sum_expr(const SentRow &r) {
 
 // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——12.03 句子 CE 退役
 // 后 T 行不再发送，区域改由 B 行驱动：候选1 = beam 首选句 + pfull 置信
-// （全自信标 ✓）；候选2 = 自信前缀@end。旧 T 行解析保留但不再驱动显示）
+// （全自信标 ✓）；前缀槽已退役（2026-12-13），引擎 B 行前缀字段恒空，
+// 候选2 行不再出现。旧 T 行解析保留但不再驱动显示）
 static void fill_sent(const Inv &inv) {
   ListView_DeleteAllItems(h_sent);
   if (inv.beam.empty() && inv.uf.empty() && inv.uf_on.empty()) {
@@ -3534,7 +3575,7 @@ static void dbg_make_ui() {
   // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——T 行不再发送；
   // 改三列 槽位/文本/置信，数据 = 协议 v9 B 行：候选1 = beam 首选句 +
   // pfull、候选2 = 自信前缀）。
-  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 候选2 = 自信前缀）", SS_LEFT,
+  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 6–10 字提交按数字键 6–0）", SS_LEFT,
          652, 552, 888, 16, IDC_SENTLBL, d_font_hint);
   h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
                                       LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,

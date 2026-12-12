@@ -6211,6 +6211,38 @@ bool g_llm_pending_confirm_query() {
   return g_pending_confirm.valid;
 }
 
+// ===== 67890 长度键快照（2026-12-13，llm_pkeys 处理器经导出函数读取）=====
+// 首选句文本 + 每字码偏移（ngram_syll_vertices 复用 Tab 顶点机制，逐字
+// 边界）。代次防护：Apply 入口 ++gen 使快照失效，只有整句模式 Collect 的
+// beam 落地才刷新——字词模式/模式外组合的代次不刷新 → 处理器自动失活，
+// 数字键走原生选候选语义。
+static std::mutex g_pkeys_mu;
+static long long g_pkeys_gen = 0;        // 当前 Collect 代次
+static long long g_pkeys_snap_gen = -1;  // 快照对应的代次（-1 = 无）
+static std::string g_pkeys_input;        // 快照码（= 活动段切片）
+static std::string g_pkeys_top;          // 首选句文本
+static std::vector<int> g_pkeys_off;     // 每字码偏移（[0]=0，nchars+1 项）
+// 开关：RIME_LLM_PKEYS=0 关（回退 A/B）；缺省开（真机手感确认入口）。
+static const bool g_pkeys_on = [] {
+  const char *e = getenv("RIME_LLM_PKEYS");
+  return !(e && e[0] == '0');
+}();
+static const bool g_pkeys_dbg = [] {
+  const char *e = getenv("RIME_LLM_PKEYS_DBG");
+  return e && e[0] == '1';
+}();
+
+// 67890 快照查询（llm_pkeys 处理器调用，同 dll 内自由函数）。返回 false =
+// 数字键不劫持（代次失效/无整句快照/开关关）。
+bool llm_pkeys_query(std::string *top, std::vector<int> *off) {
+  std::lock_guard<std::mutex> lk(g_pkeys_mu);
+  if (!g_pkeys_on || g_pkeys_snap_gen != g_pkeys_gen) return false;
+  if (g_pkeys_top.empty() || g_pkeys_off.size() < 2) return false;
+  if (top) *top = g_pkeys_top;
+  if (off) *off = g_pkeys_off;
+  return true;
+}
+
 // 无头探针上文注入（2026-12-01，仅 RimeSetPrecedingText 调用）：直接写
 // LLM filter 的上文兜底缓冲，使 CE/前缀门在无 TSF 的探针里可复现。
 // 生产链路不经过这里（TSF/COM 提供 ctx）。
@@ -6683,6 +6715,8 @@ an<Candidate> LlmRerankTranslation::Peek() {
 }
 
 void LlmRerankTranslation::Collect() {
+  if (g_pkeys_dbg)
+    fprintf(stderr, "pkeys: collect code='%s'\n", input_.c_str());
   // 空闲宽束宽（2026-12-12 Phase 2 原型，默认关）：本键进入前台计算前先
   // 截断上一键的后台宽 beam worker（cancel + join，最多等一个 decode 步）。
   if (idle_wide_width() > 0)
@@ -6797,7 +6831,7 @@ void LlmRerankTranslation::Collect() {
   // 句子 CE、前缀自动确认、动态前缀、原生 sentence 全部退役（下方旧 ngram
   // 块因 g_ngram_group 恒 false 不再执行）。
   std::vector<an<Candidate>> beam_cands;
-  // 多前缀候选（llm_prefix，2026-12-12）：与 OOV 同性质——不置顶、不写入
+  // 附加候选（2026-12-13 多前缀 extras 已退役，恒空；保留容器兼容下游）
   // beam_texts，进 seq 由树统一排序。beam_cands 仍是“置顶槽”专用。
   std::vector<an<Candidate>> extra_cands;
   std::set<std::string> beam_texts;   // 置顶候选文本（不参与 CE/tail）
@@ -6962,7 +6996,20 @@ void LlmRerankTranslation::Collect() {
         // }
         // 合批 Run（持锁、no-lock 重载；extra 空 = 纯 beam，行为同旧）。
         // 非 unified ctx 或 ensure 失败走块外 legacy 重载（自行加锁）。
+        if (g_pkeys_dbg)
+          fprintf(stderr, "pkeys: beam enter ids=%zu lat=%zu\n",
+                  beam_ids.size(), lat_edges.size());
         if (!beam_ids.empty()) {
+          struct BeamDoneDbg {
+            const bool *ok;
+            const std::vector<rime_llm_beam::Sentence> *sents;
+            bool dbg;
+            ~BeamDoneDbg() {
+              if (dbg)
+                fprintf(stderr, "pkeys: beam done ok=%d sents=%zu\n",
+                        (int)*ok, sents->size());
+            }
+          } bddbg{&beam_ok, &beam_res.sentences, g_pkeys_dbg};
           rime_llm_beam::ExtraOut ex;
           std::vector<rime_llm_beam::ExtraRow> xrows;
           xrows.reserve(ce_rows_tok.size());
@@ -7237,29 +7284,15 @@ void LlmRerankTranslation::Collect() {
             }
           }
         }
-        // 候选 2/3：**槽位可配置**（2026-12-10 用户令：竖排候选框下不再
-        // 限制句子长度，目标 = 最少步数 + 翻页）。离线标定（c2_eval.py，
-        // 一次 c2probe 采集复用）显示 3sp（top + 第二句 + 前缀）严格占优：
-        // 失败集 steps 198→127、actions 203→132（tau=0）；与 3ps 步数相同
-        // 但 3ps 选中第二句时名次 +1（3ps rank_sum 153 vs 3sp 126）。
-        // RIME_LLM_SENT_SLOTS: 1 / 2p / 2s / 3sp(默认) / 3ps。
+        // 候选 2：**槽位可配置**。2026-12-13 用户定案：**放弃自信前缀槽**
+        // ——边界口径 100 句扫描 nos/t50/t70/t90 四臂逐位全同（各 215 步/
+        // 259 动作），槽3 在防冗余条件下 215 步仅出场 1 次；6–10 字提交由
+        // 67890 长度键接管（llm_pkeys 处理器）→ 槽3/τ 规则退役，默认档 =
+        // 2sn（首句 + 第二句；第二句缺失不回退前缀）。RIME_LLM_SENT_SLOTS
+        // 保留 1/2s/3ss/3sc 实验档；旧前缀档（2p/3ps/3sp）语义并入 2s/2sn。
         static const std::string slot_mode = [] {
           const char *e = getenv("RIME_LLM_SENT_SLOTS");
-          return std::string(e && e[0] ? e : "3sp");
-        }();
-        // 多前缀候选（2026-12-12 用户定案：**默认关**；留出集无收益证据）。
-        // top1/2/3 路径上的词边界前缀作为 llm_prefix 候选进池，由树统一排序。
-        // 打开：RIME_LLM_PREFIX_MULTI=1。
-        static const bool prefix_multi = [] {
-          const char *e = getenv("RIME_LLM_PREFIX_MULTI");
-          return e && e[0] == '1';
-        }();
-        // 混合臂（3sp 规则槽 + 多前缀）：**默认关**。打开多前缀时默认是
-        // 「纯多前缀」——自信前缀也进池由树排（与训练采集配置一致）；
-        // 要规则槽另加 RIME_LLM_PREFIX_HYBRID=1。
-        static const bool prefix_hybrid = [] {
-          const char *e = getenv("RIME_LLM_PREFIX_HYBRID");
-          return e && e[0] == '1';
+          return std::string(e && e[0] ? e : "2sn");
         }();
         static const double c2_tau = [] {
           const char *e = getenv("RIME_LLM_SENT_C2_TAU");
@@ -7286,17 +7319,6 @@ void LlmRerankTranslation::Collect() {
               !s2.text.empty() && s2.text != top.text)
             sec_ok = true;
         }
-        const bool pfx_ok = (!prefix_multi || prefix_hybrid) &&
-                            !beam_res.full_confident &&
-                            !beam_res.prefix.empty() &&
-                            beam_res.prefix_end > 0 &&
-                            (size_t)beam_res.prefix_end < full_off;
-        std::vector<rime_llm_beam::Word> pfx_words;
-        if (pfx_ok)
-          for (const auto &w : top.words) {
-            if (w.code_end > beam_res.prefix_end) break;
-            pfx_words.push_back(w);
-          }
         auto push_second = [&] {
           if (!sec_ok) return;
           SlotCand sc;
@@ -7305,21 +7327,12 @@ void LlmRerankTranslation::Collect() {
           sc.words = beam_res.sentences[1].words;
           slot_cands.push_back(std::move(sc));
         };
-        auto push_prefix = [&] {
-          if (!pfx_ok) return;
-          SlotCand sc;
-          sc.text = beam_res.prefix;
-          sc.off = (size_t)beam_res.prefix_end;
-          sc.words = pfx_words;
-          slot_cands.push_back(std::move(sc));
-        };
-        // 2026-12-10 用户令：第三槽研究——句子前缀 vs 第三句（条件判断）。
-        // 3ss = top + 第二句 + 第三句；3sc = 第二句 + (p3≥τ ? 第三句 : 前缀)。
+        // 2026-12-10 用户令：第三槽研究——第三句（条件判断，前缀档已退役）。
+        // 3ss = top + 第二句 + 第三句；3sc = 第二句 + (p3≥τ ? 第三句 : 无)。
         const bool s3_ok = beam_res.sentences.size() > 2 &&
                            beam_res.sentence_p.size() > 2 &&
                            !beam_res.sentences[2].text.empty() &&
-                           beam_res.sentences[2].text != top.text &&
-                           beam_res.sentences[2].text != beam_res.prefix;
+                           beam_res.sentences[2].text != top.text;
         static const double s3_tau = [] {
           const char *e = getenv("RIME_LLM_SENT_S3_TAU");
           return e ? atof(e) : 0.0;   // 0 = 有第三句就放（3sc 的起点）
@@ -7332,18 +7345,8 @@ void LlmRerankTranslation::Collect() {
           sc.words = beam_res.sentences[2].words;
           slot_cands.push_back(std::move(sc));
         };
-        if (slot_mode == "2p") {
-          push_prefix();
-        } else if (slot_mode == "2s") {
-          push_second();
-          if (!sec_ok) push_prefix();
-        } else if (slot_mode == "2sn") {
-          // 纯关前缀对照：top + 第二句，第二句缺失也不回退前缀
-          // （2026-12-12 前缀 A/B；2s 在无第二句时会回退放前缀，不是纯 off）
-          push_second();
-        } else if (slot_mode == "3ps") {
-          push_prefix();
-          push_second();
+        if (slot_mode == "1") {
+          ;   // 只放首句
         } else if (slot_mode == "3ss") {
           push_second();
           push_third();
@@ -7354,11 +7357,9 @@ void LlmRerankTranslation::Collect() {
                                 : 0.0;
           if (s3_ok && p3 >= s3_tau)
             push_third();
-          else
-            push_prefix();
-        } else if (slot_mode != "1") {   // 3sp（默认）
+        } else {
+          // 2sn（默认）/ 2s / 2p / 3sp / 3ps：top + 第二句（前缀档退役）
           push_second();
-          push_prefix();
         }
         int n_slots = 0;
         for (auto &sc : slot_cands) {
@@ -7371,75 +7372,88 @@ void LlmRerankTranslation::Collect() {
           add_path(sc.text, sc.words);
           n_slots++;
         }
-        // 多前缀候选（RIME_LLM_PREFIX_MULTI=1）：把 top1/2/3 路径的词边界
-        // 前缀作为 llm_prefix 候选放进池，由 LTR 统一排序；不再置顶单前缀。
-        int n_pfx = 0;
-        static const bool pfx_dbg = [] {
-          const char *e = getenv("RIME_LLM_PFX_DBG");
-          return e && e[0] == '1';
-        }();
-        if (prefix_multi) {
-          std::set<std::string> pseen;
-          // 与引擎候选同文本的前缀不重复注入（否则菜单出现两份同名候选，
-          // 选择名次/动作数双重失真）；p_t / is_prefix_of_top /
-          // prefix_cover_ratio 已把「是 beam 句前缀」信息带给树。
-          std::set<std::string> have;
-          for (const auto &c : allc) have.insert(c->text());
-          auto add_pfx = [&](size_t off, const std::string &txt,
-                             const std::vector<rime_llm_beam::Word> &ws) {
-            if (txt.empty() || off == 0 || off >= full_off) return;
-            if (!pseen.insert(txt).second) return;
-            if (beam_texts.count(txt) || have.count(txt)) return;
-            auto c = add_cand(off, txt, ws, "llm_prefix");
-            if (!c) return;
-            extra_cands.push_back(c);
-            if (!ws.empty()) add_path(txt, ws);
-            n_pfx++;
-          };
-          if (!beam_res.full_confident && !beam_res.prefix.empty() &&
-              beam_res.prefix_end > 0) {
-            std::vector<rime_llm_beam::Word> ws;
-            for (const auto &w : top.words) {
-              if (w.code_end > beam_res.prefix_end) break;
-              ws.push_back(w);
-            }
-            add_pfx((size_t)beam_res.prefix_end, beam_res.prefix, ws);
-          }
-          for (size_t si = 0;
-               si < beam_res.sentences.size() && si < 3; si++) {
-            const auto &s = beam_res.sentences[si];
-            if (s.words.size() < 2) continue;
-            size_t lim = std::min<size_t>(s.words.size() - 1, 2);
-            for (size_t j = 0; j < lim; j++) {
-              if (n_pfx >= 6) break;
-              std::string txt;
-              for (size_t k = 0; k <= j; k++) txt += s.words[k].text;
-              std::vector<rime_llm_beam::Word> ws(
-                  s.words.begin(), s.words.begin() + j + 1);
-              add_pfx((size_t)s.words[j].code_end, txt, ws);
-            }
-            if (n_pfx >= 6) break;
-          }
-        }
-        if (pfx_dbg) {
-          size_t nw0 = top.words.size();
-          size_t nw1 = beam_res.sentences.size() > 1
-                           ? beam_res.sentences[1].words.size()
-                           : 0;
-          fprintf(stderr,
-                  "pfxdbg: code=%s sents=%zu fullc=%d pfx='%s' pe=%d "
-                  "nw0=%zu nw1=%zu n_pfx=%d extra=%zu\n",
-                  input_.c_str(), beam_res.sentences.size(),
-                  beam_res.full_confident ? 1 : 0, beam_res.prefix.c_str(),
-                  beam_res.prefix_end, nw0, nw1, n_pfx,
-                  extra_cands.size());
-        }
+        // 多前缀候选（llm_prefix extras）已退役（2026-12-13 用户定案）：
+        // 边界口径 100 句 3sp vs 纯多前缀 1 胜/1 负/88 平 Δ=0 —— 树排
+        // 前缀池与规则槽完全等价，且树模型此后仅对词排序。
         log_msg("beam: sents=%zu top='%s' full=%d ntok=%d pfx='%s' slots=%s "
-                "n=%d pfx=%d p2=%.3f cands=%zu %.1fms",
+                "n=%d pfx=0 p2=%.3f cands=%zu %.1fms",
                 beam_res.sentences.size(), top.text.c_str(),
                 beam_res.full_confident ? 1 : 0, beam_res.n_tokens,
-                beam_res.prefix.c_str(), slot_mode.c_str(), n_slots, n_pfx,
+                beam_res.prefix.c_str(), slot_mode.c_str(), n_slots,
                 c2_p2, beam_cands.size() + extra_cands.size(), beam_res.ms);
+        // 67890 快照刷新（2026-12-13）：本键整句 beam 落地 → 首选句 +
+        // 逐字码偏移（ngram_syll_vertices 同 Tab 顶点口径）。llm_pkeys
+        // 处理器数字键提交时读取；快照代次 = 本键 Apply 代次。
+        if (g_pkeys_on) {
+          std::lock_guard<std::mutex> lk(g_pkeys_mu);
+          g_pkeys_input = input_;
+          g_pkeys_top = top.text;
+          std::vector<rime_llm_ngram::Sentence::Word> ws;
+          ws.reserve(top.words.size());
+          for (const auto &w : top.words) {
+            rime_llm_ngram::Sentence::Word x;
+            x.word = w.text;
+            x.code_end = w.code_end;
+            ws.push_back(std::move(x));
+          }
+          // 每字码偏移（2026-12-13 二版）：词终点精确（beam pend），多字词
+          // 内部用 ngram_syll_dp 的**字数约束**切分——不用
+          // ngram_syll_vertices：其 lattice 路径枚举在长句上会爆出数千个
+          // 非单调边界（首测 off=3586，按 8 提交出乱码文本/码错配）。
+          g_pkeys_off.clear();
+          g_pkeys_off.push_back(0);
+          SyllLookup syl;
+          auto live = live_syllabary();
+          if (live) {
+            syl.set = live.get();
+          } else {
+            const std::map<std::string, std::string> *tbl = nullptr;
+            if (syll_chars_table(&tbl))
+              syl.map = tbl;
+          }
+          size_t prev = 0;
+          for (const auto &w : ws) {
+            const size_t e = (size_t)w.code_end;
+            if (e <= prev || e > input_.size())
+              continue;   // 跳过异常词（词终点必为可用边界）
+            const int n_ch = (int)utf8_len(w.word);
+            if (n_ch > 1 && syl.ok()) {
+              std::vector<size_t> lens;
+              if (ngram_syll_dp(input_.substr(prev, e - prev), syl, n_ch,
+                                &lens) &&
+                  (int)lens.size() == n_ch) {
+                size_t p2 = prev;
+                for (size_t l : lens) {
+                  p2 += l;
+                  if (p2 > prev && p2 < e)
+                    g_pkeys_off.push_back((int)p2);
+                }
+              }
+              // DP 失败（纠错型词）→ 只有词终点可用：数字切进该词时钳到
+              // 词起点，安全降级。
+            }
+            g_pkeys_off.push_back((int)e);
+            prev = e;
+          }
+          g_pkeys_snap_gen = g_pkeys_gen;
+          if (g_pkeys_dbg) {
+            std::string wd;
+            for (const auto &w : ws) {
+              wd += w.word;
+              wd += '@';
+              wd += std::to_string(w.code_end);
+              wd += ' ';
+            }
+            fprintf(stderr,
+                    "pkeys: snap gen=%lld top='%s' words=%zu [%s] off=%zu [",
+                    g_pkeys_snap_gen, g_pkeys_top.c_str(), ws.size(),
+                    wd.c_str(), g_pkeys_off.size());
+            for (size_t vi = 0; vi < g_pkeys_off.size() && vi < 40; vi++)
+              fprintf(stderr, "%s%d", vi ? "," : "", g_pkeys_off[vi]);
+            fprintf(stderr, "%s]\n",
+                    g_pkeys_off.size() > 40 ? ",..." : "");
+          }
+        }
         // 候选 2 标定探针（2026-12-10，RIME_LLM_CE_PROBE=1）：p1/p2、第二句
         // 文本、前缀与终点——step_sim 侧按 code 关联，统计各阈值下第二句
         // 是否就是 gold（精度）与步数收益。
@@ -9349,7 +9363,7 @@ void LlmRerankTranslation::Collect() {
                                : beam_res.sentences[0].text) +
                   "|" + live_num(beam_res.pfull) + "|" +
                   (beam_res.full_confident ? "1" : "0") + "|" +
-                  live_esc(beam_res.prefix) + "|" +
+                  live_esc(std::string()) + "|" +   // 前缀槽退役（2026-12-13）：字段留空保持协议位
                   std::to_string(beam_res.prefix_end));
       }
       // v8（2026-11-30）：句子 CE 表——查看器独立区域三列（组句 / 总 CE /
@@ -10357,7 +10371,7 @@ void LlmRerankTranslation::Collect() {
                              : beam_res.sentences[0].text) +
                 "|" + live_num(beam_res.pfull) + "|" +
                 (beam_res.full_confident ? "1" : "0") + "|" +
-                live_esc(beam_res.prefix) + "|" +
+                live_esc(std::string()) + "|" +   // 前缀槽退役（2026-12-13）：字段留空保持协议位
                 std::to_string(beam_res.prefix_end) + "|" +
                 (beam_res.uf_on ? "1" : "0") + "|" +
                 std::to_string((long long)beam_res.uf_tick) + "|" +
@@ -10460,6 +10474,27 @@ void LlmRerankTranslation::Collect() {
                 (int)i + 1, c->text().c_str(), toks.size(), cov, ce,
                 c->type().c_str());
       }
+    }
+  }
+  // 67890 菜单过滤（2026-12-13 用户定案，RIME_LLM_PKEYS=0 可关）：文本
+  // 恰为首选句前 6–10 字的**词层**候选从菜单剔除——数字键可达，省一个
+  // 候选位、后续名次前移、培养 6–0 习惯。首句自身（文本 == top）不动；
+  // 全码句子候选不受影响（长度 6–10 字的文本不可能同时覆盖全码）。
+  if (beam_ok && g_pkeys_on && !beam_res.sentences.empty()) {
+    const std::string t0 = beam_res.sentences[0].text;
+    if (!t0.empty()) {
+      candidates_.erase(
+          std::remove_if(candidates_.begin(), candidates_.end(),
+                         [&](const an<Candidate> &c) {
+                           if (!c || c->text() == t0) return false;
+                           const size_t n = c->text().size();
+                           if (n == 0 || n >= t0.size()) return false;
+                           if (t0.compare(0, n, c->text()) != 0)
+                             return false;
+                           const size_t ch = (size_t)utf8_len(c->text());
+                           return ch >= 6 && ch <= 10;
+                         }),
+          candidates_.end());
     }
   }
   if (beam_ok && !beam_res.uf_hits.empty()) w_uf_hit = true;
@@ -11358,6 +11393,12 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
                                  CandidateList *candidates) {
   if (!translation)
     return translation;
+  // 67890 快照代次失效（2026-12-13）：每次 Apply 使旧快照失效，只有本键
+  // 整句模式 Collect 的 beam 落地才重新有效（见下方 g_pkeys_snap_gen）。
+  {
+    std::lock_guard<std::mutex> lk(g_pkeys_mu);
+    ++g_pkeys_gen;
+  }
 
   // llm_rerank 子目录确保（2026-11-21 记录文件收进子目录）：进程内一次。
   // 与 enabled 无关——固定候选 lua（pin_candidates.tsv 仍在根目录）的
@@ -11412,6 +11453,9 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
   const std::string code =
       engine_->context()->input().substr(seg_start, seg_end - seg_start);
   g_last_input = code;
+  if (g_pkeys_dbg)
+    fprintf(stderr, "pkeys: apply gen=%lld code='%s' seg=%zu-%zu\n",
+            g_pkeys_gen, code.c_str(), seg_start, seg_end);
 
   // 参数在部署期快照（方案 llm_rerank 节）——改配置需重新部署，无热重载
   if (!g_enabled)

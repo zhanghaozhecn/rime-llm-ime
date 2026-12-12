@@ -18,6 +18,7 @@
 #include <rime/gear/history_translator.h>
 #include <rime/gear/key_binder.h>
 #include <rime/gear/llm_filter.h>
+#include <rime/gear/llm_pkeys.h>
 #include <rime/gear/matcher.h>
 #include <rime/gear/navigator.h>
 #include <rime/gear/punctuator.h>
@@ -50,6 +51,7 @@ static void rime_gears_initialize() {
   r.Register("fluid_editor", new Component<FluidEditor>);
   r.Register("fluency_editor", new Component<FluidEditor>);  // alias
   r.Register("key_binder", new Component<KeyBinder>);
+  r.Register("llm_pkeys", new Component<LlmPkeysProcessor>);
   r.Register("navigator", new Component<Navigator>);
   r.Register("punctuator", new Component<Punctuator>);
   r.Register("recognizer", new Component<Recognizer>);
