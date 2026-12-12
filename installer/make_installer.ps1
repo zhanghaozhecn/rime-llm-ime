@@ -1,5 +1,5 @@
 ﻿# make_installer.ps1 — 二进制载荷同步（源码版仓库内开发工具）
-# 仓库根 bin\ → installer\source\（13 个载荷文件；setup.iss 与安装包的载荷来源）。
+# 仓库根 bin\ → installer\source\（14 个载荷文件；setup.iss 与安装包的载荷来源）。
 # WinSparkle.dll = WeaselServer.exe 的静态导入依赖（从官方小狼毫安装目录拷入 bin\）；
 #   2026-08-27 依赖审计发现：缺它全新机 WeaselServer 起不来（升级机被官方文件掩盖）。
 # WeaselSetup.exe = 全新机 TSF 注册工具（scripts\build_setup.bat 产物拷入 bin\）。
@@ -7,6 +7,9 @@
 #   ..\rime-llm-rerank\bin\bench_threads.exe（源码 cpp\bench_threads.cpp 也只住那边），
 #   本仓库不放副本（2026-09-30 去重铁律）→ 打包时现拷进 bin\ 与 installer\source\
 #   （两处均已 gitignore，不入库）。WeaselLLMSetup.exe 按**同目录**找它。
+# beam_bench.exe = 源码版线程实测（2026-12-12 用户令：全拼整句 beam6 冷跑；
+#   scripts\build_beam_bench.bat 产物拷入 bin\）。GUI 优先找它，缺了回退
+#   bench_threads.exe（字词 CE 口径，旧安装兼容）。
 # 同步后手动 commit 推送；安装包另行 scripts\build_pkg.bat 编译。
 # 载荷变动后用 dumpbin /DEPENDENTS 逐个复核导入，防再出包外依赖。
 # （2026-08-27 用户定案：源码版安装唯一入口 = setup.exe 安装包；
@@ -34,7 +37,7 @@ Write-Host "+ bench_threads.exe ← 插件版 bin\（规范源）"
 foreach ($f in @("rime.dll", "WeaselServer.exe", "WeaselDeployer.exe",
                  "weaselx64.dll", "weasel32.dll", "opencc.dll", "vcomp140.dll",
                  "WeaselLLMSetup.exe", "WeaselSetup.exe", "WinSparkle.dll",
-                 "bench_threads.exe", "WeaselLLMDebug.exe",
+                 "bench_threads.exe", "beam_bench.exe", "WeaselLLMDebug.exe",
                  "WeaselLLMStudio.exe")) {
   $s = Join-Path $SourceBin $f
   if (Test-Path $s) { Copy-Item $s $dst -Force; Write-Host "+ $f" }

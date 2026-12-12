@@ -968,11 +968,13 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
   {
     // 自信阈值 = 前缀在 beam 活性假设中的概率质量占比（0..1）。
     // 2026-12-03 标定（wiki176，空上文）：τ=0.8 → 覆盖 135、精度 98.52%
-    // （现役前缀门 98.5% 口径）；τ=0.5 精度仅 95.71%。默认 0.8。
+    // （现役前缀门 98.5% 口径）；τ=0.5 精度仅 95.71%。
+    // 2026-12-12 用户定案：按**操作数**（steps/actions）标定，四臂实跑
+    // off 711 / τ0.99 700 / τ0.95 698 / τ0.90 692 actions → 默认 0.90
+    // （hit 67.9% 只作诊断）；树的训练/评测也用 τ=0.90。
     const char *e = getenv("RIME_LLM_SENT_CONF_TAU");
-    double v = e && *e ? atof(e) : 0.99;  // wiki176 模拟打字：τ=0.99 时
-    // 整句 81/82=98.78%、连续自信前缀 31/31=100%（见 memory §13）
-    s.conf_tau = (float)(v > 0.0 && v <= 1.0 ? v : 0.99);
+    double v = e && *e ? atof(e) : 0.90;
+    s.conf_tau = (float)(v > 0.0 && v <= 1.0 ? v : 0.90);
     // 兼容旧名 RIME_LLM_SENT_CONF_DELTA：仍覆盖为 nats 边距（仅调试）
     const char *e2 = getenv("RIME_LLM_SENT_CONF_DELTA");
     if (e2 && *e2) {

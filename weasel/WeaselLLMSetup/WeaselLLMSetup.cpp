@@ -55,6 +55,7 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDC_MODE_WORD    1032
 #define IDC_MODE_SENT    1033   // 音码整句（sentence_mode: true）
 #define IDC_MODE_XM_SENT 1037   // 形码整句（sentence_mode: true + xingma: true）
+#define IDC_CORR         1038   // 整句纠错（llm_rerank/correction；仅音码整句）
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 #define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
@@ -84,6 +85,10 @@ struct Params {
                                    // GUI 面 = 模式第三档「形码整句」（同日摊平）。
   bool xingma = false;
   bool has_xingma = false;
+  // 按键内纠错（2026-12-12 用户令）：低置信键用剩余预算做尾部纠错搜索；
+  // 仅音码整句消费（形码/字词档无效）。缺键 = 默认开（保持 12-11 行为）。
+  bool correction = true;
+  bool has_correction = false;
                                    // 模式开启时显示/生效（PM 首选多字词且只覆盖
                                    // 前缀 → 下一键自动选入组合区）
   // N-gram 组句候选（2026-11-23 第②段）：只在整句模式 + 方案输出简体时
@@ -261,10 +266,10 @@ static bool load_legacy_params(Params* p) {
 // ---- 方案内 llm_rerank: 配置节读写（2026-09-30 用户定案：两版统一回归
 // Rime 原生做法——配置作为节写在方案 schema.yaml 里，取消源码版全局
 // %APPDATA%\Rime\llm_rerank.yaml）----
-// 节内键序与插件版 installer\install_plugin.ps1 的 Get-LlmCfgLines /
-// Update-LlmSection **逐字一致**：enabled / code_pattern / sent_beam /
-// cpu_cores / sentence_mode / ngram_group / debug_fusion / model_path ——
-// 两版方案配置节相同，仅组件行不同。
+// 节内键序：enabled / code_pattern / sent_beam / cpu_cores / sentence_mode /
+// xingma（可选）/ correction（2026-12-12 源码版纠错开关）/
+// debug_fusion / model_path —— 两版方案配置节相同，仅组件行不同；
+// 插件版无按键纠错，correction 键读取端忽略、保存时原样保留。
 // （max_tokens 2026-12-03 退出 GUI：代码内固定 20，旧行读入后不再写出）
 // （ce_cands 2026-12-10 退出 GUI：字词固定 20 行/步，旧行读入后不再写出）
 // （freq_beta 已删 2026-11-05：标定产物退出配置面；旧方案残留行读取时忽略）
@@ -317,6 +322,11 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.xingma = (val == "true");
       g_p.has_xingma = true;
     }
+    // 按键内纠错（2026-12-12 用户令）：缺键默认开；控制台「整句纠错」。
+    else if (key == "correction") {
+      g_p.correction = (val == "true");
+      g_p.has_correction = true;
+    }
     // two_code_sentence 旧键（2026-11-22 改名 sentence_mode）：只在新键缺席时
     // 兜底一次——真机旧方案直升整句模式，保存后自然换新键（硬忽略会让
     // 已启用整句的机器静默退化）
@@ -366,6 +376,8 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
   // 形码方案（2026-12-08 用户定案）：勾选 = 词典不做繁→简转换、不套异形词表。
   if (g_p.xingma) sec.push_back("  xingma: true");
+  // 按键内纠错（2026-12-12 用户令）：控制台「整句纠错」，默认开。
+  sec.push_back(g_p.correction ? "  correction: true" : "  correction: false");
   // 2026-12-03：统一整句模式（LLM beam）。ngram_group / prefix_confirm /
   // native_sent / prefix_dyn 已退役，不再写出（旧方案残留键运行期忽略）。
   sec.push_back(g_p.debug_fusion ? "  debug_fusion: true" : "  debug_fusion: false");
@@ -1322,6 +1334,8 @@ static void set_ui_mode(int m) {
                  i == m ? BST_CHECKED : BST_UNCHECKED, 0);
   EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT), m >= 1 ? FALSE : TRUE);
   if (m >= 1) SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
+  // 整句纠错只对音码整句生效（形码/字词档置灰，保留用户勾选状态）。
+  EnableWindow(GetDlgItem(g_hwnd, IDC_CORR), m == 1 ? TRUE : FALSE);
 }
 
 // 参数行（2026-12-10 用户令）：字词模式 CE 固定 20 行/步（CE2+CE3 两步），
@@ -1373,6 +1387,7 @@ static void on_mode_click() {
 static void ui_to_params() {
   g_p.enabled = SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED;
   g_p.debug_fusion = SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED;
+  g_p.correction = SendMessageW(GetDlgItem(g_hwnd, IDC_CORR), BM_GETCHECK, 0, 0) == BST_CHECKED;
   wchar_t buf[512];
   struct { int id; int* v; } ints[] = {
       {IDC_CORES, &g_p.cpu_cores}};
@@ -1419,6 +1434,7 @@ static std::wstring ui_signature() {
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
+  s += SendMessageW(GetDlgItem(g_hwnd, IDC_CORR), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_MAX_CAND, IDC_CORES};
   wchar_t buf[512];
   for (int id : ids) {
@@ -1436,6 +1452,8 @@ static void params_to_ui() {
                g_p.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_SETCHECK,
                g_p.debug_fusion ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(GetDlgItem(g_hwnd, IDC_CORR), BM_SETCHECK,
+               g_p.correction ? BST_CHECKED : BST_UNCHECKED, 0);
   SetDlgItemTextW(g_hwnd, IDC_MODEL, shown_model().c_str());
   // 整句模式锁定编码匹配显示（2026-11-22）：勾选 → 框固定 '.{2,}' 禁用；
   // 未勾选 → 方案值可编辑（勾选前的原值记在 g_pat_before_sent 供恢复）
@@ -1580,15 +1598,14 @@ static const wchar_t* const TIP_MAX_CAND =
 static const wchar_t* const TIP_CORES =
     L"推理用的 CPU 线程数（默认 4）。不要超过本机物理核；\n"
     L"点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
-// 线程数实测（2026-10-01 用户定案：起点 4 / 终点 8；不足 5 线程不实测）——
-// 文案与插件版 $tipBench **逐字一致**
+// 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 改为 beam6 整句口径）
 static const wchar_t* const TIP_BENCH =
-    L"线程数实测：加载本机模型实测 4~8 线程的推理延迟，给出推荐值\n"
-    L"（t_cand = 生产字词口径：20 个 3-token 候选 × CE2+CE3 两步，预填充不计、\n"
-    L"ctx 固定 0——上文长度不影响每行边际与步地板）\n"
-    L"取最优 × 1.05 以内最快的线程数，且不超过物理核）。\n"
+    L"线程数实测：加载本机模型，实测 4~8 线程下生产整句路径的 beam6 延迟\n"
+    L"（全拼整句冷跑：固定全拼句、6 路 beam、每次不走增量缓存；\n"
+    L"不是字词 CE 候选段——字词模式已足够快，不再作为线程标定口径）。\n"
+    L"取最优 × 1.05 以内最快的线程数，且不超过物理核。\n"
     L"本机不足 5 线程时不做实测，直接取最大线程数。\n"
-    L"约 30 秒；实测期间请勿打字（后台负载会让延迟失真）。";
+    L"约 1 分钟；实测期间请勿打字（后台负载会让延迟失真）。";
 // TIP_BETA 已删（2026-11-05：用户词频权重 β 退出用户配置面 → FREQ_BETA=12 内置
 // 常数，与 τ 同待遇——用户没有标定能力；方案残留旧行保存时剥除）
 // TIP_ELW 已删（2026-11-07：预期词长权重 elw 退役 → 布尔开关）
@@ -1616,6 +1633,11 @@ static const wchar_t* const TIP_DEBUG =
     L"同目录，按方案隔离）。排障用，平时关闭。\n"
     L"实时调试窗口：插件版随『复制文件』装到 Rime 用户文件夹\n"
     L"llm_rerank\\viewer\\open_debug_window.bat；源码版走托盘「LLM 控制台」。";
+static const wchar_t* const TIP_CORR =
+    L"整句纠错（仅音码整句）：beam 首选句置信度低（pfull < 0.5）时，\n"
+    L"用本键剩余预算做一次尾部增量纠错搜索；命中则用修正句替换候选 1。\n"
+    L"干净码通常跳过（pfull 高），不增加常规按键延迟；默认开。\n"
+    L"关闭后不跑纠错（排障/A-B 用；方案键 llm_rerank/correction）。";
 static const wchar_t* const TIP_SAVE =
     L"把上面的参数写进选中方案文件的 llm_rerank 配置节（键名与该节里相同），\n"
     L"随后自动触发重新部署——部署完成即生效（配置在方案里，不再有全局文件）。\n"
@@ -1751,6 +1773,14 @@ static void make_ui() {
       }
     }
     mk_help(HX, y + ts(4), TIP_MODE);
+    y += ts(30);
+    // 整句纠错（2026-12-12 用户令）：音码整句档可用，形码/字词档置灰。
+    {
+      HWND cb = mk(0, L"整句纠错", BS_AUTOCHECKBOX | WS_TABSTOP, LX, y,
+                   tw(L"整句纠错", g_font) + ts(26), ts(22), IDC_CORR);
+      tip_add(cb, TIP_CORR);
+      mk_help(HX, y + ts(2), TIP_CORR);
+    }
     y += ts(30);
     mk_group(L"触发条件", PAD, gy, CW, y - gy + ts(8));
   }
@@ -2263,17 +2293,15 @@ static void on_download_tick() {
              g_dl_target.c_str());
 }
 
-// ── 线程数实测（2026-10-01 用户定案：起点 4 / 终点 8；2026-12-10 口径 =
-// 20×3token、CE2+CE3 两步、ctx=0 = 生产字词口径）
-// 与插件版逐字同源：起 bench_threads.exe（与本程序同目录）子进程，读它逐行
-// flush 的结果文件做进度，结束时弹框给表 + 推荐值，选"是"回填 CPU 线程数输入框
-// （不落盘——仍要点『保存并生效』）。**t_cand = 20 个 3-token 候选（CE2+CE3
-// 两步）的候选段延迟**（`--cands 20` 固定，预填充不计、ctx 固定 0）。
-// 推荐规则本体在 bench_threads.exe 的 `[RESULT]` 行内，两版 GUI 都只做
-// 「起进程 → 读结果 → 回填」，规则不会两处漂移。
+// ── 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 用户令改为
+// 全拼整句 beam6 冷跑：字词 CE 候选段已与生产不匹配、字词也足够快）
+// 起 beam_bench.exe（与本程序同目录）子进程，读它逐行 flush 的结果文件做进度，
+// 结束时弹框给表 + 推荐值，选"是"回填 CPU 线程数输入框（不落盘——仍要点
+// 『保存并生效』）。推荐规则本体在 beam_bench.exe 的 `[RESULT]` 行内，
+// GUI 只做「起进程 → 读结果 → 回填」，规则不会两处漂移。
 // 关窗时结束子进程；异常退出留下的进程由 pid 文件接管（同 curl 的 ④ 规则）。
 static const int kBenchMinCores = 5;   // 逻辑核 < 5 → 不实测，直接取最大线程数
-static const int kBenchTrials = 41;    // 每档计时次数（41 × 5 档 ≈ 30 秒）
+static const int kBenchTrials = 21;    // 每档计时次数（21 × 7 档 ≈ 1 分钟）
 static HANDLE g_bench_proc = NULL;
 static std::wstring g_bench_out, g_bench_pid;
 #define BENCH_TIMER_ID 2
@@ -2298,7 +2326,13 @@ static std::wstring bench_exe_path() {
   std::wstring p = exe;
   size_t slash = p.find_last_of(L"\\/");
   if (slash == std::wstring::npos) return std::wstring();
-  return p.substr(0, slash + 1) + L"bench_threads.exe";
+  std::wstring dir = p.substr(0, slash + 1);
+  // 2026-12-12：优先 beam_bench.exe（生产 beam6 口径）；旧安装缺它时回退
+  // bench_threads.exe（CE 口径）保证按钮仍可用。
+  if (GetFileAttributesW((dir + L"beam_bench.exe").c_str()) !=
+      INVALID_FILE_ATTRIBUTES)
+    return dir + L"beam_bench.exe";
+  return dir + L"bench_threads.exe";
 }
 
 // 结果文件全读。**必须带 FILE_SHARE_READ|WRITE**：写入端是 bench_threads 用
@@ -2354,7 +2388,8 @@ static bool terminate_pid_if_bench(DWORD pid) {
   wchar_t path[MAX_PATH] = L"";
   DWORD n = MAX_PATH;
   bool is_mine = QueryFullProcessImageNameW(h, 0, path, &n) &&
-                 wcsstr(path, L"bench_threads.exe");
+                 (wcsstr(path, L"beam_bench.exe") ||
+                  wcsstr(path, L"bench_threads.exe"));
   DWORD code = 0;
   bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
   bool killed = false;
@@ -2406,18 +2441,35 @@ static void bench_finish(DWORD code) {
                kBenchMinCores, nrec);
     return;
   }
-  std::string best, bestms, recms, phys, cands;
+  std::string best, bestms, recms, phys, cands, mode, beam, code_len;
   result_field(text, "best", &best);
   result_field(text, "best_ms", &bestms);
   result_field(text, "rec_ms", &recms);
   result_field(text, "phys_cores", &phys);
   result_field(text, "cands", &cands);
-  std::wstring msg = L"本机实测（t_cand = " + utf8_to_wide(cands) +
-      L" 个 3-token 候选 × CE2+CE3 两步的候选段毫秒数，越小越快）：\r\n\r\n" + bench_table(text) +
-      L"\r\n推荐 CPU 线程数 = " + utf8_to_wide(rec) + L"（t_cand " + utf8_to_wide(recms) +
-      L" ms；最优 " + utf8_to_wide(bestms) + L" ms @ " + utf8_to_wide(best) +
-      L" 线程，物理核 " + utf8_to_wide(phys) + L"）。\r\n\r\n" +
-      L"采用该值吗？（采用后点『保存并生效』应用）";
+  result_field(text, "mode", &mode);
+  result_field(text, "beam", &beam);
+  result_field(text, "code_len", &code_len);
+  std::wstring msg;
+  if (mode == "beam6") {
+    msg = L"本机实测（beam6 全拼整句冷跑：" + utf8_to_wide(code_len) +
+          L" 码 × " + utf8_to_wide(beam) +
+          L" 路 beam，毫秒/句，越小越快）：\r\n\r\n" + bench_table(text) +
+          L"\r\n推荐 CPU 线程数 = " + utf8_to_wide(rec) + L"（beam6 " +
+          utf8_to_wide(recms) + L" ms；最优 " + utf8_to_wide(bestms) +
+          L" ms @ " + utf8_to_wide(best) + L" 线程，物理核 " +
+          utf8_to_wide(phys) + L"）。\r\n\r\n" +
+          L"采用该值吗？（采用后点『保存并生效』应用）";
+  } else {
+    msg = L"本机实测（t_cand = " + utf8_to_wide(cands) +
+          L" 个 3-token 候选 × CE2+CE3 两步的候选段毫秒数，越小越快）："
+          L"\r\n\r\n" + bench_table(text) +
+          L"\r\n推荐 CPU 线程数 = " + utf8_to_wide(rec) + L"（t_cand " +
+          utf8_to_wide(recms) + L" ms；最优 " + utf8_to_wide(bestms) +
+          L" ms @ " + utf8_to_wide(best) + L" 线程，物理核 " +
+          utf8_to_wide(phys) + L"）。\r\n\r\n" +
+          L"采用该值吗？（采用后点『保存并生效』应用）";
+  }
   if (MessageBoxW(g_hwnd, msg.c_str(), L"线程数实测 — 推荐值",
                   MB_YESNO | MB_ICONQUESTION) == IDYES) {
     SetDlgItemInt(g_hwnd, IDC_CORES, nrec, FALSE);
@@ -2450,8 +2502,8 @@ static void on_bench_threads() {
   std::wstring exe = bench_exe_path();
   if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-               L"[失败] 未找到 bench_threads.exe（应与本程序同目录）");
-    log_error(L"[实测] 缺少 bench_threads.exe：%s", exe.c_str());
+               L"[失败] 未找到 beam_bench.exe（应与本程序同目录）");
+    log_error(L"[实测] 缺少 beam_bench.exe：%s", exe.c_str());
     return;
   }
   // 实测要加载模型：按『保存』同一口径先校验（绝对路径 / 存在 / 不像半截）
@@ -2481,12 +2533,9 @@ static void on_bench_threads() {
   if (kill_stale_bench())
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"已结束上次遗留的实测进程，由本次接管…");
   DeleteFileW(g_bench_out.c_str());
-  // 候选数 = 生产字词口径固定 20 行/步（2026-12-10 用户令；20×3-token、
-  // CE2+CE3 两步，与方案配置解耦，保证延迟可比）。
-  const int ncands = 20;
+  // 2026-12-12 用户令：生产整句路径 beam6 冷跑口径（不再传 --cands 字词数）。
   std::wstring cmd = L"\"" + exe + L"\" --out \"" + g_bench_out + L"\" --trials " +
-                     std::to_wstring(kBenchTrials) + L" --cands " +
-                     std::to_wstring(ncands) + L" --no-wait \"" + model + L"\"";
+                     std::to_wstring(kBenchTrials) + L" --no-wait \"" + model + L"\"";
   std::vector<wchar_t> cl(cmd.begin(), cmd.end());
   cl.push_back(0);
   STARTUPINFOW si = {sizeof(si)};
@@ -2495,7 +2544,7 @@ static void on_bench_threads() {
   PROCESS_INFORMATION pi;
   if (!CreateProcessW(NULL, cl.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL,
                       &si, &pi)) {
-    set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"[失败] 无法启动 bench_threads.exe（err=%lu）",
+    set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"[失败] 无法启动 beam_bench.exe（err=%lu）",
                GetLastError());
     log_error(L"[实测] CreateProcess 失败：%lu（%s）", GetLastError(), exe.c_str());
     return;
@@ -2506,8 +2555,8 @@ static void on_bench_threads() {
   SetTimer(g_hwnd, BENCH_TIMER_ID, 700, NULL);
   EnableWindow(GetDlgItem(g_hwnd, IDC_BENCH), FALSE);
   set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-             L"实测中…（4~%d 线程 × %d 次，t_cand = %d 个 3-token 候选 × CE2+CE3 两步，约 30 秒，期间请勿打字）",
-             cores < 8 ? cores : 8, kBenchTrials, ncands);
+             L"实测中…（4~%d 线程 × %d 次，beam6 全拼整句冷跑，约 1 分钟，期间请勿打字）",
+             cores < 8 ? cores : 8, kBenchTrials);
 }
 
 static void on_bench_tick() {
@@ -2526,7 +2575,8 @@ static void on_bench_tick() {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"实测中… %s", utf8_to_wide(line).c_str());
   } else {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-               L"实测中…（4~8 线程 × %d 次，约 30 秒，期间请勿打字）", kBenchTrials);
+               L"实测中…（4~8 线程 × %d 次，beam6 全拼整句冷跑，约 1 分钟，期间请勿打字）",
+               kBenchTrials);
   }
 }
 
