@@ -600,6 +600,16 @@ struct Beam::Impl {
   std::thread wide_th;
   std::mutex wide_mu;         // 保护 wide_th 生命周期
   std::atomic<bool> wide_cancel{false};
+  // 2026-12-12 用户令：下一键打断时**放弃当前 decode 步**（不再等一批跑完）。
+  // llama/ggml 的 CPU 后端支持 abort 回调（逐图节点检查）；只在宽 worker
+  // 推理期间置 wide_abort_active，按键主路径不受影响。
+  std::atomic<bool> wide_abort_active{false};
+  bool wide_cb_set = false;
+  static bool AbortCb(void *data) {
+    auto *s = static_cast<Impl *>(data);
+    return s && s->wide_abort_active.load(std::memory_order_relaxed) &&
+           s->wide_cancel.load(std::memory_order_relaxed);
+  }
   bool wide_running = false;
   int wide_budget_ms = 150;
   // worker 参数（StartIdleWide 拷贝；filter 的 lattice/root 生命周期只到本键）
@@ -945,6 +955,9 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
   s.ctx = ext_ctx;
   s.ctx_mu = ctx_mu;
   s.cache = BeamCache{};
+  // ctx 变了 → abort 回调需在新 ctx 上重新注册（wide_cb_set 置 false）。
+  s.wide_cb_set = false;
+  s.wide_abort_active.store(false);
   s.model = model;
   s.vocab = vocab;
   s.n_vocab = nv;
@@ -1283,9 +1296,18 @@ void Beam::WideWorkerMain() {
   s.cancel = &s.wide_cancel;
   s.has_deadline = true;
   s.deadline = t0 + std::chrono::milliseconds(s.wide_budget_ms);
+  // 注册 ggml abort 回调（一次）：宽 worker 推理期间 cancel 置位即中止
+  // 当前 decode 图，而不是等整批跑完。主路径 wide_abort_active=false →
+  // 回调恒 false，不受影响。
+  if (!s.wide_cb_set) {
+    llama_set_abort_callback(s.ctx, &Impl::AbortCb, &s);
+    s.wide_cb_set = true;
+  }
   Result r;
+  s.wide_abort_active.store(true);
   const bool ok = RunLocked(job.code, job.ctx_ids, job.root_logits, true,
                             job.lattice.empty() ? nullptr : &job.lattice, &r);
+  s.wide_abort_active.store(false);
   s.bg = bg_save;
   s.bg_reuse = reuse_save;
   s.bg_tail = tail_save;
@@ -2640,8 +2662,15 @@ bool Beam::RunLocked(const std::string &code,
         llama_set_logits_ids(s.ctx, nullptr, 0);
       llama_set_ce_lse(s.ctx, kBeamCeLseOff ? (n_extra > 0) : true);
       if (llama_decode(s.ctx, b) != 0) {
-        beam_log("beam: decode failed pos=%d m=%d rows=%d max_seq=%d reused=%d",
-                 pos, m, row, s.max_seq, (int)reused);
+        // 宽 worker 被下一键打断 → ggml abort 回调中途中止本步 decode：
+        // 记 aborted（预期路径，不再等整批跑完）；其余才是真失败。
+        const bool aborted =
+            s.write_wide && s.cancel && s.cancel->load();
+        if (aborted)
+          beam_log("wide: decode aborted pos=%d/%d", pos, n);
+        else
+          beam_log("beam: decode failed pos=%d m=%d rows=%d max_seq=%d reused=%d",
+                   pos, m, row, s.max_seq, (int)reused);
         llama_batch_free(b);
         return false;
       }

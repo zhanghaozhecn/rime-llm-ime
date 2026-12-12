@@ -179,9 +179,10 @@ static bool g_sentence_mode = false;  // 整句模式：满覆盖候选进评分
 // span 判定候选覆盖整个活动段，引擎 lattice 保证简拼/单韵母短码的合法解析
 // 共存，两码方案下与旧规则逐位等价)
 // 按键内预算纠错（2026-12-11）：低置信键用剩余预算做尾部纠错搜索。
-// 2026-12-12 用户令：控制台增加开关（方案 llm_rerank/correction，默认开）；
-// env RIME_LLM_IDLE_CORR 仍作 A/B 覆盖（0 关 / 1 开）。
-static bool g_corr_on = true;
+// 2026-12-12 用户令：控制台增加开关（方案 llm_rerank/correction）。**默认关**
+// （2026-12-12 真机体感延迟严重 → 关闭 100ms 内纠错层，代码保留）；
+// 需要时勾选或 env RIME_LLM_IDLE_CORR=1 打开（0 关）。
+static bool g_corr_on = false;
 // 整句引擎原生直通（2026-12-06 用户定案）：整句模式取消词频账本（查询/
 // bump/账本源招募）与 CE 评分 + 融合分排序 + span 显示序重排——LLM 仅用
 // 于 beam 组句与自信前缀，其余候选按引擎原序原范围透传。真机测试「卡」
@@ -610,9 +611,9 @@ struct LlmParamSet {
   // 2026-12-08：形码方案（用户勾选）——词典不做繁→简归一化、不套异形词表。
   // 方言类/全拼类/带调全拼类共用异形词表并开 T2S；形码繁简字形码不同，二者皆关。
   bool has_xingma = false;       bool xingma = false;
-  // 2026-12-12 用户令：按键内纠错开关（控制台「整句纠错」，默认开；仅音码
+  // 2026-12-12 用户令：按键内纠错开关（控制台「整句纠错」，**默认关**；仅音码
   // 整句消费）。env RIME_LLM_IDLE_CORR=0/1 覆盖。
-  bool has_correction = false;   bool correction = true;
+  bool has_correction = false;   bool correction = false;
   bool has_model_path = false;   std::string model_path;
 };
 static LlmParamSet g_schema_params;  // 方案 llm_rerank 节快照（部署期固定）
@@ -665,9 +666,9 @@ static void llm_apply_params() {
   g_debug_fusion = s.has_debug_fusion ? s.debug_fusion : false;
   // 形码（2026-12-08 用户定案）：码由字形派生 → 关词典 T2S 归一化、关异形词表。
   g_xingma = s.has_xingma ? s.xingma : false;
-  // 按键内纠错开关（2026-12-12）：方案缺键 = 默认开（保持 12-11 行为）；
+  // 按键内纠错开关（2026-12-12）：方案缺键 = **默认关**（体感延迟优先）；
   // env RIME_LLM_IDLE_CORR 显式 0/1 覆盖（A/B 用，控制台开关优先于缺省）。
-  g_corr_on = s.has_correction ? s.correction : true;
+  g_corr_on = s.has_correction ? s.correction : false;
   if (const char *e = getenv("RIME_LLM_IDLE_CORR"); e && *e)
     g_corr_on = (e[0] != '0');
   // g_com_ctx_enabled 不再读配置（2026-09-29 删 com_context 配置项）——
@@ -7246,18 +7247,19 @@ void LlmRerankTranslation::Collect() {
           const char *e = getenv("RIME_LLM_SENT_SLOTS");
           return std::string(e && e[0] ? e : "3sp");
         }();
-        // 多前缀候选（2026-12-12 用户定案，默认开）：top1/2/3 路径上的
-        // 词边界前缀作为 llm_prefix 候选进池，由树统一排序。
-        // A/B：RIME_LLM_PREFIX_MULTI=0 关。
+        // 多前缀候选（2026-12-12 用户定案：**默认关**；留出集无收益证据）。
+        // top1/2/3 路径上的词边界前缀作为 llm_prefix 候选进池，由树统一排序。
+        // 打开：RIME_LLM_PREFIX_MULTI=1。
         static const bool prefix_multi = [] {
           const char *e = getenv("RIME_LLM_PREFIX_MULTI");
-          return !(e && e[0] == '0');
+          return e && e[0] == '1';
         }();
-        // 混合臂默认开（2026-12-12 用户定案）：保留 3sp 规则槽（自信前缀
-        // 仍置顶），多出的长前缀进池由树排。A/B：=0 → 纯多前缀（无规则槽）。
+        // 混合臂（3sp 规则槽 + 多前缀）：**默认关**。打开多前缀时默认是
+        // 「纯多前缀」——自信前缀也进池由树排（与训练采集配置一致）；
+        // 要规则槽另加 RIME_LLM_PREFIX_HYBRID=1。
         static const bool prefix_hybrid = [] {
           const char *e = getenv("RIME_LLM_PREFIX_HYBRID");
-          return !(e && e[0] == '0');
+          return e && e[0] == '1';
         }();
         static const double c2_tau = [] {
           const char *e = getenv("RIME_LLM_SENT_C2_TAU");

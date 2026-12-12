@@ -77,7 +77,6 @@ static int g_cfg_y = 0;   // 左列 y 起点（ts(8)，顶对齐）
 #define IDC_MODE_WORD    1032
 #define IDC_MODE_SENT    1033   // 音码整句（sentence_mode: true）
 #define IDC_MODE_XM_SENT 1037   // 形码整句（sentence_mode: true + xingma: true）
-#define IDC_CORR         1038   // 整句纠错（llm_rerank/correction；仅音码整句）
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 #define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
@@ -107,10 +106,6 @@ struct Params {
                                    // GUI 面 = 模式第三档「形码整句」（同日摊平）。
   bool xingma = false;
   bool has_xingma = false;
-  // 按键内纠错（2026-12-12 用户令）：低置信键用剩余预算做尾部纠错搜索；
-  // 仅音码整句消费（形码/字词档无效）。缺键 = 默认开（保持 12-11 行为）。
-  bool correction = true;
-  bool has_correction = false;
                                    // 模式开启时显示/生效（PM 首选多字词且只覆盖
                                    // 前缀 → 下一键自动选入组合区）
   // N-gram 组句候选（2026-11-23 第②段）：只在整句模式 + 方案输出简体时
@@ -289,9 +284,9 @@ static bool load_legacy_params(Params* p) {
 // Rime 原生做法——配置作为节写在方案 schema.yaml 里，取消源码版全局
 // %APPDATA%\Rime\llm_rerank.yaml）----
 // 节内键序：enabled / code_pattern / sent_beam / cpu_cores / sentence_mode /
-// xingma（可选）/ correction（2026-12-12 源码版纠错开关）/
-// debug_fusion / model_path —— 两版方案配置节相同，仅组件行不同；
-// 插件版无按键纠错，correction 键读取端忽略、保存时原样保留。
+// xingma（可选）/ debug_fusion / model_path —— 两版方案配置节相同，仅组件行不同。
+// （2026-12-12：按键内纠错已从控制台删除——体感延迟；引擎仍认方案键
+//   llm_rerank/correction 与 env RIME_LLM_IDLE_CORR，需手动写 yaml）
 // （max_tokens 2026-12-03 退出 GUI：代码内固定 20，旧行读入后不再写出）
 // （ce_cands 2026-12-10 退出 GUI：字词固定 20 行/步，旧行读入后不再写出）
 // （freq_beta 已删 2026-11-05：标定产物退出配置面；旧方案残留行读取时忽略）
@@ -344,11 +339,8 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.xingma = (val == "true");
       g_p.has_xingma = true;
     }
-    // 按键内纠错（2026-12-12 用户令）：缺键默认开；控制台「整句纠错」。
-    else if (key == "correction") {
-      g_p.correction = (val == "true");
-      g_p.has_correction = true;
-    }
+    // correction（2026-12-12 控制台已删除该开关）：读取端忽略、保存时不写出；
+    // 引擎仍认方案键/env，需要时手写 yaml。
     // two_code_sentence 旧键（2026-11-22 改名 sentence_mode）：只在新键缺席时
     // 兜底一次——真机旧方案直升整句模式，保存后自然换新键（硬忽略会让
     // 已启用整句的机器静默退化）
@@ -398,8 +390,7 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
   // 形码方案（2026-12-08 用户定案）：勾选 = 词典不做繁→简转换、不套异形词表。
   if (g_p.xingma) sec.push_back("  xingma: true");
-  // 按键内纠错（2026-12-12 用户令）：控制台「整句纠错」，默认开。
-  sec.push_back(g_p.correction ? "  correction: true" : "  correction: false");
+  // correction 键不再写出（控制台已删除该开关；引擎仍支持手写方案键）。
   // 2026-12-03：统一整句模式（LLM beam）。ngram_group / prefix_confirm /
   // native_sent / prefix_dyn 已退役，不再写出（旧方案残留键运行期忽略）。
   sec.push_back(g_p.debug_fusion ? "  debug_fusion: true" : "  debug_fusion: false");
@@ -1356,8 +1347,6 @@ static void set_ui_mode(int m) {
                  i == m ? BST_CHECKED : BST_UNCHECKED, 0);
   EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT), m >= 1 ? FALSE : TRUE);
   if (m >= 1) SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
-  // 整句纠错只对音码整句生效（形码/字词档置灰，保留用户勾选状态）。
-  EnableWindow(GetDlgItem(g_hwnd, IDC_CORR), m == 1 ? TRUE : FALSE);
 }
 
 // 参数行（2026-12-10 用户令）：字词模式 CE 固定 20 行/步（CE2+CE3 两步），
@@ -1409,7 +1398,6 @@ static void on_mode_click() {
 static void ui_to_params() {
   g_p.enabled = SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED;
   g_p.debug_fusion = SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED;
-  g_p.correction = SendMessageW(GetDlgItem(g_hwnd, IDC_CORR), BM_GETCHECK, 0, 0) == BST_CHECKED;
   wchar_t buf[512];
   struct { int id; int* v; } ints[] = {
       {IDC_CORES, &g_p.cpu_cores}};
@@ -1456,7 +1444,6 @@ static std::wstring ui_signature() {
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
-  s += SendMessageW(GetDlgItem(g_hwnd, IDC_CORR), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_MAX_CAND, IDC_CORES};
   wchar_t buf[512];
   for (int id : ids) {
@@ -1474,8 +1461,6 @@ static void params_to_ui() {
                g_p.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_SETCHECK,
                g_p.debug_fusion ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(GetDlgItem(g_hwnd, IDC_CORR), BM_SETCHECK,
-               g_p.correction ? BST_CHECKED : BST_UNCHECKED, 0);
   SetDlgItemTextW(g_hwnd, IDC_MODEL, shown_model().c_str());
   // 整句模式锁定编码匹配显示（2026-11-22）：勾选 → 框固定 '.{2,}' 禁用；
   // 未勾选 → 方案值可编辑（勾选前的原值记在 g_pat_before_sent 供恢复）
@@ -1655,11 +1640,6 @@ static const wchar_t* const TIP_DEBUG =
     L"同目录，按方案隔离）。排障用，平时关闭。\n"
     L"实时调试窗口：插件版随『复制文件』装到 Rime 用户文件夹\n"
     L"llm_rerank\\viewer\\open_debug_window.bat；源码版走托盘「LLM 控制台」。";
-static const wchar_t* const TIP_CORR =
-    L"整句纠错（仅音码整句）：beam 首选句置信度低（pfull < 0.5）时，\n"
-    L"用本键剩余预算做一次尾部增量纠错搜索；命中则用修正句替换候选 1。\n"
-    L"干净码通常跳过（pfull 高），不增加常规按键延迟；默认开。\n"
-    L"关闭后不跑纠错（排障/A-B 用；方案键 llm_rerank/correction）。";
 static const wchar_t* const TIP_SAVE =
     L"把上面的参数写进选中方案文件的 llm_rerank 配置节（键名与该节里相同），\n"
     L"随后自动触发重新部署——部署完成即生效（配置在方案里，不再有全局文件）。\n"
@@ -1800,14 +1780,6 @@ static void cfg_make_ui() {
       }
     }
     mk_help(HX, y + ts(4), TIP_MODE);
-    y += ts(30);
-    // 整句纠错（2026-12-12 用户令）：音码整句档可用，形码/字词档置灰。
-    {
-      HWND cb = mk(0, L"整句纠错", BS_AUTOCHECKBOX | WS_TABSTOP, LX, y,
-                   tw(L"整句纠错", g_font) + ts(26), ts(22), IDC_CORR);
-      tip_add(cb, TIP_CORR);
-      mk_help(HX, y + ts(2), TIP_CORR);
-    }
     y += ts(30);
     mk_group(L"触发条件", PAD, gy, CW, y - gy + ts(8));
   }
