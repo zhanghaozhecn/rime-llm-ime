@@ -58,6 +58,7 @@
 #include <boost/regex.hpp>  // code_pattern：与 speller/auto_select_pattern 同引擎同语义
 
 #include "llama.h"
+#include "ggml-backend.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -551,9 +552,11 @@ static std::string ConfirmedPrefixText(Context *ctx);  // fwd decl（前缀确�
 static int g_n_ctx = 2048;
 static int g_n_seq_max = 64;       // template seq 0 + worker seqs（CE1-3 前缀
                                    //   树 ≤ 2×16 行 + seq0；2026-12-07 起）
-static int g_ce_cands = 20;        // 进入 CE 的候选数（层 1 序前 N；2026-12-10
-                                   //   用户令：固定 20 行/步，退出配置面——
-                                   //   CE2+CE3 两步，每步最多 20 行 decode）
+static int g_ce_cands = 32;        // 进入 CE 的候选数（层 1 序前 N；2026-12-10
+                                   //   用户令：固定 20 行/步，退出配置面；
+                                   //   2026-12-13 用户令：**与整句同步 32**——
+                                   //   整句补算队列帽 32（SENT_CE_MAXQ），
+                                   //   字词窗对齐同量，CE1-3 三步）
 static int g_sent_beam = 6;        // 组句束宽（2026-12-07 sent_beam 配置项；
                                    //   仅整句模式消费，钳 [4,8]；默认 6 =
                                    //   2026-12-07 用户性价比定案）
@@ -683,13 +686,14 @@ static void llm_apply_params() {
   // 保持定义处 true，排障改代码重编
   g_min_tokens = s.has_min_tokens ? s.min_tokens : 1;
   g_max_ctx_tokens = s.has_max_tokens ? s.max_tokens : 20;
-  // ce_cands 语义（2026-12-10 用户令）：字词模式 CE 固定 **20 行/步**
-  // （CE2+CE3 两步；CE1 来自 ctx 根行免费）——候选数退出用户配置面，
-  // 控制台已删该项；方案残留 ce_cands 旧行读取端忽略。整句直通不消费
-  // 本值（自由 CE 走路径前缀/根行），整句 FUSION 回退同取 20。
-  g_ce_cands = 20;
+  // ce_cands 语义（2026-12-10 用户令）：字词模式 CE 固定行数/步（CE1 免费
+  // 来自 ctx 根行）——候选数退出用户配置面，控制台已删该项；方案残留
+  // ce_cands 旧行读取端忽略。整句直通不消费本值（自由 CE 走路径前缀/根
+  // 行）。2026-12-13 用户令：**与整句补算队列帽同步 32**（CE1-3 三步，
+  // 每步批 decode 成本与行数弱相关，20→32 增量成本低）。
+  g_ce_cands = 32;
   if (g_ce_cands < 1) g_ce_cands = 1;
-  if (g_ce_cands > 20) g_ce_cands = 20;
+  if (g_ce_cands > 32) g_ce_cands = 32;
   // 组句束宽（2026-12-07 sent_beam 配置项，用户定案 4-8）：方案缺键回落
   // env RIME_LLM_SENT_BEAM（A/B 旋钮，合法域 1-32）→ 6（同日用户定案
   // 默认 6）。raw 钳 [1,32] 在 Beam::SetBeam；config 层在此钳 [4,8]。
@@ -3338,6 +3342,36 @@ static void load_model_async() {
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
+    // GPU 实验开关（2026-12-13 用户令）：**非延迟类实验一律 GPU 推理提速，
+    // 生产保持 CPU**——默认 CPU 不动；RIME_LLM_DEVICE=gpu 时 n_gpu_layers
+    // 全量上卡（RIME_LLM_GPU_LAYERS 覆盖层数，负数=全部，llama 口径）。
+    // 仅 CUDA 构建的 dll（RIME_LLM_LLAMA_CUDA=ON → build-mt-cuda）真正
+    // 上卡；CPU 构建请求 gpu 时 llama 忽略 offload、行为同 CPU。设备枚举
+    // 走 ggml_backend_dev_*（两种构建都导出），无 GPU 记日志回 CPU。
+    // 注意：CUDA 与 CPU 的归约次序不同 → CE 低位有 ~1e-4 差异，排序实验
+    // 无影响；位级一致门（门 A）仍用 CPU 构建对拍。
+    {
+      const char *dev = getenv("RIME_LLM_DEVICE");
+      if (dev && (dev[0] == 'g' || dev[0] == 'G') &&
+          (dev[1] == 'p' || dev[1] == 'P') &&
+          (dev[2] == 'u' || dev[2] == 'U')) {
+        int gpu_devs = 0;
+        const size_t nd = ggml_backend_dev_count();
+        for (size_t di = 0; di < nd; di++) {
+          if (ggml_backend_dev_type(ggml_backend_dev_get(di)) ==
+              GGML_BACKEND_DEVICE_TYPE_GPU)
+            gpu_devs++;
+        }
+        if (gpu_devs > 0) {
+          const char *gl = getenv("RIME_LLM_GPU_LAYERS");
+          mparams.n_gpu_layers = gl ? atoi(gl) : -1;
+          log_msg("device=gpu: %d CUDA device(s), n_gpu_layers=%d",
+                  gpu_devs, mparams.n_gpu_layers);
+        } else {
+          log_msg("device=gpu requested but no GPU device; staying cpu");
+        }
+      }
+    }
     // 锁页（2026-11-28 P1，与插件版同构）：mmap + VirtualLock 常驻物理内
     // 存，消久闲后页被逐出的首键尖峰（代价：常驻 +~0.4GB）；锁失败 llama
     // 内部告警、按普通 mmap 行为继续。A/B：RIME_LLM_MLOCK=0 回纯 mmap。
@@ -9470,6 +9504,94 @@ void LlmRerankTranslation::Collect() {
           live_c(tail[j], -1, "", "", 0, base + (int)j + 1, 0, 0);
       }
     }
+    // 字词菜单特征 dump（2026-12-13，逐词选择 LTR 数据集）：每键一次
+    // Collect 输出一块（头 + 最终显示序逐候选行），协议与 sdump 同构（探针
+    // 按 code 聚合 block）。词模式采集（beam 关）时 CE1-3 = 字词评分窗实算
+    // 分量——无 beam 整句、无免费路径 CE，候选词 CE 一二三全部自算
+    // （2026-12-13 用户令：训练/生产同口径）。生产默认关：
+    // RIME_LLM_WORD_DUMP=1 才输出，零成本。
+    //   wdump_h  code n_all sm ncand ntail ctx_used
+    //   wdump    code fin i_in text start end span type win cov full cerank
+    //            ce1 ce2 ce3 sdelta ntok
+    //   fin = 最终显示序（层2 融合序 + 尾窗透传）；i_in = 引擎输入序下标
+    //   （尾窗 = -1）；cov = CE 在位（评分窗且 has_score）；full = 满覆盖
+    //   窗内；cerank = 组内 CE 名次；ntok = token 数。
+    static const bool word_dump = [] {
+      const char *e = getenv("RIME_LLM_WORD_DUMP");
+      return e && e[0] == '1';
+    }();
+    if (word_dump) {
+      auto esc_tab_w = [](std::string s) {
+        for (auto &ch : s)
+          if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+        return s;
+      };
+      fprintf(stderr, "wdump_h\t%s\t%zu\t%d\t%zu\t%zu\t%s\n",
+              input_.c_str(), candidates_.size() + tail.size(),
+              g_sentence_mode ? 1 : 0, candidates_.size(), tail.size(),
+              esc_tab_w(ctx_used).c_str());
+      std::vector<int> wfin(candidates_.size() + tail.size(), 0);
+      const int wbase = (int)candidates_.size();
+      if (!order.empty()) {
+        for (size_t k = 0; k < order.size(); k++)
+          wfin[(size_t)order[k]] = (int)k + 1;
+        for (size_t j = 0; j < tail.size(); j++)
+          wfin[candidates_.size() + j] = wbase + (int)j + 1;
+      } else {
+        for (size_t i = 0; i < candidates_.size(); i++)
+          wfin[i] = (int)i + 1;
+        for (size_t j = 0; j < tail.size(); j++)
+          wfin[candidates_.size() + j] = wbase + (int)j + 1;
+      }
+      auto wdump_row = [&](const an<Candidate> &c, int fin, int i_in, int win,
+                           int cov, int full, int cerank, double c1, double c2,
+                           double c3, double sdelta, int ntok) {
+        const long long s = (long long)c->start();
+        const long long e2 = (long long)c->end();
+        const long long sp =
+            (s >= (long long)seg_start_ && e2 > s &&
+             (size_t)e2 <= input_.size() + 1)
+                ? e2 - (long long)seg_start_
+                : (long long)utf8_len(c->text());
+        fprintf(stderr,
+                "wdump\t%s\t%d\t%d\t%s\t%d\t%d\t%lld\t%s\t%d\t%d\t%d\t%d\t"
+                "%.4f\t%.4f\t%.4f\t%.4f\t%d\n",
+                input_.c_str(), fin, i_in, esc_tab_w(c->text()).c_str(),
+                (int)s, (int)e2, sp,
+                c->type().empty() ? "-" : esc_tab_w(c->type()).c_str(), win,
+                cov, full, cerank, c1, c2, c3, sdelta, ntok);
+      };
+      for (size_t i = 0; i < candidates_.size(); i++) {
+        const an<Candidate> &c = candidates_[i];
+        const bool cov = i < has_score.size() && has_score[i];
+        double c1 = 0.0, c2 = 0.0, c3 = 0.0;
+        if (cov && i < ce3_of.size()) {
+          c1 = ce3_of[i][0];
+          c2 = ce3_of[i][1];
+          c3 = ce3_of[i][2];
+        }
+        // CE 偏置（2026-12-13 用户令入特征）：与 D 行同式——(词,码) 折扣 +
+        // 单字字-音节折扣，仅 CE 在位候选（偏置只随 CE 分生效）
+        double sd = 0.0;
+        if (cov) {
+          if (cb_on)
+            sd += ce_bias_delta(cb_tbl, c->text(), input_);
+          if (share_tbl)
+            sd += ce_share_delta(*share_tbl, c->text(), c->start(), c->end(),
+                                 input_, seg_start_);
+        }
+        auto toks = tokenize(c->text().c_str());
+        wdump_row(c, wfin[i], (int)i, 1, cov ? 1 : 0,
+                  (i < dbg_full.size() && dbg_full[i]) ? 1 : 0,
+                  i < ce_rank.size() ? ce_rank[i] : 0, c1, c2, c3, sd,
+                  (int)toks.size());
+      }
+      for (size_t j = 0; j < tail.size(); j++) {
+        auto toks = tokenize(tail[j]->text().c_str());
+        wdump_row(tail[j], wfin[candidates_.size() + j], -1, 0, 0, 0, 0,
+                  0.0, 0.0, 0.0, 0.0, (int)toks.size());
+      }
+    }
     if (!order.empty()) {
       // 应用顺序 (缓存命中与真实评分共用): 未匹配候选(新候选)落尾部
       std::vector<an<Candidate>> reranked;
@@ -9651,24 +9773,25 @@ void LlmRerankTranslation::Collect() {
       //   ② 单 token 候选 → CE1 取 ctx 根行（beam_root_keep，零 decode；
       //      n=1 时加权式恰为 CE1）——**所有 span** 的同起点候选都覆盖，
       //      不再只限满覆盖层；
-      //   ③ 未覆盖的 2-token 候选 → 可选批量补算 CE2：一次 step 一个
+      //   ③ 未覆盖的 2+ token 候选 → 批量补算 CE2/CE3：一次 step 一个
       //      decode 批（≈8.7ms/步，与候选数弱相关），env
-      //      RIME_LLM_SENT_CESTEPS=0/2/3/4（**默认 2** = 只补 2-token；
-      //      0=关；3/4=A/B 档，3+ token 未覆盖候选也算 CE3）。
-      //      2026-12-11 用户令：**不再算收费的 CE3**（Phase 3 消融：并列口径
-      //      SER/动作数零收益，CE3 每键 +6–9ms），CE2 保留（整句选词鲁棒性）。
+      //      RIME_LLM_SENT_CESTEPS=0/2/3/4（0=关）。
+      //      2026-12-11 用户令曾默认 2（CE3 消融零收益、不值 6–9ms/键）；
+      //      2026-12-13 用户令改回**默认 3**——树模型改用逐词选择数据训练
+      //      （无 beam 整句、无免费 CE），候选词 CE 一二三必须全部实算，
+      //      服务端特征与训练同口径，CE3 每键 +6–9ms 换 ce3 特征在位。
       // A/B：RIME_LLM_SENT_FREECE=0 关免费行；RIME_LLM_SENT_MIX=1 层间混排。
       static const bool free_ce = [] {
         const char *e = getenv("RIME_LLM_SENT_FREECE");
         return !(e && e[0] == '0');
       }();
       // 2026-12-10 用户令：CE2 不再绑 OOV 条件，未覆盖的 2+ token 候选尽量
-      // 都补。2026-12-11 用户令：默认 3→**2**——CE3 是付费档（步 3 decode），
-      // 消融显示对最终选择零收益、对逐前缀名次仅 +2 rank/百步，不值 6–9ms/键；
-      // CE2 保留（鲁棒性）。3/4 仅作 A/B。
+      // 都补。2026-12-11 用户令默认 3→2（CE3 消融零收益）；2026-12-13 用户令
+      // 回**默认 3**：逐词选择树训练/服务同口径，候选词 CE 一二三全算
+      // （2=只收 2-token，3/4 收全部 2+ token，见下方队列条件）。
       static const int ce_fill_steps = [] {
         const char *e = getenv("RIME_LLM_SENT_CESTEPS");
-        int v = e ? atoi(e) : 2;
+        int v = e ? atoi(e) : 3;
         if (v < 0) v = 0;
         if (v > 4) v = 4;
         return v;
@@ -10101,15 +10224,17 @@ void LlmRerankTranslation::Collect() {
           }
         }
         // 2026-12-10 LTR 树模型排序（用户令：把 span/类型/CE/beam 命中/置信/
-        // 用户词频全部作为特征交给 LambdaMART，替代手写分层）。**默认开**：
-        // 同日公平复核确认用户词频有效（同 65 轮：with-uf valid top1 81.3%
-        // vs no-uf 77.3%，mean rank 0.52 vs 0.59）→ 只保留 with-uf 模型。
-        // A/B：RIME_LLM_SENT_LTR=0 回手写分层。特征顺序 = 研究库训练集
-        // （probe-scratch/ltr）；输入名次 i/i_norm/i_rev 实测会主导并退化为
-        // “模仿引擎序”，未入模。
+        // 用户词频全部作为特征交给 LambdaMART，替代手写分层）。曾默认开
+        // （12-10 公平复核 with-uf 81.3% vs no-uf 77.3%）。
+        // **2026-12-13 用户令：树实验取消，退回手写规则**——逐词选择大样本
+        // （3000 句留出）显示树 vs 手写规则打平（96.54% vs 96.45%，动作差
+        // 4/3328），无 CE 偏置的树收益不足。默认**关** = 手写分层（span
+        // 降序层优先，层内 istop/cov/加权 CE/hit/beam 名次，即做树前状态）。
+        // A/B：RIME_LLM_SENT_LTR=1 重开树。输入名次 i/i_norm/i_rev 会退化
+        // 为“模仿引擎序”，从未入模。
         static const bool ltr_on = [] {
           const char *e = getenv("RIME_LLM_SENT_LTR");
-          return !(e && e[0] == '0');
+          return e && e[0] == '1';
         }();
         std::vector<double> ltr_sc;
         if (ltr_on) {
