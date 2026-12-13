@@ -561,29 +561,6 @@ static int g_sent_beam = 6;        // 组句束宽（2026-12-07 sent_beam 配置
                                    //   仅整句模式消费，钳 [4,8]；默认 6 =
                                    //   2026-12-07 用户性价比定案）
 
-// 空闲宽束宽（2026-12-12 原型 → 2026-12-13 转正，默认 8）：显示后 worker
-// 用更宽的束推进本键码，下一键复用其冻结前缀。schema llm_rerank/idle_beam
-//（0=关）；env RIME_LLM_BEAM_IDLEW 覆盖（0=关）；RIME_LLM_BEAM_IDLEW_MS =
-// 每键后台预算（默认 150ms）。钳 [0,8]，须 > g_sent_beam 才实际起 worker。
-static int g_idle_beam = 8;
-static int idle_wide_width() {
-  static const int envv = [] {
-    const char *e = getenv("RIME_LLM_BEAM_IDLEW");
-    return (e && *e) ? atoi(e) : -1;   // 未设置 → 用 schema/默认
-  }();
-  int v = envv >= 0 ? envv : g_idle_beam;
-  if (v < 0) v = 0;
-  if (v > 8) v = 8;
-  return v;
-}
-static double idle_wide_budget_ms() {
-  static const double v = [] {
-    const char *e = getenv("RIME_LLM_BEAM_IDLEW_MS");
-    return (e && *e) ? atof(e) : 150.0;
-  }();
-  return v;
-}
-
 // ==== 参数来源（2026-09-30 用户定案：两版统一回归 Rime 原生做法）====
 // **只读方案 schema.yaml 的 llm_rerank: 配置节**（部署期快照 Apply/Initialize）。
 // 全局 %APPDATA%\Rime\llm_rerank.yaml 层**已取消**：与插件版一样，配置写在
@@ -614,9 +591,6 @@ struct LlmParamSet {
   bool has_ce_cands = false;     int ce_cands = 10;   // 旧键：解析保留、不再生效
   // 2026-12-07：组句束宽 sent_beam（仅整句模式消费，直通后唯一 LLM 成本）。
   bool has_sent_beam = false;    int sent_beam = 6;
-  // 2026-12-13：空闲宽束宽 idle_beam（显示后 worker 宽度，为下一键准备
-  // 冻结前缀；0=关，默认 8；env RIME_LLM_BEAM_IDLEW 覆盖）。
-  bool has_idle_beam = false;    int idle_beam = 8;
   bool has_cpu_cores = false;    int cpu_cores = 4;
   bool has_debug_fusion = false; bool debug_fusion = false;
   // 2026-12-08：形码方案（用户勾选）——词典不做繁→简归一化、不套异形词表。
@@ -708,11 +682,6 @@ static void llm_apply_params() {
               }();
   if (g_sent_beam < 4) g_sent_beam = 4;
   if (g_sent_beam > 8) g_sent_beam = 8;
-  // 空闲宽束宽（2026-12-13 转正默认 8）：方案缺键回落默认 8（env 覆盖在
-  // idle_wide_width() 内解析）；消费经 Beam::SetIdleWide（模型 ready 后）。
-  g_idle_beam = s.has_idle_beam ? s.idle_beam : 8;
-  if (g_idle_beam < 0) g_idle_beam = 0;
-  if (g_idle_beam > 8) g_idle_beam = 8;
   g_n_threads = s.has_cpu_cores ? s.cpu_cores : 4;
   // cap threads at hardware cores: 低核机器不应超订（变慢 + 每线程额外内存）
   unsigned hw = std::thread::hardware_concurrency();
@@ -3466,9 +3435,6 @@ static void load_model_async() {
     // 模型重建：beam 镜像清零，首键由代次检查全量重灌（2026-12-09）。
     g_beam_uf_gen = -1;
     rime_llm_beam::Beam::Instance().SetBeam(g_sent_beam);
-    // 空闲宽束宽（2026-12-13 转正默认 8）：与按键束宽同源注入（RunLocked
-    // 的宽缓存优先复用按此值判定）。
-    rime_llm_beam::Beam::Instance().SetIdleWide(idle_wide_width());
 
     g_loaded_from = g_model_path;  // 供路径变更检测（load_model_async 头部）
     g_loaded.store(true);
@@ -6767,10 +6733,6 @@ an<Candidate> LlmRerankTranslation::Peek() {
 void LlmRerankTranslation::Collect() {
   if (g_pkeys_dbg)
     fprintf(stderr, "pkeys: collect code='%s'\n", input_.c_str());
-  // 空闲宽束宽（2026-12-12 Phase 2 原型，默认关）：本键进入前台计算前先
-  // 截断上一键的后台宽 beam worker（cancel + join，最多等一个 decode 步）。
-  if (idle_wide_width() > 0)
-    rime_llm_beam::Beam::Instance().CancelIdleWide();
   // 2026-12-10 实验诊断：Collect 总耗时（CE_PROBE=1 时打印到 stderr）。
   struct CollDbg {
     std::chrono::high_resolution_clock::time_point t0 =
@@ -6897,13 +6859,6 @@ void LlmRerankTranslation::Collect() {
   // 上文 + 本键起点时间（预算 = 每键总预算 − 已用）。
   bool beam_legacy_ctx_ok = false;
   std::string beam_ctx_str;
-  // 空闲宽束宽（Phase 2 原型，默认关）：beam 段填充，Collect 尾启动 worker
-  //（filter 的 lattice/root 只活到本键，必须拷贝进任务）。
-  bool wide_pending = false;
-  std::string wide_code, wide_ctx;
-  std::vector<uint32_t> wide_ctx_ids;
-  std::vector<float> wide_root;
-  std::vector<rime_llm_beam::LatEdge> wide_lat;
   const auto t_sent = std::chrono::steady_clock::now();
   // CE step1 合批交接（2026-12-05）：整句块内填充，评分提交点消费
   //（函数作用域——提交点在本块之外）。
@@ -7100,16 +7055,6 @@ void LlmRerankTranslation::Collect() {
       // ctx 路径有根 logits，legacy 路径跳过 → 层内排序退回纯 hit/rank）。
       beam_root_keep = beam_root;
       beam_ctx_keep.assign(beam_ids.begin(), beam_ids.end());
-      // 空闲宽束宽（Phase 2 原型）：记下待启动任务，Collect 尾（CE/LTR 与
-      // 候选排序都完成后）再起 worker——提前起会抢推理锁、拖慢本键。
-      if (idle_wide_width() > g_sent_beam && beam_res.ok) {
-        wide_pending = true;
-        wide_code = input_;
-        wide_ctx = beam_ctx_str;
-        wide_ctx_ids = beam_ids;
-        wide_root = beam_root;
-        wide_lat = lat_edges;
-      }
     }
     if (ok && beam_res.ok && !beam_res.sentences.empty()) {
       beam_ok = true;
@@ -10654,24 +10599,6 @@ void LlmRerankTranslation::Collect() {
             wflags, wcomp);
     w_written = true;
   }
-  // 空闲宽束宽（Phase 2 原型，默认关）：本键所有推理（beam/纠错/CE/LTR/排序）
-  // 都已结束、候选即将显示 → 起后台 worker 以更宽的束推进本键码；下一键
-  // Collect 入口 CancelIdleWide 截断并复用其完成的冻结前缀。
-  if (wide_pending) {
-    static const bool wdbg = [] {
-      const char *e = getenv("RIME_LLM_BEAM_DBG");
-      return e && e[0] == '1';
-    }();
-    if (wdbg)
-      fprintf(stderr,
-              "idlew: start code=%s n=%zu w=%d beam=%d pfx=%zu root=%zu\n",
-              wide_code.c_str(), wide_code.size(), idle_wide_width(),
-              g_sent_beam, wide_ctx_ids.size(), wide_root.size());
-    rime_llm_beam::Beam::Instance().StartIdleWide(
-        wide_code, wide_ctx, wide_ctx_ids, wide_root, wide_lat,
-        idle_wide_width(), idle_wide_budget_ms());
-    wide_pending = false;
-  }
 }
 
 // ============================================================
@@ -10743,11 +10670,6 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
     if (config->GetInt("llm_rerank/sent_beam", &v)) {
       p.has_sent_beam = true;
       p.sent_beam = v < 4 ? 4 : (v > 8 ? 8 : v);
-    }
-    // 空闲宽束宽（2026-12-13 idle_beam）：0=关，缺省 8；钳 [0,8]
-    if (config->GetInt("llm_rerank/idle_beam", &v)) {
-      p.has_idle_beam = true;
-      p.idle_beam = v < 0 ? 0 : (v > 8 ? 8 : v);
     }
     if (config->GetInt("llm_rerank/cpu_cores", &v)) { p.has_cpu_cores = true; p.cpu_cores = v; }
     // bool b 复用上方 enabled/debug_fusion 的声明（同作用域）

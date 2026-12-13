@@ -349,6 +349,31 @@ int main(int argc, char** argv) {
     // 命中宽冻结前缀（beam: cache ... wide=1）。
     double t0 = now_ms();
     int keys_ok = 0;
+    // 每键延时配置（优先于 simulate 批量路径——延时必须逐键 process_key）
+    static int delay_tab[512] = {0};
+    static int delay_n = 0;
+    static int gap_lo = 0, gap_hi = 0;
+    static bool delay_inited = false;
+    if (!delay_inited) {
+      delay_inited = true;
+      const char* e = getenv("RIME_PROBE_DELAYS");
+      if (e && *e) {
+        int v = 0, idx = 0;
+        for (const char* q = e; *q && idx < 512; ++q) {
+          if (*q == ',') {
+            delay_tab[idx++] = v;
+            v = 0;
+          } else if (*q >= '0' && *q <= '9') {
+            v = v * 10 + (*q - '0');
+          }
+        }
+        delay_tab[idx++] = v;
+        delay_n = idx;
+      } else {
+        const char* g = getenv("RIME_PROBE_KEY_GAP");
+        if (g && *g) sscanf(g, "%d-%d", &gap_lo, &gap_hi);
+      }
+    }
     {
       char buf[512];
       strncpy(buf, line, sizeof(buf) - 1);
@@ -371,9 +396,31 @@ int main(int argc, char** argv) {
             api->process_key(sid, (int)(unsigned char)*p, 0);
         }
         keys_ok = (int)n;
-      } else if (api->simulate_key_sequence) {
+      } else if (api->simulate_key_sequence && !delay_n && !gap_hi) {
+        // 延时模式优先走下方逐键分支（2026-12-13）：批量 simulate 无法插停顿
         api->simulate_key_sequence(sid, line);
         keys_ok = (int)n;
+      } else if (delay_n || gap_hi) {
+        // 每键延时（2026-12-13 拆音节归因）：组合区连续增长、不 Esc——闲时
+        // 宽缓存跨键存活（行协议的 Esc 会作废 cache_wide）；延时键抓菜单
+        // top1 到 stderr（[kbd N] 文本）。
+        for (size_t i = 0; i < n; i++) {
+          if (api->process_key(sid, (int)(unsigned char)line[i], 0)) keys_ok++;
+          int ms = 0;
+          if (delay_n && (int)i < delay_n) ms = delay_tab[i];
+          else if (gap_hi > 0) ms = gap_lo + rand() % (gap_hi - gap_lo + 1);
+          if (ms > 0) {
+            Sleep(ms);
+            RimeCandidateListIterator kit;
+            memset(&kit, 0, sizeof(kit));
+            const char* top1 = "";
+            if (api->candidate_list_begin(sid, &kit) &&
+                api->candidate_list_next(&kit) && kit.candidate.text)
+              top1 = kit.candidate.text;
+            fprintf(stderr, "[kbd %zu] %s\n", i + 1, top1);
+            api->candidate_list_end(&kit);
+          }
+        }
       } else {
         for (size_t i = 0; i < n; i++) {
           if (api->process_key(sid, (int)(unsigned char)line[i], 0)) keys_ok++;

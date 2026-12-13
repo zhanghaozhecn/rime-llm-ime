@@ -161,12 +161,6 @@ class Beam {
   // config 层（schema sent_beam）钳 [4,8]。未调用时用 Init 的 env 兜底值。
   void SetBeam(int beam);
 
-  // 空闲宽束宽（2026-12-13 转正）：filter 参数应用后调用（schema
-  // llm_rerank/idle_beam 默认 8，0=关；env RIME_LLM_BEAM_IDLEW 覆盖，
-  // 钳 [0,8]）。RunLocked 按键路径的宽缓存优先复用按此值判定（须 >
-  // 当前按键束宽才实际生效）。未调用时 = 关。
-  void SetIdleWide(int width);
-
   // 纠错编辑边开关（2026-12-09 实验）：filter 每键调用；形码/带调/非纯字母
   // 不启用。默认 false（行为与旧版逐位一致）。
   void SetCorrection(bool on);
@@ -211,23 +205,6 @@ class Beam {
                      const std::vector<LatEdge> &lattice,
                      const std::string &base_text, double base_total,
                      double budget_ms, CorrOut *out);
-
-  // ── 空闲宽束宽（2026-12-12 原型 → 2026-12-13 转正，默认 beam8）──
-  // 候选显示后（前台 beam + 纠错 + CE + 排序都完成）调用：后台 worker 以
-  // width（> 当前 sent_beam）继续推进本键码，写独立宽缓存 cache_wide；
-  // 每完成一个位置更新 filled（按位置落检查点），可随时被下一键截断。
-  // 下一键 Collect 入口必须先调 CancelIdleWide()（cancel + join，最多等一个
-  // decode 步）；宽缓存覆盖住安全冻结窗口（common − back）时，下一键用它
-  // 起跑（W 宽冻结前缀），否则回落按键缓存。只支持 unified 上文路径
-  // （ctx_ids/root_logits 非空）。宽度/预算由 filter 传入（schema
-  // llm_rerank/idle_beam 默认 8，0=关；env RIME_LLM_BEAM_IDLEW 覆盖；
-  // RIME_LLM_BEAM_IDLEW_MS 每键后台预算默认 150ms）。
-  void StartIdleWide(const std::string &code, const std::string &ctx,
-                     const std::vector<uint32_t> &ctx_ids,
-                     const std::vector<float> &root_logits,
-                     const std::vector<LatEdge> &lattice, int width,
-                     double budget_ms);
-  void CancelIdleWide();
 
   // 用户词频先验（2026-12-09 用户令）：整句模式 token 边加
   // β·log1p(eff(word, code_slice))——让 beam 组句贴合用户习惯，不新增
@@ -312,9 +289,6 @@ class Beam {
                  const std::vector<LatEdge> *lattice, Result *out,
                  const std::vector<ExtraRow> *extra = nullptr,
                  ExtraOut *extra_out = nullptr);
-
-  // 空闲宽 worker 主体（线程内：持 ctx_mu、只写 cache_wide）。
-  void WideWorkerMain();
 };
 
 // 词典读音推导源快照（vocab 直取版，2026-12-07 GUI 词表校验/生成用；

@@ -18,7 +18,7 @@
 ;               （写组件行 + 方案 llm_rerank 节）决定。
 
 #define MyAppName "小狼毫 LLM 版"
-#define MyAppVer "2026.12.13-4"  ; 同日重打安装包在日期后加 -2…-N 序号（2026-09-11 用户定案，避免同号不同内容）
+#define MyAppVer "2026.12.13-6"  ; 同日重打安装包在日期后加 -2…-N 序号（2026-09-11 用户定案，避免同号不同内容）
 #define MyAppId "{{3F8A2D5C-6B1E-4F9A-8D73-9C2E5B7A1F40}"
 
 [Setup]
@@ -36,6 +36,13 @@ WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 MinVersion=10.0
+; 2026-12-13 -5：不用 Restart Manager 关宿主应用（12.13-4 真机卡死事故）。
+; System32 weasel.dll 被一切开着文本输入的应用加载（Edge/资源管理器等），RM
+; 会列出 msedge.exe 并弹「关闭应用程序」页——点关闭后 Edge（Startup boost/
+; 后台进程树）拒不退出，RmShutdown 循环 = 安装器报错卡死，TSF 复制未完成。
+; 本安装器对占用文件自有处置：改名腾位（PrepareToInstall）+ restartreplace
+; 兜底，宿主旧镜像继续可用、重启宿主应用即换新 → 直接关掉 RM 询问。
+CloseApplications=no
 
 [Languages]
 ; 官方中文翻译（issrc Files/Languages/，2026-08-27 取 main 分支 6.5.0+ 版，
@@ -169,6 +176,11 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselServer.exe', '',
        SW_HIDE, ewWaitUntilTerminated, ec);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselDeployer.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ec);
+  // 2026-12-13 -5：GUI 工具也停——它们是 {app} 载荷，运行中会锁住覆盖复制
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselLLMStudio.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ec);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselLLMDebug.exe', '',
        SW_HIDE, ewWaitUntilTerminated, ec);
 end;
 
