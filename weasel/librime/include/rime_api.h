@@ -562,6 +562,18 @@ RIME_API int RimeLlmAsyncRevision(void);
 //! 的确认要等下一个 LLM 结果落地才生效。
 RIME_API Bool RimeLlmPendingConfirm(void);
 
+//! Length-key ruler (2026-12-13; source UI). When candidate 0 is the LLM
+//! first sentence and the 67890 length-key snapshot is fresh, write the
+//! codepoint span of chars 6-10 as "start,count" (0-based, i.e. "5,count").
+//! The frontend draws that range in a dedicated color, same channel as the
+//! sentence-diff HIGHLIGHTED attributes. False when not applicable (word
+//! mode / pkeys off / stale snapshot / sentence shorter than 6 chars /
+//! candidate 0 text mismatch). Buffers untouched on False.
+//! NOTE: ASCII only -- rime_api.h is compiled by plugin projects without
+//! /utf-8; keep Chinese out of this block.
+RIME_API Bool RimeGetCandidatePkeys(RimeSessionId session_id, int index,
+                                    char* span_buf, size_t span_buf_size);
+
 //! 候选类标（2026-11-27，无头探针 --cls 用）：取当前组合候选列表第 index 条
 //! 的原生 type、span 与联想类。联想类判定与 llm_filter 的 cand_is_completion
 //! 同构：type=="completion" 成立；uniquified/shadow 经 GetGenuineCandidates

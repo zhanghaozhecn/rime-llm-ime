@@ -936,12 +936,15 @@ bool WeaselPanel::_DrawCandidates(CDCHandle& dc, bool back) {
         rect = m_layout->GetCandidateTextRect((int)i);
         if (m_istorepos)
           rect.OffsetRect(0, m_offsetys[i]);
-        // 双句差异字（2026-12-10）：第二句与第一句不同的字用独立颜色
+        // 分色标注（2026-12-10 双句差异字 / 2026-12-13 67890 标尺）：候选 1
+        // 的 HIGHLIGHTED 区间 = 首句第 6-10 字（pkeys_text_color 蓝），
+        // 候选 2 = 与首句不同的字（sent_diff_text_color 红）
+        const int mark_color =
+            (i == 0) ? m_style.pkeys_text_color : m_style.sent_diff_text_color;
         if (!candidates.at(i).attributes.empty() &&
-            COLORNOTTRANSPARENT(m_style.sent_diff_text_color))
+            COLORNOTTRANSPARENT(mark_color))
           _TextOutRuns(rect, text, candidates.at(i).attributes,
-                       candidate_text_color, m_style.sent_diff_text_color,
-                       txtFormat.Get());
+                       candidate_text_color, mark_color, txtFormat.Get());
         else
           _TextOut(rect, text.c_str(), text.length(), candidate_text_color,
                    txtFormat.Get());

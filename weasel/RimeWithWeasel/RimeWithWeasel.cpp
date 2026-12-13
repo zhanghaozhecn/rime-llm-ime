@@ -508,6 +508,21 @@ RimeGetCandidateDiffFn GetCandidateDiffFn() {
   return fn;
 }
 
+// 67890 长度键标尺（2026-12-13）：同上，符号缺失（旧 dll/官方 dll）→
+// 标尺关闭，候选 1 全部原色。
+typedef Bool (*RimeGetCandidatePkeysFn)(RimeSessionId, int, char*, size_t);
+
+RimeGetCandidatePkeysFn GetCandidatePkeysFn() {
+  static RimeGetCandidatePkeysFn fn = []() -> RimeGetCandidatePkeysFn {
+    HMODULE h = GetModuleHandleW(L"rime.dll");
+    if (!h)
+      return nullptr;
+    return (RimeGetCandidatePkeysFn)(void*)GetProcAddress(
+        h, "RimeGetCandidatePkeys");
+  }();
+  return fn;
+}
+
 // "s,c;s,c"（Unicode 码点，0 基）→ 候选 Text 的 wchar 区间（HIGHLIGHTED）
 void AppendDiffAttrs(weasel::Text* text, const char* spans) {
   if (!text || !spans || !spans[0])
@@ -548,6 +563,18 @@ void RimeWithWeaselHandler::_GetCandidateInfo(CandidateInfo& cinfo,
   cinfo.labels.resize(ctx.menu.num_candidates);
   for (int i = 0; i < ctx.menu.num_candidates; ++i) {
     cinfo.candies[i].str = escape_string(u8tow(ctx.menu.candidates[i].text));
+    if (i == 0) {
+      // 67890 长度键标尺（2026-12-13）：候选 1 = LLM 首句时把第 6-10 字
+      // 标成独立颜色（蓝色，可配置 style/pkeys_text_color）——通道与下方
+      // 第二句差异字（sent_diff_text_color 红）完全同构（HIGHLIGHTED
+      // 属性 + _TextOutRuns 分段绘制）。仅显示层，提交不受影响。
+      RimeGetCandidatePkeysFn pfn = GetCandidatePkeysFn();
+      if (pfn) {
+        char pspans[64] = {0};
+        if (pfn(session_id, 0, pspans, sizeof(pspans)) && pspans[0])
+          AppendDiffAttrs(&cinfo.candies[i], pspans);
+      }
+    }
     if (ctx.menu.candidates[i].comment) {
       cinfo.comments[i].str =
           escape_string(u8tow(ctx.menu.candidates[i].comment));
@@ -1516,6 +1543,9 @@ static bool _UpdateUIStyleColor(RimeConfig* config,
     COLOR("hilited_mark_color", style.hilited_mark_color, 0);
     // 双句差异字默认色（2026-12-10）：内部格式 0xAABBGGRR，默认珊瑚红
     COLOR("sent_diff_text_color", style.sent_diff_text_color, 0xff3040e0);
+    // 67890 长度键标尺默认蓝（2026-12-13）：候选 1 第 6-10 字；
+    // 0xffff6600 = RGB(00,66,FF)，配置 style/pkeys_text_color 覆盖
+    COLOR("pkeys_text_color", style.pkeys_text_color, 0xffff6600);
 #undef COLOR
     return true;
   }

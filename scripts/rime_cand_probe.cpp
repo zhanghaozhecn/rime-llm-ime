@@ -78,6 +78,9 @@ int main(int argc, char** argv) {
   GetSentFn get_sent = nullptr;
   typedef void (*SetCtxFn)(RimeSessionId, const char*);
   SetCtxFn set_ctx = nullptr;
+  // RimeSetPrecedingText 无条件加载（2026-12-07 修：此前只在 --cls 分支赋值，
+  // 不带 --cls 时 T 行静默无效——ctx 扫描整轮白跑的直接根因）
+  set_ctx = (SetCtxFn)GetProcAddress(h, "RimeSetPrecedingText");
   if (genjobs)
     cls_mode = true;
   if (cls_mode) {
@@ -88,7 +91,6 @@ int main(int argc, char** argv) {
       return 1;
     }
     get_sent = (GetSentFn)GetProcAddress(h, "RimeGetCandidateSentenceInfo");
-    set_ctx = (SetCtxFn)GetProcAddress(h, "RimeSetPrecedingText");
     fprintf(stderr, "[probe] --cls on (sentence info=%s)\n",
             get_sent ? "yes" : "no");
     if (genjobs && (!get_sent || !set_ctx)) {
@@ -245,11 +247,14 @@ int main(int argc, char** argv) {
         }
         double q1 = now_ms();
         int pos = -1, cnt = 0;
+        char top1[256] = {0};  // 候选第 1 位文本（ta 不区分口径用，2026-12-08）
         RimeCandidateListIterator it2;
         memset(&it2, 0, sizeof(it2));
         if (api->candidate_list_begin(sid, &it2)) {
           while (api->candidate_list_next(&it2)) {
             if (it2.candidate.text) {
+              if (cnt == 0)
+                strncpy(top1, it2.candidate.text, sizeof(top1) - 1);
               if (strcmp(it2.candidate.text, target) == 0) {
                 pos = cnt;
                 cnt++;
@@ -266,17 +271,60 @@ int main(int argc, char** argv) {
           char tb[64];
           int cs = -1, ce = -1, cp = -1;
           if (get_cls(sid, pos, tb, sizeof(tb), &cs, &ce, &cp)) {
-            printf("P\t%s\t%d\t%d\t%.2f\t%.2f\t%s/%d-%d/%d\n", code, pos, cnt,
-                   q1 - q0, q2 - q0, tb, cs, ce, cp);
+            printf("P\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%s/%d-%d/%d\n", code, pos,
+                   cnt, q1 - q0, q2 - q0, top1, tb, cs, ce, cp);
             fflush(stdout);
             continue;
           }
         }
-        printf("P\t%s\t%d\t%d\t%.2f\t%.2f\n", code, pos, cnt, q1 - q0,
-               q2 - q0);
+        printf("P\t%s\t%d\t%d\t%.2f\t%.2f\t%s\n", code, pos, cnt, q1 - q0,
+               q2 - q0, top1);
         fflush(stdout);
         continue;
       }
+    }
+    // 'T<tab>文本' = 直接设置 TSF 上文（真机上文态复现，2026-12-05）
+    if (line[0] == 'T' && line[1] == '\t') {
+      if (set_ctx) set_ctx(sid, line + 2);
+      printf("CTX\t%s\n", line + 2);
+      fflush(stdout);
+      continue;
+    }
+    // 'D<码>' = 打码后输出 67890 标尺跨度（2026-12-13 无头验证）：
+    // D\t<候选1文本>\t<start,count>；不活跃输出 D\t<候选1文本>\t
+    if (line[0] == 'D' && n > 1) {
+      const char* dcode = line + 1;
+      if (api->simulate_key_sequence) api->simulate_key_sequence(sid, dcode);
+      else {
+        for (const char* p = dcode; *p; ++p)
+          api->process_key(sid, (int)(unsigned char)*p, 0);
+      }
+      typedef Bool (*PkeysSpanFn)(RimeSessionId, int, char*, size_t);
+      PkeysSpanFn pkeys_span =
+          (PkeysSpanFn)GetProcAddress(h, "RimeGetCandidatePkeys");
+      // 先枚举前几条候选触发菜单 Prepare/Collect（beam 落地刷新 67890
+      // 快照；快照是懒刷新，不枚举直接查会拿不到）
+      char dtop[512] = {0};
+      {
+        RimeCandidateListIterator itd;
+        memset(&itd, 0, sizeof(itd));
+        if (api->candidate_list_begin(sid, &itd)) {
+          int dn = 0;
+          while (api->candidate_list_next(&itd) && dn < 5) {
+            if (dn == 0 && itd.candidate.text)
+              strncpy(dtop, itd.candidate.text, sizeof(dtop) - 1);
+            dn++;
+          }
+          api->candidate_list_end(&itd);
+        }
+      }
+      char sp[64] = {0};
+      if (pkeys_span && pkeys_span(sid, 0, sp, sizeof(sp)))
+        printf("D\t%s\t%s\n", dtop, sp);
+      else
+        printf("D\t%s\t\n", dtop);
+      fflush(stdout);
+      continue;
     }
     // '!词码' = 打码后空格上屏（建立上下文，供后续 Q 触发 LLM Collect）
     if (line[0] == '!') {
@@ -296,14 +344,40 @@ int main(int argc, char** argv) {
     // 于真实逐键；缺失则回退逐键 process_key。
     // ⚠ 2026-11-23 修：原实现二者都跑（输入被打两遍 → "wo" 的候选变成
     // "窝窝/我我"，Q 行耗时/候选数全部对翻倍码串），改为二选一。
+    // '码1|码2' = 分段打码（段间停 800ms、不 Esc，2026-12-13）：测空闲宽
+    // worker 的「停顿后续打」复用——前段 worker 在停顿内跑完，后段首键
+    // 命中宽冻结前缀（beam: cache ... wide=1）。
     double t0 = now_ms();
     int keys_ok = 0;
-    if (api->simulate_key_sequence) {
-      api->simulate_key_sequence(sid, line);
-      keys_ok = (int)n;
-    } else {
-      for (size_t i = 0; i < n; i++) {
-        if (api->process_key(sid, (int)(unsigned char)line[i], 0)) keys_ok++;
+    {
+      char buf[512];
+      strncpy(buf, line, sizeof(buf) - 1);
+      buf[sizeof(buf) - 1] = 0;
+      char* bar = strchr(buf, '|');
+      if (bar) {
+        *bar = 0;
+        const char* p2 = bar + 1;
+        // 停顿必须在两段之间：前段 worker 在停顿内跑满 budget，后段首键
+        // Collect 命中宽冻结前缀（beam: cache ... wide=1）。
+        if (api->simulate_key_sequence) {
+          api->simulate_key_sequence(sid, buf);
+          Sleep(800);
+          api->simulate_key_sequence(sid, p2);
+        } else {
+          for (const char* p = buf; *p; ++p)
+            api->process_key(sid, (int)(unsigned char)*p, 0);
+          Sleep(800);
+          for (const char* p = p2; *p; ++p)
+            api->process_key(sid, (int)(unsigned char)*p, 0);
+        }
+        keys_ok = (int)n;
+      } else if (api->simulate_key_sequence) {
+        api->simulate_key_sequence(sid, line);
+        keys_ok = (int)n;
+      } else {
+        for (size_t i = 0; i < n; i++) {
+          if (api->process_key(sid, (int)(unsigned char)line[i], 0)) keys_ok++;
+        }
       }
     }
     double t1 = now_ms();

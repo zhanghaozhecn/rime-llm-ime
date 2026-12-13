@@ -286,6 +286,7 @@ struct UIStyle {
   int hilited_comment_text_color;
   int hilited_mark_color;
   int sent_diff_text_color;   // 双句差异字高亮（2026-12-10）
+  int pkeys_text_color;       // 67890 长度键标尺第 6-10 字（2026-12-13）
   int prevpage_color;
   int nextpage_color;
   // per client
@@ -359,6 +360,7 @@ struct UIStyle {
         hilited_comment_text_color(0),
         hilited_mark_color(0),
         sent_diff_text_color(0),
+        pkeys_text_color(0),
         prevpage_color(0),
         nextpage_color(0),
         baseline(0),
@@ -422,6 +424,7 @@ struct UIStyle {
         hilited_comment_text_color != st.hilited_comment_text_color ||
         hilited_mark_color != st.hilited_mark_color ||
         sent_diff_text_color != st.sent_diff_text_color ||
+        pkeys_text_color != st.pkeys_text_color ||
         prevpage_color != st.prevpage_color ||
         nextpage_color != st.nextpage_color);
   }
@@ -506,6 +509,8 @@ void serialize(Archive& ar, weasel::UIStyle& s, const unsigned int version) {
   // 2026-12-10 追加在末尾：旧客户端（未重编的 TSF）按前缀字段读、忽略多余
   // 尾字段；放中间会把后续字段错位。
   ar & s.sent_diff_text_color;
+  // 2026-12-13 追加在末尾（同上：旧客户端按前缀读，尾字段不错位）
+  ar & s.pkeys_text_color;
 }
 
 template <typename Archive>

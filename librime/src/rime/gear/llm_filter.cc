@@ -558,14 +558,19 @@ static int g_sent_beam = 6;        // 组句束宽（2026-12-07 sent_beam 配置
                                    //   仅整句模式消费，钳 [4,8]；默认 6 =
                                    //   2026-12-07 用户性价比定案）
 
-// 空闲宽束宽（2026-12-12 Phase 2 原型，默认关）：显示后 worker 用更宽的
-// 束推进本键码，下一键复用其冻结前缀。RIME_LLM_BEAM_IDLEW = 宽度（0=关）；
-// RIME_LLM_BEAM_IDLEW_MS = 每键后台预算（默认 150ms）。
+// 空闲宽束宽（2026-12-12 原型 → 2026-12-13 转正，默认 8）：显示后 worker
+// 用更宽的束推进本键码，下一键复用其冻结前缀。schema llm_rerank/idle_beam
+//（0=关）；env RIME_LLM_BEAM_IDLEW 覆盖（0=关）；RIME_LLM_BEAM_IDLEW_MS =
+// 每键后台预算（默认 150ms）。钳 [0,8]，须 > g_sent_beam 才实际起 worker。
+static int g_idle_beam = 8;
 static int idle_wide_width() {
-  static const int v = [] {
+  static const int envv = [] {
     const char *e = getenv("RIME_LLM_BEAM_IDLEW");
-    return (e && *e) ? atoi(e) : 0;
+    return (e && *e) ? atoi(e) : -1;   // 未设置 → 用 schema/默认
   }();
+  int v = envv >= 0 ? envv : g_idle_beam;
+  if (v < 0) v = 0;
+  if (v > 8) v = 8;
   return v;
 }
 static double idle_wide_budget_ms() {
@@ -606,6 +611,9 @@ struct LlmParamSet {
   bool has_ce_cands = false;     int ce_cands = 10;   // 旧键：解析保留、不再生效
   // 2026-12-07：组句束宽 sent_beam（仅整句模式消费，直通后唯一 LLM 成本）。
   bool has_sent_beam = false;    int sent_beam = 6;
+  // 2026-12-13：空闲宽束宽 idle_beam（显示后 worker 宽度，为下一键准备
+  // 冻结前缀；0=关，默认 8；env RIME_LLM_BEAM_IDLEW 覆盖）。
+  bool has_idle_beam = false;    int idle_beam = 8;
   bool has_cpu_cores = false;    int cpu_cores = 4;
   bool has_debug_fusion = false; bool debug_fusion = false;
   // 2026-12-08：形码方案（用户勾选）——词典不做繁→简归一化、不套异形词表。
@@ -696,6 +704,11 @@ static void llm_apply_params() {
               }();
   if (g_sent_beam < 4) g_sent_beam = 4;
   if (g_sent_beam > 8) g_sent_beam = 8;
+  // 空闲宽束宽（2026-12-13 转正默认 8）：方案缺键回落默认 8（env 覆盖在
+  // idle_wide_width() 内解析）；消费经 Beam::SetIdleWide（模型 ready 后）。
+  g_idle_beam = s.has_idle_beam ? s.idle_beam : 8;
+  if (g_idle_beam < 0) g_idle_beam = 0;
+  if (g_idle_beam > 8) g_idle_beam = 8;
   g_n_threads = s.has_cpu_cores ? s.cpu_cores : 4;
   // cap threads at hardware cores: 低核机器不应超订（变慢 + 每线程额外内存）
   unsigned hw = std::thread::hardware_concurrency();
@@ -3419,6 +3432,9 @@ static void load_model_async() {
     // 模型重建：beam 镜像清零，首键由代次检查全量重灌（2026-12-09）。
     g_beam_uf_gen = -1;
     rime_llm_beam::Beam::Instance().SetBeam(g_sent_beam);
+    // 空闲宽束宽（2026-12-13 转正默认 8）：与按键束宽同源注入（RunLocked
+    // 的宽缓存优先复用按此值判定）。
+    rime_llm_beam::Beam::Instance().SetIdleWide(idle_wide_width());
 
     g_loaded_from = g_model_path;  // 供路径变更检测（load_model_async 头部）
     g_loaded.store(true);
@@ -10603,6 +10619,11 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
       p.has_sent_beam = true;
       p.sent_beam = v < 4 ? 4 : (v > 8 ? 8 : v);
     }
+    // 空闲宽束宽（2026-12-13 idle_beam）：0=关，缺省 8；钳 [0,8]
+    if (config->GetInt("llm_rerank/idle_beam", &v)) {
+      p.has_idle_beam = true;
+      p.idle_beam = v < 0 ? 0 : (v > 8 ? 8 : v);
+    }
     if (config->GetInt("llm_rerank/cpu_cores", &v)) { p.has_cpu_cores = true; p.cpu_cores = v; }
     // bool b 复用上方 enabled/debug_fusion 的声明（同作用域）
     // 整句模式（2026-11-22 取代 two_code_sentence）：新键优先；旧键只在新键
@@ -11723,5 +11744,51 @@ extern "C" RIME_API Bool RimeGetCandidateDiff(RimeSessionId session_id,
   if (out.size() + 1 > span_buf_size)
     return False;
   memcpy(span_buf, out.c_str(), out.size() + 1);
+  return True;
+}
+
+// 67890 长度键标尺（2026-12-13，源码版 UI）：候选 1 = LLM 首句且 67890
+// 快照活跃时，把「第 6-10 字」的码点区间写成 "start,count"（0 基，即
+// "5,min(5,n-5)"），前端用独立颜色绘制（同第二句差异字的 HIGHLIGHTED
+// 属性通道——长度键 6-0 的视觉标尺）。句长 <6 或候选 1 非快照首句 →
+// False。与 RimeGetCandidateDiff 同模式：session 菜单实读 + 快照比对。
+extern "C" RIME_API Bool RimeGetCandidatePkeys(RimeSessionId session_id,
+                                               int index, char *span_buf,
+                                               size_t span_buf_size) {
+  using namespace rime;
+  if (!span_buf || span_buf_size == 0)
+    return False;
+  span_buf[0] = 0;
+  if (index != 0)
+    return False;
+  std::string top;
+  {
+    std::lock_guard<std::mutex> lk(g_pkeys_mu);
+    if (!g_pkeys_on || g_pkeys_snap_gen != g_pkeys_gen || g_pkeys_top.empty())
+      return False;
+    top = g_pkeys_top;
+  }
+  an<Session> session(Service::instance().GetSession(session_id));
+  if (!session)
+    return False;
+  Context *ctx = session->context();
+  if (!ctx || !ctx->HasMenu())
+    return False;
+  auto cand = ctx->composition().back().menu->GetCandidateAt(0);
+  if (!cand)
+    return False;
+  if (cand->text() != top)
+    return False;
+  std::vector<uint32_t> ca;
+  if (!utf8_to_codepoints(top, &ca))
+    return False;
+  const int n = (int)ca.size();
+  if (n < 6)
+    return False;
+  const int count = n >= 10 ? 5 : n - 5;
+  const int need = 12;  // "5,5" + NUL
+  if ((size_t)need > span_buf_size)
+    return False;
+  snprintf(span_buf, span_buf_size, "5,%d", count);
   return True;
 }

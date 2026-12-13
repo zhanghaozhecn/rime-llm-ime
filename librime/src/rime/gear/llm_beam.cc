@@ -612,6 +612,9 @@ struct Beam::Impl {
   }
   bool wide_running = false;
   int wide_budget_ms = 150;
+  // 按键路径宽缓存优先复用的束宽（SetIdleWide；0 = 关）。值来自 filter 的
+  // schema llm_rerank/idle_beam（默认 8）/env RIME_LLM_BEAM_IDLEW 覆盖。
+  int idle_wide = 0;
   // worker 参数（StartIdleWide 拷贝；filter 的 lattice/root 生命周期只到本键）
   struct WideJob {
     std::string code;
@@ -1186,7 +1189,7 @@ bool Beam::CorrectionRun(const std::string &code, const std::string &ctx,
 }
 
 // ────────────────────────────────────────────────────────────
-// 空闲宽束宽（2026-12-12 Phase 2 原型，RIME_LLM_BEAM_IDLEW，默认关）
+// 空闲宽束宽（2026-12-12 Phase 2 原型 → 2026-12-13 转正，默认 beam8）
 //   候选显示后（前台 beam6 + 纠错 + CE + 排序都已完成）起一个 worker，
 //   以 width > beam 继续推进本键码；每完成一个位置 flushed 到 cache_wide
 //   （filled = 已完成位置数）。下一键 Collect 入口 CancelIdleWide()：
@@ -1352,6 +1355,16 @@ void Beam::SetBeam(int beam) {
   if (!s.ctx_mu) return;
   std::lock_guard<std::mutex> lk(*s.ctx_mu);
   s.beam = beam;
+}
+
+void Beam::SetIdleWide(int width) {
+  if (!impl_) return;
+  Impl &s = *impl_;
+  if (width < 0) width = 0;
+  if (width > 8) width = 8;   // 与 sent_beam 同域（beam8 顶格）
+  if (!s.ctx_mu) return;
+  std::lock_guard<std::mutex> lk(*s.ctx_mu);
+  s.idle_wide = width;
 }
 
 // 纠错编辑边开关（2026-12-09 实验）：只改标志，不加锁（filter 每键同线程调用；
@@ -1969,12 +1982,10 @@ bool Beam::RunLocked(const std::string &code,
   int reuse_until = 0;
   int reuse_common = 0;
   BeamCache &cache = s.cache;
-  // 空闲宽束宽（2026-12-12）：worker 只读 cache_wide；按键路径在宽缓存覆盖
-  // 住安全冻结窗口时优先用它（W 宽的冻结前缀，质量 ≥ 纯 beam_eff 前缀）。
-  static const int idle_w = [] {
-    const char *e = getenv("RIME_LLM_BEAM_IDLEW");
-    return (e && *e) ? atoi(e) : 0;
-  }();
+  // 空闲宽束宽（2026-12-12 原型 → 2026-12-13 转正默认 8）：worker 只读
+  // cache_wide；按键路径在宽缓存覆盖住安全冻结窗口时优先用它（W 宽的冻结
+  // 前缀，质量 ≥ 纯 beam_eff 前缀）。宽度由 filter 经 SetIdleWide 注入。
+  const int idle_w = s.idle_wide;
   BeamCache *sel = &cache;
   {
     // 候选缓存 → 安全窗口；命中时写 reuse_until/reuse_common 并选中 sel。
