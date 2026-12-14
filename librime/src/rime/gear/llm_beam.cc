@@ -1343,6 +1343,32 @@ bool Beam::SupportsReading(const std::string &text,
   return false;
 }
 
+int Beam::SingleCharExactReading(const std::string &text,
+                                 const std::string &slice) const {
+  if (!impl_ || !ready_.load()) return -1;
+  Impl &s = *impl_;
+  if (text.empty() || slice.empty()) return -1;
+  std::lock_guard<std::mutex> lk(s.sup_mu);
+  auto it = s.sup.find(text);
+  if (it == s.sup.end()) return -1;
+  bool prefix = false;
+  for (const auto &rd : it->second) {
+    std::string cat;
+    for (const auto &sy : rd) cat += sy;
+    if (cat == slice) return 1;
+    // 仅「读音与 slice 互为前缀」才判前缀简拼/双拼形态（tier1）；
+    // 表里有该字但读音对不上（引擎独有 0% 读音/异读）→ -1 不判，避免
+    // 把引擎合法候选误沉到 tier1。
+    if (cat.size() > slice.size() &&
+        cat.compare(0, slice.size(), slice) == 0)
+      prefix = true;
+    if (slice.size() > cat.size() &&
+        slice.compare(0, cat.size(), cat) == 0)
+      prefix = true;
+  }
+  return prefix ? 0 : -1;
+}
+
 // 2026-12-08 只改先验、不换表（全拼类方案）：walk 现有 trie，按 (音节路径,
 // tid) 覆盖 priors。trie 结构与 syls 不动、缓存不动——行为变化只来自路径分。
 bool Beam::ApplyPriors(const std::vector<LexEntry> &entries) {

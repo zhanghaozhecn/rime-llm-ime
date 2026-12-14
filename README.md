@@ -1,5 +1,33 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-14 已发版 v2026.12.14-4（句/词排序收口二轮 + 安装器错误代码 5 修复）**——
+> - **单字 tier 无表 fallback**：`Beam::SingleCharExactReading(text, slice)`
+>   （1=整读 / 0=读音与 slice 互为前缀 / -1=不判），修复 rime_ice 没有
+>   `syll_chars.tsv` 时 tier 恒 0；表存在仍用 `syll_judge`；
+>   `RIME_LLM_TIER_FALLBACK=0` / `RIME_LLM_EXACT_TIER=0` 关。
+> - **排序触发解耦 rank_words**：删除 `&& !beam_res.rank_words.empty()` 门；
+>   beam 成功即执行 span→comp→tier→cov→CE→引擎序。
+> - **CESTEPS 默认 3→2 + 加权 CE 唯一真源**：`ce_weighted_sum()` 统一
+>   free path / CE1 / batch / 句子 comment；45 词 contextual bench +
+>   10 长句 fresh-process 对照 2 vs 3 菜单 0/55 差异、top1 全同。
+> - **CE 补算 cap 32 保持 + 注入词优先**：32 vs 64/128 仅 2/45 深位变化且
+>   批耗时 +18%，保持 32；补算候选按注入词（`llm_oov`/`ngram_group`/
+>   `llm_prefix`）优先截断，修复注入词被队列挤掉永远 cov=0。
+> - **无上文严格引擎序实验否决**：严格短接 comparator 会把 OOV/组句注入词
+>   落到全菜单尾部（`金体/晋体` 案例）；保持 span→comp→tier 结构键 + 同层
+>   引擎序。
+> - **上下文门同源**：`ctx_useful` 改用 `beam_ctx_keep` 实际 token 字符数
+>   >1；调试模式记录 raw ctx>1 但 CE 关的 legacy/no-root。
+> - **调试 comment** 直通模式真实加载 CE 偏置/字-音节表（b 不再恒 0）；
+>   `istop` 的 `*` 去掉 ce_on 门；`sdump_h` 补齐格式串。
+> - **安装器修复**：`PrepareToInstall` 先对 `{app}` 全部载荷 `RenameAside`
+>   改名腾位（TSF 宿主加载 `weaselx64.dll` 时 DeleteFile 返回错误代码 5，
+>   RenameFile 可成功）+ `restartreplace` 兜底；`KillServer` 补停
+>   WeaselLLMSetup/WeaselSetup；`CleanOld` 覆盖全部载荷及 `.llm_old1..8`。
+> - 载荷 rime.dll **`5050655f`**；setup 16,360,634 B sha1 `dfaed337`；
+>   插件同批 `94e08e9f` + lua。细节 `memory/wiki10000-console-20261212.md`
+>   §7l。
+>
 > **2026-12-11 已发版 v2026.12.11-5（纠错自信度门 + CE2 + 空闲宽原型）**——
 > - **纠错门控改自信度门**：旧「码不可覆盖才纠错」对可覆盖型 typo
 >   （`jintiandetinaqi` = `jin|tian|de|ti|na|qi`）失效；改为 beam 整句置

@@ -267,6 +267,13 @@ class Beam {
   // 反映字频不反映读音可能，实测会把 还 顶到 xuan 第 2）。无实例 → true。
   bool SupportsReading(const std::string &text, const std::string &slice) const;
 
+  // 2026-12-14 单字整读 fallback（无 syll_chars.tsv 的方案，如 rime_ice）：
+  // 1 = 表内该文本存在且读音拼接恰等于 slice（整读）；0 = 读音与 slice 互
+  // 为前缀（前缀简拼/双拼形态 → tier1）；-1 = 未就绪/表内无该文本/读音
+  // 对不上（不判 tier，保持引擎序）。
+  int SingleCharExactReading(const std::string &text,
+                             const std::string &slice) const;
+
   // 2026-12-07 整句非规范形惩罚：文本 n-gram 后缀命中即扣（负值）。
   // 2026-12-08 起被词形转换取代（生成端不再发 N 行）；机制保留供 A/B。
   // 由 filter 在词典/先验表就绪后调用；空表 = 关闭。

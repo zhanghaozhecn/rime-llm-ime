@@ -18,7 +18,7 @@
 ;               （写组件行 + 方案 llm_rerank 节）决定。
 
 #define MyAppName "小狼毫 LLM 版"
-#define MyAppVer "2026.12.14-2"  ; 同日重打安装包在日期后加 -2…-N 序号（2026-09-11 用户定案，避免同号不同内容）
+#define MyAppVer "2026.12.14-4"  ; 同日重打安装包在日期后加 -2…-N 序号（2026-09-11 用户定案，避免同号不同内容）
 #define MyAppId "{{3F8A2D5C-6B1E-4F9A-8D73-9C2E5B7A1F40}"
 
 [Setup]
@@ -64,7 +64,10 @@ Root: HKLM; Subkey: "Software\WOW6432Node\Rime\Weasel"; ValueType: string; Value
 ; + 数据目录 + TSF 应急修复 + 方案接入助手（schema_add.ps1，幂等插入/剥离
 ; llm_filter，跨版自动转换）。bench_threads.exe 落在 {app} 下一层，
 ; WeaselLLMSetup.exe 按**同目录**找它（GUI『实测线程数』按钮）。
-Source: "source\*"; DestDir: "{app}"; Flags: ignoreversion
+; 2026-12-14：应用目录 weaselx64.dll/weasel32.dll 被 TSF 宿主进程加载，
+; DeleteFile 会报错误代码 5（拒绝访问）——PrepareToInstall 先改名腾位；
+; restartreplace 仍作兜底（改名失败时排队重启替换，不弹错误中止）。
+Source: "source\*"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "repair_tsf.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "schema_add.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\data\*"; DestDir: "{app}\data"; Flags: recursesubdirs ignoreversion; Excludes: "rime_llm\*"
@@ -182,6 +185,11 @@ begin
        SW_HIDE, ewWaitUntilTerminated, ec);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselLLMDebug.exe', '',
        SW_HIDE, ewWaitUntilTerminated, ec);
+  // 2026-12-14：配置控制台与注册工具也停（运行中会锁住 {app} 自身 exe）。
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselLLMSetup.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ec);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im WeaselSetup.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ec);
 end;
 
 // 系统 TSF DLL 改名腾位：加载中的镜像可改名（实测），旧进程继续用旧镜像；
@@ -225,15 +233,23 @@ end;
 procedure CleanOld(dir: string);
 var
   names: array of String;
-  i: Integer;
+  i, j: Integer;
+  p: string;
 begin
   names := ['rime.dll', 'WeaselServer.exe', 'WeaselDeployer.exe', 'opencc.dll',
             'vcomp140.dll', 'weaselx64.dll', 'weasel32.dll', 'WeaselLLMSetup.exe',
-            'WeaselLLMDebug.exe', 'WeaselLLMStudio.exe'];
+            'WeaselLLMDebug.exe', 'WeaselLLMStudio.exe', 'WeaselSetup.exe',
+            'WinSparkle.dll', 'bench_threads.exe', 'beam_bench.exe'];
   for i := 0 to GetArrayLength(names) - 1 do
-    if FileExists(dir + '\' + names[i] + '.llm_old') then
-      if not DeleteFile(dir + '\' + names[i] + '.llm_old') then
-        Log(Format('llm_old busy, kept: %s', [names[i]]));
+    for j := 0 to 8 do begin
+      if j = 0 then
+        p := dir + '\' + names[i] + '.llm_old'
+      else
+        p := dir + '\' + names[i] + '.llm_old' + IntToStr(j);
+      if FileExists(p) then
+        if not DeleteFile(p) then
+          Log(Format('llm_old busy, kept: %s', [p]));
+    end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -242,6 +258,25 @@ begin
   KillServer();
   Sleep(1500);
   CleanOld(ExpandConstant('{app}'));
+  // 2026-12-14：应用目录载荷先改名腾位。weaselx64.dll / weasel32.dll 由
+  // TSF 宿主（explorer/Edge/ZCode 等）加载，文件被映射为映像时 DeleteFile
+  // 返回拒绝访问（错误代码 5），但 RenameFile 可成功（实测，与系统位同名
+  // 策略）——旧宿主继续用旧映像，新文件就位后新宿主加载新版。其余载荷也
+  // 一并腾位，避免服务/工具进程重启窗口中的偶发占用。
+  RenameAside(ExpandConstant('{app}\rime.dll'));
+  RenameAside(ExpandConstant('{app}\WeaselServer.exe'));
+  RenameAside(ExpandConstant('{app}\WeaselDeployer.exe'));
+  RenameAside(ExpandConstant('{app}\opencc.dll'));
+  RenameAside(ExpandConstant('{app}\vcomp140.dll'));
+  RenameAside(ExpandConstant('{app}\weaselx64.dll'));
+  RenameAside(ExpandConstant('{app}\weasel32.dll'));
+  RenameAside(ExpandConstant('{app}\WeaselLLMSetup.exe'));
+  RenameAside(ExpandConstant('{app}\WeaselSetup.exe'));
+  RenameAside(ExpandConstant('{app}\WinSparkle.dll'));
+  RenameAside(ExpandConstant('{app}\bench_threads.exe'));
+  RenameAside(ExpandConstant('{app}\beam_bench.exe'));
+  RenameAside(ExpandConstant('{app}\WeaselLLMDebug.exe'));
+  RenameAside(ExpandConstant('{app}\WeaselLLMStudio.exe'));
   // 系统位改名腾位无条件执行（2026-08-31 修，配套 [Files] 去 IsUpgrade）：
   // 从官方版卸载切换的机器 TSF 注册键缺失（误判全新）但 System32 残留
   // 官方 DLL——必须腾位才能放入我们的构建。RenameAside 对不存在文件是

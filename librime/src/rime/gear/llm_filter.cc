@@ -510,6 +510,39 @@ static double g_freq_beta = 14.0;
 static constexpr double kCeW[4] = {1.0, 1.10, 0.60, 0.45};
 static constexpr double kCeTailW = 0.20;
 
+// 整句词排序 CE 步数（2026-12-14 收口实验后默认 2）：树模型已删（12-14-2），
+// 12-13 设 3 的唯一理由（逐词选择树训练/服务同口径 ce1-3 特征）消失；
+// 45 词 context 基准 + 10 长句 fresh-process 对照：CESTEPS=2 vs 3 菜单
+// 0/55 差异、top1 全同，省一步 decode（约 6–9ms/键）；
+// RIME_LLM_SENT_CESTEPS=3/4 可回退 A/B。
+static int sent_ce_steps() {
+  static const int v = [] {
+    const char *e = getenv("RIME_LLM_SENT_CESTEPS");
+    int x = e ? atoi(e) : 2;
+    if (x < 0) x = 0;
+    if (x > 4) x = 4;
+    return x;
+  }();
+  return v;
+}
+static int sent_ce_formula_steps() {
+  const int s = sent_ce_steps();
+  return s > 0 ? s : 3;   // CESTEPS=0 关补算时保持旧 3 步式（A/B 兼容）
+}
+
+// 加权 CE 唯一真源（2026-12-14 修）：路径前缀/单 token/批补算/sentence
+// comment 同式；steps 截断，超出按 kCeTailW 线性尾项。旧实现路径前缀
+// 硬编码 CE3 权重而 score_batch 按 ce_steps 截断 → CESTEPS=2 两来源不一致。
+static double ce_weighted_sum(const std::vector<double> &ces, int nt,
+                              int steps) {
+  double ce = 0.0;
+  const int use = (std::min)(nt, (std::min)(steps, 4));
+  for (int k = 0; k < use && k < (int)ces.size(); k++)
+    ce += kCeW[k] * ces[(size_t)k];
+  if (nt > steps) ce += kCeTailW * (double)(nt - steps);
+  return ce;
+}
+
 
 // debug_fusion 诊断 (2026-09-03 插件版先行、本文件移植): true = 逐块记录
 // 评分→词频融合→词长加成全过程写 rime_llm_debug.txt (与插件版同名同格式;
@@ -3874,6 +3907,30 @@ static bool syll_judge(const std::map<std::string, std::string> &syl,
   return false;
 }
 
+// 单字整读层 fallback（2026-12-14）：syll_chars.tsv 缺失时（如当前生产
+// rime_ice 方案）改用 beam 词表读音判定——读音拼接恰等于 span 为整读
+// （tier0）；读音与 slice 互为前缀（前缀简拼/双拼形态）→ tier1；表里无
+// 该文本 / 读音对不上（引擎独有读音）/ 未就绪 → 不判（tier0，保持引擎
+// 序）。表存在时仍以 syll_judge 为准。
+static bool single_char_tier_penalty(
+    const std::map<std::string, std::string> *syl,
+    const std::string &text, const std::string &slice) {
+  if (syl) {
+    std::string key;
+    return !syll_judge(*syl, text, slice, &key);
+  }
+  static const bool fb_on = [] {
+    const char *t = getenv("RIME_LLM_EXACT_TIER");
+    if (t && t[0] == '0' && t[1] == '\0') return false;
+    const char *e = getenv("RIME_LLM_TIER_FALLBACK");
+    return !(e && e[0] == '0');
+  }();
+  if (!fb_on) return false;
+  const int m = rime_llm_beam::Beam::Instance().SingleCharExactReading(text,
+                                                                        slice);
+  return m == 0;
+}
+
 // 单字候选是否为「不完整音节」（前缀简拼 / 纠错）：1 字档首选与自动前缀
 // 确认都要跳过它（2026-11-26 用户定案②）。无表 / 非单字 / span 异常 → false。
 static bool cand_is_prefix_only(const std::string &text, size_t start,
@@ -7192,12 +7249,8 @@ void LlmRerankTranslation::Collect() {
         std::string ce = "-";
         if (k == 0 && !beam_res.paths.empty()) {
           const auto &pr = beam_res.paths[0];
-          const size_t nt = pr.ces.size();
-          double v = 0.0;
-          if (nt >= 1) v += pr.ces[0];
-          if (nt >= 2) v += 1.10 * pr.ces[1];
-          if (nt >= 3) v += 0.60 * pr.ces[2];
-          if (nt > 3) v += 0.20 * (double)(nt - 3);
+          const double v = ce_weighted_sum(pr.ces, (int)pr.ces.size(),
+                                           sent_ce_formula_steps());
           char cb[24];
           snprintf(cb, sizeof(cb), "%.2f", v);
           ce = cb;
@@ -7851,12 +7904,12 @@ void LlmRerankTranslation::Collect() {
   async_harvest();
 
   if (sent_on && g_sent_engine_order) {
-    // ═══ 整句引擎原生直通（2026-12-06 用户定案）═══
-    // beam 组句 + 自信前缀已完成置顶合并（allc = beam 候选 + 引擎原序其余
-    // 候选）；无层1 词频、无准入窗切分、无 CE 评分、无融合分排序、无 span
-    // 显示序重排——候选按引擎原序原范围整体透传（candidates_ 全量，tail
-    // 空）。W 行 flags=nofreq（研究侧剔 CE 算术）。S|engine_order 供调试
-    // 窗识别。字词模式与本分支无关（sent_on=false 走原准入/评分管线）。
+    // ═══ 整句引擎原生直通（2026-12-06 用户定案；2026-12-14 收口注释）═══
+    // beam 组句 + 句槽已完成置顶合并（allc = beam 候选 + 引擎原序其余候选）；
+    // 此处跳过层1词频/准入窗/旧融合管线——候选按引擎原序进入最终装配块，
+    // 再由下方的层内排序块（span/comp/tier/CE）整理（无上文时 CE 关、
+    // 同结构层内保持引擎序）。W 行 flags=nofreq 表示无层1词频融合，不代表
+    // 词层 CE 未计算。S|engine_order 供调试窗识别。字词模式与本分支无关。
     for (size_t i = 0; i < allc.size(); i++)
       candidates_.push_back(allc[i]);
     window_vec = texts_of(candidates_, 20);
@@ -9793,22 +9846,20 @@ void LlmRerankTranslation::Collect() {
       std::vector<char> tier1(seq.size(), 0);   // 1 = 前缀简拼 / 纠错
       {
         const std::map<std::string, std::string> *syl = nullptr;
-        if (syll_chars_table(&syl)) {
-          for (size_t i = 0; i < seq.size(); i++) {
-            if (utf8_len(seq[i]->text()) != 1)
-              continue;
-            const long long s = (long long)seq[i]->start();
-            const long long e = (long long)seq[i]->end();
-            const long long s0 = s - (long long)seg_start_;
-            const long long e0 = e - (long long)seg_start_;
-            if (s0 < 0 || e0 <= s0 || (size_t)e0 > input_.size())
-              continue;
-            std::string key;
-            if (!syll_judge(*syl, seq[i]->text(),
-                            input_.substr((size_t)s0, (size_t)(e0 - s0)),
-                            &key))
-              tier1[i] = 1;
-          }
+        syll_chars_table(&syl);
+        for (size_t i = 0; i < seq.size(); i++) {
+          if (utf8_len(seq[i]->text()) != 1)
+            continue;
+          const long long s = (long long)seq[i]->start();
+          const long long e = (long long)seq[i]->end();
+          const long long s0 = s - (long long)seg_start_;
+          const long long e0 = e - (long long)seg_start_;
+          if (s0 < 0 || e0 <= s0 || (size_t)e0 > input_.size())
+            continue;
+          if (single_char_tier_penalty(
+                  syl, seq[i]->text(),
+                  input_.substr((size_t)s0, (size_t)(e0 - s0))))
+            tier1[i] = 1;
         }
       }
       std::vector<long long> span(seq.size(), 0);
@@ -9843,7 +9894,7 @@ void LlmRerankTranslation::Collect() {
       for (size_t i : di)
         out.push_back(seq[i]);
     } else if (g_sentence_mode && g_sent_engine_order && g_sent_wordrank &&
-               beam_ok && !beam_res.rank_words.empty()) {
+               beam_ok) {
       // 层内 beam 排序（2026-12-09 用户令；2026-12-10 扩到全窗口）：
       // **类型分层仍是第一优先级**——span（覆盖输入字符数）降序 → 同 span
       // 精确在联想/补全前 → 单字整读在前缀简拼/纠错前；**层间顺序不变**，
@@ -9900,25 +9951,30 @@ void LlmRerankTranslation::Collect() {
         const char *e = getenv("RIME_LLM_SENT_NOC_CE");
         return e && e[0] == '1';
       }();
-      const bool ctx_useful = utf8_len(normalize_ctx(ctx_)) > 1;
+      // 2026-12-14 收口：上下文门与 beam 的实际锚规则同源——直接用 beam
+      // 实际用的 ctx token（无/单字上下文时 ctx_ids_with_conf 返回「。」
+      // 锚，字符数 1 → false；legacy 无根行时 beam_ctx_keep 空 → 同样
+      // false，不再出现「CE 开了却没有根 logits」的静默不一致）。
+      const bool ctx_useful =
+          !beam_ctx_keep.empty() &&
+          utf8_chars(tokens_piece(beam_ctx_keep).c_str()).size() > 1;
       const bool ce_on = free_ce && (ctx_useful || noc_ce);
+      if (g_debug_fusion && free_ce && !ctx_useful && !noc_ce &&
+          utf8_len(normalize_ctx(ctx_)) > 1)
+        log_msg("ce: off (beam ctx anchor/legacy no-root) raw_ctx_chars=%d "
+                "code='%s'", (int)utf8_len(normalize_ctx(ctx_)),
+                input_.c_str());
       // 2026-12-10 用户令：CE2 不再绑 OOV 条件，未覆盖的 2+ token 候选尽量
-      // 都补。2026-12-11 用户令默认 3→2（CE3 消融零收益）；2026-12-13 用户令
-      // 回**默认 3**：逐词选择树训练/服务同口径，候选词 CE 一二三全算
+      // 都补；步数见 sent_ce_steps()（2026-12-14 实验后默认 2）。
       // （2=只收 2-token，3/4 收全部 2+ token，见下方队列条件）。
-      static const int ce_fill_steps = [] {
-        const char *e = getenv("RIME_LLM_SENT_CESTEPS");
-        int v = e ? atoi(e) : 3;
-        if (v < 0) v = 0;
-        if (v > 4) v = 4;
-        return v;
-      }();
+      const int ce_fill_steps = sent_ce_steps();
       static const size_t ce_fill_maxq = [] {
         const char *e = getenv("RIME_LLM_SENT_CE_MAXQ");
         int v = e ? atoi(e) : 32;
         if (v < 0) v = 0;
         return (size_t)v;
       }();
+      const int ce_formula_steps = sent_ce_formula_steps();
       // 0 成本近似（2026-12-10 实验）：多 token 未覆盖候选按「逐 token CE1
       // 加权和」估 CE（根行分布，忽略词内条件）——验证能否替代批量 decode。
       static const bool ce1_sum = [] {
@@ -9976,6 +10032,15 @@ void LlmRerankTranslation::Collect() {
         std::vector<char> inq(seq.size(), 0);     // 进 CE 补算队列（dump 诊断）
         std::vector<std::vector<llama_token>> ce_fill_toks;  // CE2+ 补算队列
         std::vector<size_t> ce_fill_idx;
+        // 2026-12-14 收口：CE 补算候选先全部攒起，再按优先级截断 maxq——
+        // 注入词（llm_oov / ngram_group，引擎没有、排 seq 尾部）优先拿
+        // CE 证据，避免队列被引擎候选占满后永远 cov=0；不增 decode 行数。
+        struct CeFillCand {
+          std::vector<llama_token> toks;
+          size_t idx;
+          int prio;   // 0 = 注入候选优先，1 = 引擎候选
+        };
+        std::vector<CeFillCand> ce_fill_pending;
         // CE 分量（2026-12-10 LTR 扩展特征）：免费路径/根行 CE1/批量补算
         // 三来源原始分量；cesrc = 0 免费·根行 / 1 补算 / 2 无证据。
         std::vector<std::array<double, 5>> cec(seq.size());
@@ -9984,8 +10049,7 @@ void LlmRerankTranslation::Collect() {
         for (size_t i = 0; i < seq.size(); i++) {
           const an<Candidate> &c = seq[i];
           comp[i] = cand_is_completion(c) ? 1 : 0;
-          if (ce_on && !top_text.empty() && c->text() == top_text)
-            istop[i] = 1;
+          if (!top_text.empty() && c->text() == top_text) istop[i] = 1;
           const long long s = (long long)c->start();
           const long long e = (long long)c->end();
           // span 不可用（无 start/_end 的候选）→ 退回字数（同 11-27 显示序）
@@ -10003,16 +10067,14 @@ void LlmRerankTranslation::Collect() {
             hit[i] = 1;
             rankv[i] = it->second;
           }
-          if (syl && utf8_len(c->text()) == 1) {
+          if (utf8_len(c->text()) == 1) {
             const long long s0 = s - (long long)seg_start_;
             const long long e0 = e - (long long)seg_start_;
-            if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size()) {
-              std::string key;
-              if (!syll_judge(*syl, c->text(),
-                              input_.substr((size_t)s0, (size_t)(e0 - s0)),
-                              &key))
-                tier[i] = 1;
-            }
+            if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
+                single_char_tier_penalty(
+                    syl, c->text(),
+                    input_.substr((size_t)s0, (size_t)(e0 - s0))))
+              tier[i] = 1;
           }
           // CE 证据（仅同起点候选：跨起点的 CE 依赖前序词，不可比）：
           // 路径前缀 → 免费全式；单 token → 根行 CE1；其余 2+ token 攒批。
@@ -10051,13 +10113,8 @@ void LlmRerankTranslation::Collect() {
               if (hitp >= 0) {
                 const auto &pr = beam_res.paths[(size_t)hitp];
                 const int n = (int)toks.size();
-                double ce = 0.0;
-                if (n >= 1) ce += pr.ces[0];
-                if (n >= 2) ce += 1.10 * pr.ces[1];
-                if (n >= 3) ce += 0.60 * pr.ces[2];
-                if (n > 3) ce += 0.20 * (double)(n - 3);
                 cov[i] = 1;
-                cev[i] = ce;
+                cev[i] = ce_weighted_sum(pr.ces, n, ce_formula_steps);
                 for (size_t k = 0; k < 3 && k < pr.ces.size(); k++)
                   cec[i][k] = pr.ces[k];
                 cesrc[i] = 0;
@@ -10082,20 +10139,20 @@ void LlmRerankTranslation::Collect() {
                 // unk 同 CE1 分支排除（2026-12-14）。
                 double ce = 0.0;
                 const size_t nt = toks.size();
-                for (size_t kk = 0; kk < nt; kk++) {
-                  if (kk >= 3) {
-                    ce += 0.20;
-                    continue;
-                  }
+                const int use =
+                    (std::min)((int)nt, (std::min)(ce_formula_steps, 4));
+                for (int kk = 0; kk < use; kk++) {
                   const double c = ce_target(beam_root_keep.data(),
-                                             (int)toks[kk], beam_ce_m,
+                                             (int)toks[(size_t)kk], beam_ce_m,
                                              beam_ce_lse);
-                  ce += (kk == 0 ? 1.0 : (kk == 1 ? 1.10 : 0.60)) * c;
+                  ce += kCeW[kk] * c;
                 }
+                if ((int)nt > ce_formula_steps)
+                  ce += kCeTailW * (double)((int)nt - ce_formula_steps);
                 cov[i] = 1;
                 cev[i] = ce;
               } else if (ce_fill_steps >= 2 && !beam_ctx_keep.empty() &&
-                         ce_fill_toks.size() < ce_fill_maxq && lex_ok &&
+                         ce_fill_maxq > 0 && lex_ok &&
                          !toks_have_unk(toks) &&
                          (int)toks.size() <= (int)utf8_len(c->text()) &&
                          (ce_fill_steps >= 3
@@ -10111,10 +10168,29 @@ void LlmRerankTranslation::Collect() {
                 // 键由此把生僻/异体字排到常用字前面（宽被埋两页外）。词表
                 // 外字 = LM 无法判字 → 无证据（cov=0），保持引擎原序且排在
                 // 有证据者之后。unk 混入的多字词同排除。
-                ce_fill_toks.push_back(std::move(toks));
-                ce_fill_idx.push_back(i);
-                inq[i] = 1;
+                const std::string &cty = c->type();
+                const int prio =
+                    (cty == "llm_oov" || cty == "ngram_group" ||
+                     cty == "llm_prefix")
+                        ? 0
+                        : 1;
+                ce_fill_pending.push_back({std::move(toks), i, prio});
               }
+          }
+        }
+        if (!ce_fill_pending.empty()) {
+          std::stable_sort(ce_fill_pending.begin(), ce_fill_pending.end(),
+                           [](const CeFillCand &a, const CeFillCand &b) {
+                             return a.prio < b.prio;
+                           });
+          const size_t take = (std::min)(ce_fill_pending.size(),
+                                         ce_fill_maxq);
+          ce_fill_toks.reserve(take);
+          ce_fill_idx.reserve(take);
+          for (size_t j = 0; j < take; j++) {
+            ce_fill_idx.push_back(ce_fill_pending[j].idx);
+            ce_fill_toks.push_back(std::move(ce_fill_pending[j].toks));
+            inq[ce_fill_pending[j].idx] = 1;
           }
         }
         if (!ce_fill_toks.empty()) {
@@ -10184,7 +10260,7 @@ void LlmRerankTranslation::Collect() {
                                      : std::string();
           fprintf(stderr,
                   "sdump_h\t%s\t%zu\t%zu\t%.6f\t%.6f\t%.6f\t%d\t%d\t%s\t%s"
-                  "\t%zu\t%zu\t%d\t%s\t\t%.6f\n",
+                  "\t%zu\t%zu\t%d\t%s\t%s\t\t%.6f\n",
                   input_.c_str(), seq.size(), beam_res.paths.size(), p1, p2,
                   beam_res.pfull, beam_res.full_confident ? 1 : 0,
                   beam_res.prefix_end, esc_tab(beam_res.prefix).c_str(),
@@ -10266,6 +10342,10 @@ void LlmRerankTranslation::Collect() {
         //      f = 衰减用户词频分 β·log1p(eff)、u = 累计词频分
         //   句子候选（beam 组句）在同样四分量前加 P=句子概率。
         if (g_debug_fusion) {
+          // 调试 comment 的 b（CE 偏置）数据源：直通分支此前不加载两表 →
+          // b 恒 0.00。只在调试模式加载（生产零成本），仍只作诊断展示。
+          if (!cb_on) cb_on = ce_bias_table(&cb_tbl);
+          if (!share_tbl) ce_share_table(&share_tbl);
           for (size_t i : di) {
             const std::string &t = seq[i]->text();
             const std::string qc = cand_query_code(seq[i], input_, seg_start_);
@@ -10469,16 +10549,14 @@ void LlmRerankTranslation::Collect() {
         }
       }
       int wtier = 0;
-      if (syl && utf8_len(c->text()) == 1) {
+      if (utf8_len(c->text()) == 1) {
         const long long s0 = (long long)c->start() - (long long)seg_start_;
         const long long e0 = (long long)c->end() - (long long)seg_start_;
-        if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size()) {
-          std::string key;
-          if (!syll_judge(*syl, c->text(),
-                          input_.substr((size_t)s0, (size_t)(e0 - s0)),
-                          &key))
-            wtier = 1;
-        }
+        if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
+            single_char_tier_penalty(
+                syl, c->text(),
+                input_.substr((size_t)s0, (size_t)(e0 - s0))))
+          wtier = 1;
       }
       live_send("C|" + std::to_string((int)i + 1) + "|" + live_esc(c->text()) +
                 "|" + std::string() + "|" + std::string() + "|" +
@@ -11128,7 +11206,11 @@ std::pair<std::string, std::string> LlmFilter::GetContextTextPair() const {
   // 以来按下过，专为轮询设计；首次调用建立基线防进程历史点击误报。
   // 真文通道 tsf/COM 不受影响，只影响兜底。与插件版 lua click_happened
   // 同源同语义）
-  {
+  static const bool probe_no_click = [] {
+    const char *e = getenv("RIME_LLM_PROBE_NO_CLICK");
+    return e && e[0] == '1';
+  }();
+  if (!probe_no_click) {
     static bool s_click_inited = false;
     short b = GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
               GetAsyncKeyState(VK_MBUTTON);
