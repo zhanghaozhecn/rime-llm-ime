@@ -260,6 +260,13 @@ class Beam {
   // 读音与编译期基准一致时 = 纯先验注入）。空表或未就绪返回 false。
   bool ApplyPriors(const std::vector<LexEntry> &entries);
 
+  // 2026-12-14 单字排序（filter 层内 CE 证据门）：该文本在 beam 读音表里能否
+  // 读成 code slice——全拼相等 / 音节拼接前缀 / 首字母缩写任一命中即 true。
+  // **表里没有该文本 → true**（不拦：引擎独有的词/字保持旧行为；表里有的字
+  // 却读不出这个音才是要拦的情形——luna dict 的 0% 权重读音 还 xuan，CE1 只
+  // 反映字频不反映读音可能，实测会把 还 顶到 xuan 第 2）。无实例 → true。
+  bool SupportsReading(const std::string &text, const std::string &slice) const;
+
   // 2026-12-07 整句非规范形惩罚：文本 n-gram 后缀命中即扣（负值）。
   // 2026-12-08 起被词形转换取代（生成端不再发 N 行）；机制保留供 A/B。
   // 由 filter 在词典/先验表就绪后调用；空表 = 关闭。

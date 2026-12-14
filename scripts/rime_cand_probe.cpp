@@ -78,6 +78,10 @@ int main(int argc, char** argv) {
   GetSentFn get_sent = nullptr;
   typedef void (*SetCtxFn)(RimeSessionId, const char*);
   SetCtxFn set_ctx = nullptr;
+  // 一次性全量翻译（2026-12-14，束宽扫描全量口径）：整码 set_input 单次
+  // 重翻译 = `` ` 全量重算语义；dll 未导出时 I 行回落逐键 simulate。
+  typedef Bool (*SetInputFn)(RimeSessionId, const char*);
+  SetInputFn set_input_fn = (SetInputFn)GetProcAddress(h, "RimeSetSessionInput");
   // RimeSetPrecedingText 无条件加载（2026-12-07 修：此前只在 --cls 分支赋值，
   // 不带 --cls 时 T 行静默无效——ctx 扫描整轮白跑的直接根因）
   set_ctx = (SetCtxFn)GetProcAddress(h, "RimeSetPrecedingText");
@@ -229,6 +233,66 @@ int main(int argc, char** argv) {
     api->process_key(sid, 0xFF1B /*Escape*/, 0);
     if (n == 0) {
       printf("Q\t\t0\t0\t0\t0\t\n");
+      fflush(stdout);
+      continue;
+    }
+    // 'I词码>目标词' = 一次性全量翻译（2026-12-14 束宽扫描全量口径）：
+    // RimeSetSessionInput 整码 set_input 单次 Collect（`` 全量重算语义），
+    // 不逐键；dll 未导出（旧件）→ 回落逐键 simulate（口径降级记 L 侧）。
+    if (line[0] == 'I' && n > 2 && strchr(line, '>')) {
+      char icode[512];
+      strncpy(icode, line + 1, sizeof(icode) - 1);
+      icode[sizeof(icode) - 1] = 0;
+      char* itab = strchr(icode, '>');
+      *itab = 0;
+      const char* tcode = icode;
+      const char* itarget = itab + 1;
+      double q0 = now_ms();
+      bool iok = false;
+      if (set_input_fn)
+        iok = set_input_fn(sid, tcode) ? true : false;
+      if (!iok) {
+        if (api->simulate_key_sequence)
+          api->simulate_key_sequence(sid, tcode);
+        else {
+          for (const char* p = tcode; *p; ++p)
+            api->process_key(sid, (int)(unsigned char)*p, 0);
+        }
+      }
+      double q1 = now_ms();
+      int pos = -1, cnt = 0;
+      char top1[256] = {0};
+      RimeCandidateListIterator it2;
+      memset(&it2, 0, sizeof(it2));
+      if (api->candidate_list_begin(sid, &it2)) {
+        while (api->candidate_list_next(&it2)) {
+          if (it2.candidate.text) {
+            if (cnt == 0)
+              strncpy(top1, it2.candidate.text, sizeof(top1) - 1);
+            if (strcmp(it2.candidate.text, itarget) == 0) {
+              pos = cnt;
+              cnt++;
+              break;
+            }
+            cnt++;
+          }
+          if (cnt >= 400) break;
+        }
+        api->candidate_list_end(&it2);
+      }
+      double q2 = now_ms();
+      if (get_cls && pos >= 0) {
+        char tb[64];
+        int cs = -1, ce = -1, cp = -1;
+        if (get_cls(sid, pos, tb, sizeof(tb), &cs, &ce, &cp)) {
+          printf("P\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%s/%d-%d/%d\n", tcode, pos,
+                 cnt, q1 - q0, q2 - q0, top1, tb, cs, ce, cp);
+          fflush(stdout);
+          continue;
+        }
+      }
+      printf("P\t%s\t%d\t%d\t%.2f\t%.2f\t%s\n", tcode, pos, cnt, q1 - q0,
+             q2 - q0, top1);
       fflush(stdout);
       continue;
     }
@@ -440,8 +504,13 @@ int main(int argc, char** argv) {
     }
 
     std::string out;
+    std::string cmt_out;   // 候选 comment（RIME_PROBE_CMT=1 时附 Q 尾字段）
     int count = 0;
     double t10 = 0.0;
+    static const bool want_cmt = [] {
+      const char* e = getenv("RIME_PROBE_CMT");
+      return e && e[0] == '1';
+    }();
     RimeCandidateListIterator it;
     memset(&it, 0, sizeof(it));
     if (api->candidate_list_begin(sid, &it)) {
@@ -453,6 +522,16 @@ int main(int argc, char** argv) {
           for (const char* p = it.candidate.text; *p; ++p) {
             if (*p == '\t' || *p == '\n' || *p == '\r') out.push_back(' ');
             else out.push_back(*p);
+          }
+          if (want_cmt) {
+            if (!cmt_out.empty()) cmt_out.push_back('\x1f');
+            if (it.candidate.comment) {
+              for (const char* p = it.candidate.comment; *p; ++p) {
+                if (*p == '\t' || *p == '\n' || *p == '\r')
+                  cmt_out.push_back(' ');
+                else cmt_out.push_back(*p);
+              }
+            }
           }
           count++;
         }
@@ -500,9 +579,13 @@ int main(int argc, char** argv) {
       printf("Q\t%s\t%.2f\t%.2f\t%.2f\t%d\t%s\t%s\t%s\n", line, t1 - t0,
              t10 - t0, t2 - t0, count, out.c_str(), cls_out.c_str(),
              sent_out.c_str());
+      if (want_cmt)
+        printf("CMT\t%d\t%s\n", count, cmt_out.c_str());
     } else {
       printf("Q\t%s\t%.2f\t%.2f\t%.2f\t%d\t%s\n", line, t1 - t0, t10 - t0,
              t2 - t0, count, out.c_str());
+      if (want_cmt)
+        printf("CMT\t%d\t%s\n", count, cmt_out.c_str());
     }
     fflush(stdout);
   }

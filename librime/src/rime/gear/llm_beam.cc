@@ -73,9 +73,22 @@ static void beam_row_norm(const float *lg, int n, float *m_out,
 }
 constexpr int kMaxDepth = 5;    // token 读音音节数上限（词表实际最大 4）
 constexpr int kMaxSurfSpan = 6; // 贪心分词单 token 最大字数
-// beam 逐候选 seq 上限 = llama LLAMA_MAX_SEQ（硬上限 256，不能调大）。
-// 长码的 parent seq 累积由 PruneSeqs 按预算裁剪（2026-12-03 长句断言修）。
-constexpr int kMaxSeqs = 256;
+// beam 逐候选 seq 上限：llama 镜像 LLAMA_MAX_SEQ 已扩 1024（2026-12-14，
+// 束宽扫描一次性全句需要更大池）。env RIME_LLM_SEQ_MAX 覆盖（钳
+// [256,1024]），默认 **768**（2026-12-14 用户令全量重算束宽 10 的前置，
+// 256 池一次性全句 b10+ 会耗尽丢假设）；context 侧 cparams.n_seq_max 同
+// 源（llm_filter）。长码的 parent seq 累积由 PruneSeqs 按预算裁剪
+//（2026-12-03 长句断言修）。
+static int kMaxSeqs_rt() {
+  static const int v = [] {
+    const char *e = getenv("RIME_LLM_SEQ_MAX");
+    int x = e && e[0] ? atoi(e) : 768;
+    if (x < 256) x = 256;
+    if (x > 1024) x = 1024;
+    return x;
+  }();
+  return v;
+}
 // 单 context 分区（2026-12-04 Step A）：beam 与词 CE 共用 filter 的一个
 // llama_context（n_ctx 4096 / n_seq_max 256）。CE 分区 [0..63]（ctx seq 0、
 // worker 行 1..、整句基座 19——全部维持现值不动），beam 分区 [64..255]：
@@ -491,6 +504,12 @@ struct Beam::Impl {
   // tid → 读音列表（读音 = 音节序列），词典推导（llm_dict_lex）的投影
   // 过滤基准。ApplyLex 换表不动它。
   std::vector<std::vector<std::vector<std::string>>> base_readings;
+  // 读音支持表（2026-12-14 单字排序）：text → 读音（音节序列）。Init 由编译期
+  // chunk 填充、ApplyLex 换表时整体重建。filter 层内 CE 证据门：词表里读不出
+  // 该音的候选（引擎 dict 的 0% 权重读音，如 luna 的 还 xuan）不发 CE 证据。
+  // 独立锁（sup_mu）：读侧在 filter 主线程逐候选查询，与 ctx_mu 无关。
+  std::unordered_map<std::string, std::vector<std::vector<std::string>>> sup;
+  mutable std::mutex sup_mu;
   int closure_ids[4] = {-1, -1, -1, -1};
   int beam = 8;
   // 2026-12-09 实验：纠错编辑边开关（filter 每键设置；形码关闭）。
@@ -640,7 +659,7 @@ struct Beam::Impl {
       // 8×(n−6)，n≥22 即超）——旧实现无上界，id ≥ 256 直接触发 llama
       // seq_to_stream 断言崩溃（wx1000 逐键标定实测 chuagzaoch）。返回
       // -1，由调用方丢弃该假设（优雅降级）。
-      if (max_seq >= kMaxSeqs) return -1;
+      if (max_seq >= kMaxSeqs_rt()) return -1;
       id = max_seq++;
       if ((int)seq_inuse.size() <= id) seq_inuse.resize(id + 1, 0);
     }
@@ -675,7 +694,7 @@ struct Beam::Impl {
   // decode，正确但慢一点）；预算留 64 个给本键新分配的 seq。
   void PruneSeqs(std::vector<std::vector<std::pair<int, CacheHyp>>> &out,
                  const std::vector<std::pair<std::string, CacheState>> &states,
-                 size_t budget = (size_t)kMaxSeqs - 160) {
+                 size_t budget = (size_t)kMaxSeqs_rt() - 160) {
     std::unordered_set<int> keep;
     // 状态缓存里的 KV 必须保活（下一键直接复用，不再 decode）
     for (auto &st : states) {
@@ -734,6 +753,11 @@ struct Beam::Impl {
   // 必要条件）。闲时纠错开跑前判断：没有 → 后台重跑纯浪费（干净输入不触发）。
   bool HasTypoWindow(const std::string &code) const {
     const TypoTable &T = typo_table();
+    // 换位门（2026-12-14）：默认只认异手相邻键（与 RunLocked 同口径）。
+    static const bool trans_hand = [] {
+      const char *e = getenv("RIME_LLM_CORR_TRANS_HAND");
+      return !(e && e[0] == '0');
+    }();
     const int n = (int)code.size();
     for (int st = 0; st < n; st++) {
       const int maxL = (std::min)(max_syl, n - st);
@@ -757,15 +781,42 @@ struct Beam::Impl {
           if (a == b) continue;
           const int ai = typo_key_idx(a), bi = typo_key_idx(b);
           if (ai < 0 || bi < 0) continue;
+          // 换位门（2026-12-14）：默认只认异手相邻键（与 RunLocked 同口径）。
+          const bool cross = typo_left_hand(ai) != typo_left_hand(bi);
+          if (!cross && trans_hand) continue;
           std::swap(sub[(size_t)k], sub[(size_t)k + 1]);
           const bool hit = syls.count(sub) != 0;
           std::swap(sub[(size_t)k], sub[(size_t)k + 1]);
-          if (hit && T.trans[typo_left_hand(ai) == typo_left_hand(bi) ? 0 : 1] >
-                         -1e29f)
-            return true;
+          if (hit && T.trans[cross ? 1 : 0] > -1e29f) return true;
         }
       }
     }
+    // 跨音节换位（2026-12-14）：相邻两键打反且反在音节边界两端——检出一对
+    // 意图音节即认为「有错可纠」（与 RunLocked 的音节对边同口径）。
+    for (int st = 0; st < n; st++)
+      for (int la = 1; la <= max_syl && st + la < n; la++) {
+        const int p = st + la;
+        for (int lb = 1; lb <= max_syl && p + lb <= n; lb++) {
+          const int e = p + lb;
+          const char x = code[(size_t)(p - 1)], y = code[(size_t)p];
+          if (x == y) continue;
+          const int xi = typo_key_idx(x), yi = typo_key_idx(y);
+          if (xi < 0 || yi < 0) continue;
+          const bool cross = typo_left_hand(xi) != typo_left_hand(yi);
+          if (!cross && trans_hand) continue;
+          if (T.trans[cross ? 1 : 0] <= -1e29f) continue;
+          std::string a = code.substr((size_t)st, (size_t)(p - 1 - st));
+          a.push_back(y);
+          std::string b;
+          b.push_back(x);
+          b.append(code, (size_t)(p + 1), (size_t)(e - p - 1));
+          if (!syls.count(a) || !syls.count(b)) continue;
+          const std::string a0 = code.substr((size_t)st, (size_t)la);
+          const std::string b0 = code.substr((size_t)p, (size_t)lb);
+          if (syls.count(a0) && syls.count(b0)) continue;
+          return true;
+        }
+      }
     return false;
   }
 
@@ -925,6 +976,19 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
   std::vector<std::pair<int, std::vector<std::string>>> base_entries;
   ParsePinyinChunks(nv, &s.base_readings, &base_entries);
   s.BuildTrie(base_entries);
+  {
+    // 读音支持表（2026-12-14 单字排序）：text → 读音（音节序列）。与 trie
+    // 同源；ApplyLex 换表时整体重建。给 filter 层内 CE 证据门用（词表读不出
+    // 这个音的候选不发 CE——引擎 dict 里的 0% 权重读音如 还 xuan）。
+    std::lock_guard<std::mutex> lk(s.sup_mu);
+    s.sup.clear();
+    s.sup.reserve(base_entries.size());
+    for (const auto &e : base_entries) {
+      if (e.first < 0 || e.first >= nv || e.second.empty()) continue;
+      s.sup[s.tok_text[(size_t)e.first]].push_back(e.second);
+    }
+    beam_log("beam: sup texts=%zu", s.sup.size());
+  }
   base_entries.clear();
   base_entries.shrink_to_fit();
 
@@ -955,6 +1019,10 @@ void Beam::Shutdown() {
   s.tok_id.clear();
   s.trad.clear();
   s.base_readings.clear();
+  {
+    std::lock_guard<std::mutex> lk(s.sup_mu);
+    s.sup.clear();
+  }
   s.trie.clear();
   s.syls.clear();
   ready_ = false;
@@ -1235,9 +1303,44 @@ bool Beam::ApplyLex(const std::vector<LexEntry> &entries) {
   s.max_syl = tmp.max_syl;
   s.cache = BeamCache{};
   s.ResetSeqAlloc();
+  {
+    // 读音支持表同步重建（2026-12-14）：换表后「读得出什么音」以新表为准。
+    std::lock_guard<std::mutex> slk(s.sup_mu);
+    s.sup.clear();
+    s.sup.reserve(flat.size());
+    for (const auto &f : flat)
+      s.sup[s.tok_text[(size_t)f.first]].push_back(f.second);
+  }
   beam_log("lex: applied entries=%d trie_nodes=%d syls=%d max_syl=%d",
            (int)flat.size(), (int)s.trie.size(), (int)s.syls.size(), s.max_syl);
   return true;
+}
+
+// 2026-12-14 单字排序：读音支持查询（filter 层内 CE 证据门，见头注释）。三档
+// 宽松匹配——全拼相等 / 音节拼接前缀（前缀打字）/ 首字母缩写（简拼）。表里
+// 无该文本 → true（不拦，保持旧行为）。
+bool Beam::SupportsReading(const std::string &text,
+                           const std::string &slice) const {
+  if (!impl_ || !ready_.load()) return true;
+  Impl &s = *impl_;
+  if (text.empty() || slice.empty()) return true;
+  std::string cat, ini;
+  std::lock_guard<std::mutex> lk(s.sup_mu);
+  auto it = s.sup.find(text);
+  if (it == s.sup.end()) return true;
+  for (const auto &rd : it->second) {
+    cat.clear();
+    ini.clear();
+    for (const auto &sy : rd) {
+      cat += sy;
+      if (!sy.empty()) ini.push_back(sy[0]);
+    }
+    if (cat == slice) return true;
+    if (cat.size() > slice.size() && cat.compare(0, slice.size(), slice) == 0)
+      return true;
+    if (ini == slice) return true;
+  }
+  return false;
 }
 
 // 2026-12-08 只改先验、不换表（全拼类方案）：walk 现有 trie，按 (音节路径,
@@ -1397,6 +1500,17 @@ bool Beam::RunLocked(const std::string &code,
     bool typo;    // 是否纠错编辑边（实验/分配策略用）
   };
   std::vector<std::vector<SylEdge>> syl((size_t)n);
+  // 跨音节换位边（2026-12-14 用户令）：相邻两键交换**不分音节内外**——真实
+  // 打字里异手相邻键都可能被打反，跨音节边界（tian|qi 打成 tiaqni）占换位
+  // 错的 ~28%（wx10000 实测）。音节内交换用窗口边（SylEdge）表达；跨边界时
+  // 两个音节的 typed 区间互相交错（tian 取 t,i,a + n@4，qi 取 q@3 + i），
+  // **无法用单音节连续区间表达** → 用「音节对边」一次性吃掉两个音节。
+  struct PairEdge {
+    int end;
+    std::string a, b;   // 意图音节（先用 typed 的交换后写法）
+    float cost;         // 换位代价（−logP，含通道 0）
+  };
+  std::vector<std::vector<PairEdge>> pair_edges((size_t)n);
   std::vector<std::vector<SylEdge>> syl_ext((size_t)n);
   std::vector<std::vector<SylEdge>> syl_own((size_t)n);
   bool have_ext = false;
@@ -1485,7 +1599,9 @@ bool Beam::RunLocked(const std::string &code,
     const TypoTable &T = typo_table();
     const int maxe = env_int("RIME_LLM_CORR_MAXE", 6, 1, 32);
     const bool skip_valid = env_int("RIME_LLM_CORR_VALIDWIN", 1, 0, 1) != 0;
+    const bool trans_hand = env_int("RIME_LLM_CORR_TRANS_HAND", 1, 0, 1) != 0;
     size_t extra_edges = 0;
+    size_t pair_n = 0;
     for (int st = 0; st < n; st++) {
       struct Cand {
         float cost;
@@ -1510,16 +1626,19 @@ bool Beam::RunLocked(const std::string &code,
             sub[(size_t)k] = orig;
           }
         }
-        // 相邻换位（窗口内）
+        // 相邻换位（窗口内）。2026-12-14 用户令：换位只发生在**异手**相邻键
+        // ——同手两键连续按下几乎不会反序（物理模型；Grudin 1983 / 搜狗
+        // P11-2085 结论二同口径）。RIME_LLM_CORR_TRANS_HAND=0 保留同手换位。
         for (int k = 0; k + 1 < L; k++) {
           const char a = sub[(size_t)k], b = sub[(size_t)k + 1];
           if (a == b) continue;
           const int ai = typo_key_idx(a), bi = typo_key_idx(b);
           if (ai < 0 || bi < 0) continue;
+          const bool cross = typo_left_hand(ai) != typo_left_hand(bi);
+          if (!cross && trans_hand) continue;
           std::swap(sub[(size_t)k], sub[(size_t)k + 1]);
           if (s.syls.count(sub)) {
-            const float tc =
-                T.trans[typo_left_hand(ai) == typo_left_hand(bi) ? 0 : 1];
+            const float tc = T.trans[cross ? 1 : 0];
             if (tc > -1e29f) cands.push_back({tc, sub});
           }
           std::swap(sub[(size_t)k], sub[(size_t)k + 1]);
@@ -1543,14 +1662,58 @@ bool Beam::RunLocked(const std::string &code,
         added++;
       }
     }
-    beam_log("corr: code='%s' kernel=%s extra_edges=%zu", code.c_str(),
+    // ── 跨音节换位（2026-12-14 用户令：换位不分音节内外）──
+    // 相邻两键打反，且反的正是音节边界两端（typed[p-1] = 后音节首字母，
+    // typed[p] = 前音节末字母）。此时「前音节」= typed[st,p-1) + typed[p]、
+    // 「后音节」= typed[p-1] + typed[p+1,e)——两个 typed 区间交错，单音节边
+    // 表达不了，改生成**音节对边**（一次吃两个音节，代价 = 一次换位）。只取
+    // 异手（同手不反序，见窗口换位注释）；typed 切片本身能干净切成两音节时
+    // 跳过（skip_valid 同口径：没必要纠）。
+    for (int st = 0; st < n; st++) {
+      for (int la = 1; la <= s.max_syl && st + la < n; la++) {
+        const int p = st + la;
+        for (int lb = 1; lb <= s.max_syl && p + lb <= n; lb++) {
+          const int e = p + lb;
+          if (e <= p || p - 1 < st) continue;
+          const char x = code[(size_t)(p - 1)];   // typed 的后音节首字母
+          const char y = code[(size_t)p];         // typed 的前音节末字母
+          if (x == y) continue;
+          const int xi = typo_key_idx(x), yi = typo_key_idx(y);
+          if (xi < 0 || yi < 0) continue;
+          const bool cross = typo_left_hand(xi) != typo_left_hand(yi);
+          if (!cross && trans_hand) continue;
+          const float tc = T.trans[cross ? 1 : 0];
+          if (tc <= -1e29f) continue;
+          // 前音节：typed[st,p-1) + typed[p]；后音节：typed[p-1] + typed[p+1,e)
+          std::string a = code.substr((size_t)st, (size_t)(p - 1 - st));
+          a.push_back(y);
+          std::string b;
+          b.push_back(x);
+          b.append(code, (size_t)(p + 1), (size_t)(e - p - 1));
+          if (!s.syls.count(a) || !s.syls.count(b)) continue;
+          if (skip_valid) {
+            // typed 切片本来就能干净切成两音节（无错）→ 不造纠错边。
+            const std::string a0 = code.substr((size_t)st, (size_t)la);
+            const std::string b0 = code.substr((size_t)p, (size_t)lb);
+            if (s.syls.count(a0) && s.syls.count(b0)) continue;
+          }
+          pair_edges[(size_t)st].push_back({e, a, b, tc});
+          pair_n++;
+        }
+      }
+    }
+    beam_log("corr: code='%s' kernel=%s extra_edges=%zu pair_edges=%zu", code.c_str(),
              getenv("RIME_LLM_CORR_KERNEL") ? getenv("RIME_LLM_CORR_KERNEL") : "w",
-             extra_edges);
+             extra_edges, pair_n);
     static const bool corr_dbg = [] {
       const char *e = getenv("RIME_LLM_CORR_DBG");
       return e && e[0] == '1';
     }();
     if (corr_dbg) {
+      for (size_t st2 = 0; st2 < pair_edges.size(); st2++)
+        for (const auto &pe : pair_edges[st2])
+          beam_log("pair_edge st=%zu end=%d a=%s b=%s cost=%.3f", st2, pe.end,
+                   pe.a.c_str(), pe.b.c_str(), pe.cost);
       beam_log("corr: syls tian=%d tina=%d ti=%d an=%d syls_n=%zu max_syl=%d",
                (int)s.syls.count("tian"), (int)s.syls.count("tina"),
                (int)s.syls.count("ti"), (int)s.syls.count("an"),
@@ -1596,6 +1759,14 @@ bool Beam::RunLocked(const std::string &code,
       bool full;   // 2026-12-10：本路径全为完整全拼音节边
     };
     std::vector<St> stack;
+    // 音节对边种子（跨音节换位，2026-12-14）：从 root 连续过两个音节结点。
+    for (const auto &pe : pair_edges[(size_t)st]) {
+      auto i1 = s.trie[0].child.find(pe.a);
+      if (i1 == s.trie[0].child.end()) continue;
+      auto i2 = s.trie[(size_t)i1->second].child.find(pe.b);
+      if (i2 == s.trie[(size_t)i1->second].child.end()) continue;
+      stack.push_back({pe.end, i2->second, 2, pe.cost, 1, st, false});
+    }
     for (const auto &e : syl[(size_t)st]) {
       auto it = s.trie[0].child.find(e.syl);
       if (it != s.trie[0].child.end())
@@ -1659,6 +1830,16 @@ bool Beam::RunLocked(const std::string &code,
                              x.edits + (e.typo ? 1 : 0),
                              e.typo ? x.cur : x.last_edit,
                              x.full && edge_full(x.cur, e)});
+        }
+        // 音节对边（跨音节换位）：深度 +2、编辑 +1、full=false（编辑边不算
+        // 完整全拼——OOV 池门与窗口换位一致）。
+        for (const auto &pe : pair_edges[(size_t)x.cur]) {
+          auto i1 = s.trie[(size_t)x.node].child.find(pe.a);
+          if (i1 == s.trie[(size_t)x.node].child.end()) continue;
+          auto i2 = s.trie[(size_t)i1->second].child.find(pe.b);
+          if (i2 == s.trie[(size_t)i1->second].child.end()) continue;
+          stack.push_back({pe.end, i2->second, x.depth + 2, x.pen + pe.cost,
+                           x.edits + 1, x.cur, false});
         }
       }
     }
@@ -2382,7 +2563,23 @@ bool Beam::RunLocked(const std::string &code,
           for (uint32_t t : cids) se += std::exp((double)(lg[t] - kLogZ) - best);
           double lse = best + std::log((std::max)(se, 1e-12));
           double cl = (std::max)(-9.5, (std::min)(0.0, lse));
-          active[(size_t)i].lm += 1.05 * cl;
+          // 2026-12-14 用户令（单字排序）：**单 token 句的闭合标点项降权**。
+          // 闭合项 = P(。|该句)，对多 token 句是合法的句末信号；单字/单词输入
+          // 时整句就是一个 token，该项退化为「这个字后面接句号的概率」——既
+          // 不是字频也不是上文推理，但恰好与本机 93 码普查里「常用字」高度
+          // 吻合（P(。|福) 型句末字 vs 弗/李/吴 型句首字），全开时会把生僻
+          // 句首字压到后面、全关时反过来（普查 6/93 → 11/93 例外）。取舍
+          // 见 memory：默认 0.5 折中。A/B：RIME_LLM_SENT_CLOSE1=0/1 全关/全开。
+          static const double close1_w = [] {
+            const char *e = getenv("RIME_LLM_SENT_CLOSE1");
+            double v = (e && *e) ? atof(e) : 0.5;
+            if (v < 0.0) v = 0.0;
+            if (v > 1.0) v = 1.0;
+            return v;
+          }();
+          double cl_term = 1.05 * cl;
+          if (active[(size_t)i].tseq.size() == 1) cl_term *= close1_w;
+          active[(size_t)i].lm += cl_term;
         }
       }
       // 闲时纠错（2026-12-10）：首选假设的累计编辑数上限。多编辑路径
@@ -2477,16 +2674,19 @@ bool Beam::RunLocked(const std::string &code,
       // 前缀 = 全句），可直接给候选 2 的「前缀 vs 第二句」决策标定用。
       out->sentence_p.clear();
       {
-        const auto &fs = pos_hyps[(size_t)code.size()];
+        // 每句置信（2026-12-14 修订）：终态 active 集按 **total()（lm+chan，
+        // 与最终排序同口径）** 求各句文本质量占比——旧口径读 pos_hyps 快照
+        // 的纯 lm 权重，简拼混拼下 chan 罚差异大，会出现 p2>p1 与排序倒挂
+        // （实测 jttqzm：top 真美 lm 占比 5.7% < 第二句怎么 14.9%，而总分
+        // top 胜 0.32 nats）；comment 显示「该句概率」必须与引擎排序自洽。
         double mx = -1e300;
-        for (const auto &kv : fs)
-          if (kv.second > mx) mx = kv.second;
+        for (const auto &h : active) mx = (std::max)(mx, h.total());
         double tot = 0.0;
-        for (const auto &kv : fs) tot += std::exp(kv.second - mx);
+        for (const auto &h : active) tot += std::exp(h.total() - mx);
         for (const auto &sent : out->sentences) {
           double m = 0.0;
-          for (const auto &kv : fs)
-            if (kv.first == sent.text) m += std::exp(kv.second - mx);
+          for (const auto &h : active)
+            if (h.text == sent.text) m += std::exp(h.total() - mx);
           out->sentence_p.push_back(tot > 0.0 ? m / tot : 0.0);
         }
       }

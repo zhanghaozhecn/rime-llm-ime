@@ -69,7 +69,9 @@ class Phrase : public Candidate {
          const an<DictEntry>& entry)
       : Candidate(type, start, end), language_(language), entry_(entry) {}
   const string& text() const { return entry_->text; }
-  string comment() const { return entry_->comment; }
+  string comment() const {
+    return entry_->comment.empty() ? dbg_comment_ : entry_->comment;
+  }
   string preedit() const { return entry_->preedit; }
   void set_comment(const string& comment) { entry_->comment = comment; }
   void set_preedit(const string& preedit) { entry_->preedit = preedit; }

@@ -41,11 +41,21 @@ class Candidate {
   void set_end(size_t end) { end_ = end; }
   void set_quality(double quality) { quality_ = quality; }
 
+  // 调试 comment（2026-12-14 用户令）：调试模式在候选 comment 区显示「类型
+  // （层）+ 分数分解」。基类只存字符串，子类 comment() 为空时回落它——不改写
+  // 子类自有 comment（Phrase 的 entry_->comment 可能与其它候选共享 entry）。
+  // 非调试模式恒空串 = 零行为变化。
+  void set_dbg_comment(const string& c) { dbg_comment_ = c; }
+  const string& dbg_comment() const { return dbg_comment_; }
+
  private:
   string type_;
   size_t start_ = 0;
   size_t end_ = 0;
   double quality_ = 0.;
+
+ protected:
+  string dbg_comment_;
 };
 
 using CandidateQueue = list<of<Candidate>>;
@@ -68,7 +78,9 @@ class SimpleCandidate : public Candidate {
         preedit_(preedit) {}
 
   const string& text() const { return text_; }
-  string comment() const { return comment_; }
+  string comment() const {
+    return comment_.empty() ? dbg_comment_ : comment_;
+  }
   string preedit() const { return preedit_; }
 
   void set_text(const string& text) { text_ = text; }
@@ -96,7 +108,11 @@ class ShadowCandidate : public Candidate {
 
   const string& text() const { return text_.empty() ? item_->text() : text_; }
   string comment() const {
-    return inherit_comment_ && comment_.empty() ? item_->comment() : comment_;
+    if (inherit_comment_ && comment_.empty()) {
+      string c = item_->comment();
+      return c.empty() ? dbg_comment_ : c;
+    }
+    return comment_.empty() ? dbg_comment_ : comment_;
   }
   string preedit() const { return item_->preedit(); }
 
@@ -125,8 +141,11 @@ class UniquifiedCandidate : public Candidate {
     return text_.empty() && !items_.empty() ? items_.front()->text() : text_;
   }
   string comment() const {
-    return comment_.empty() && !items_.empty() ? items_.front()->comment()
-                                               : comment_;
+    if (comment_.empty() && !items_.empty()) {
+      string c = items_.front()->comment();
+      return c.empty() ? dbg_comment_ : c;
+    }
+    return comment_.empty() ? dbg_comment_ : comment_;
   }
   string preedit() const {
     return !items_.empty() ? items_.front()->preedit() : string();

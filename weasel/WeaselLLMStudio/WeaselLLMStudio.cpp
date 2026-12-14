@@ -122,9 +122,9 @@ struct Params {
   // 2026-12-10 用户令：字词模式 CE 固定 20 行/步（CE2+CE3 两步，CE1 免费），
   // 退出用户配置面（旧 ce_cands 键只读忽略、保存不再写出）。
   // 组句束宽（2026-12-07 sent_beam 配置项，仅整句模式消费；直通后整句唯一
-  // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 6（同日用户
-  // 定案默认 6）。GUI 参数行只在整句档显示「组句束宽」。
-  int sent_beam = 6;
+  // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 4（2026-12-13
+  // 用户令默认 4，原 6）。GUI 参数行只在整句档显示「组句束宽」。
+  int sent_beam = 4;
   bool has_sent_beam = false;
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
@@ -369,11 +369,11 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
     else if (key == "debug_fusion") g_p.debug_fusion = (val == "true");
     else if (key == "model_path") g_p.model_path = utf8_to_wide(val);
   }
-  // 组句束宽（2026-12-07 sent_beam）：方案缺键回落 env（A/B 旋钮）→ 6。
+  // 组句束宽（2026-12-07 sent_beam）：方案缺键回落 env（A/B 旋钮）→ 4。
   if (!g_p.has_sent_beam) {
     const char* e = getenv("RIME_LLM_SENT_BEAM");
-    int v = (e && *e) ? atoi(e) : 6;
-    g_p.sent_beam = (v >= 4 && v <= 8) ? v : 6;
+    int v = (e && *e) ? atoi(e) : 4;
+    g_p.sent_beam = (v >= 4 && v <= 8) ? v : 4;
   }
   return true;
 }
@@ -725,14 +725,15 @@ static bool insert_llm_filter(std::vector<std::string>* lines,
   return true;
 }
 
-// processors 块内幂等插入 "    - llm_pkeys"（selector 之前；无 processors
-// 块返回 false）。67890 长度键处理器（2026-12-13 用户定案）。
-static bool insert_llm_pkeys(std::vector<std::string>* lines) {
-  for (auto& ln : *lines) {
-    std::string t = trim(ln);
-    if (t == "llm_pkeys" || t.rfind("- llm_pkeys", 0) == 0) return true;
-  }
-  int proc_start = -1, proc_end = -1, selector = -1;
+// processors 块内幂等插入/迁移 "    - llm_pkeys"（speller 之前；无
+// processors 块返回 false）。67890 长度键 + 全量重算键 `（2026-12-13）。
+// 2026-12-13 -7：插入点 selector 前 → **speller 前**——rime_ice 的
+// alphabet 含 `（隔音），speller 会先吃掉 `，全量重算键收不到；已在
+// punctuator/selector 前的旧行迁移到 speller 前（同一次保存内完成）。
+// **2026-12-14 用户令：这两个键只在整句模式需要**（字词模式不做 beam 组句，
+// 67890/` 无意义）——want=false 时把已存在的该行删掉，方案保持干净。
+static bool ensure_llm_pkeys(std::vector<std::string>* lines, bool want) {
+  int proc_start = -1, proc_end = -1, speller = -1, existing = -1;
   for (int i = 0; i < (int)lines->size(); i++) {
     const std::string& ln = (*lines)[i];
     if (proc_start < 0) {
@@ -747,16 +748,29 @@ static bool insert_llm_pkeys(std::vector<std::string>* lines) {
     std::string t = trim(ln);
     if (t.rfind("- ", 0) == 0) {
       std::string item = trim(t.substr(2));
-      if (item == "selector" || item.rfind("selector@", 0) == 0) {
-        selector = i;
-        break;
-      }
+      if (item == "llm_pkeys" || item.rfind("llm_pkeys ", 0) == 0 ||
+          item.rfind("llm_pkeys@", 0) == 0)
+        existing = i;
+      else if (item == "speller" || item.rfind("speller@", 0) == 0)
+        speller = i;
     }
-    proc_end = i;
   }
   if (proc_start < 0 || proc_end < proc_start) return false;
-  int at = selector >= 0 ? selector : proc_end + 1;
-  lines->insert(lines->begin() + at, "    - llm_pkeys  # 67890 长度键（2026-12-13）");
+  // 字词模式：不需要 67890/` —— 有就删（幂等）。
+  if (!want) {
+    if (existing >= 0) lines->erase(lines->begin() + existing);
+    return true;
+  }
+  // 已存在但位于 speller 之后（旧插入点）→ 迁移到 speller 之前。
+  if (existing >= 0 && speller >= 0 && existing > speller) {
+    std::string ln = (*lines)[existing];
+    lines->erase(lines->begin() + existing);
+    lines->insert(lines->begin() + speller, ln);
+    return true;
+  }
+  if (existing >= 0) return true;
+  int at = speller >= 0 ? speller : proc_end + 1;
+  lines->insert(lines->begin() + at, "    - llm_pkeys  # 67890 长度键 + 全量重算 `（2026-12-13）");
   return true;
 }
 
@@ -775,7 +789,12 @@ static bool schema_needs_rebuild(const std::vector<std::string>& lines, wchar_t*
   std::vector<std::wstring> parts;
   if (!has_sec) parts.push_back(L"无配置节");
   if (!has_filter) parts.push_back(L"缺 llm_filter 组件行");
-  if (!has_pkeys) parts.push_back(L"缺 llm_pkeys 组件行");
+  // 67890/` 组件行只在整句模式需要（2026-12-14 用户令）：字词模式下残留反而
+  // 要清掉，故这里按模式判。
+  if (g_p.sentence_mode && !has_pkeys)
+    parts.push_back(L"缺 llm_pkeys 组件行");
+  if (!g_p.sentence_mode && has_pkeys)
+    parts.push_back(L"字词模式下多余的 llm_pkeys 组件行");
   if (has_plugin) parts.push_back(L"残留插件版组件行");
   std::wstring w;
   for (size_t i = 0; i < parts.size(); i++) {
@@ -1254,7 +1273,7 @@ static void save_schema_params() {
       log_error(L"[保存] 未找到 engine/filters 块：%s", path.c_str());
       return;
     }
-    if (!insert_llm_pkeys(&lines))
+    if (!ensure_llm_pkeys(&lines, g_p.sentence_mode))
       log_error(L"[保存] 未找到 engine/processors 块，67890 长度键未接入：%s",
                 path.c_str());
     if (!lines.empty() && !lines.back().empty()) lines.push_back("");
@@ -1266,6 +1285,11 @@ static void save_schema_params() {
     log_error(L"[保存] update_llm_section 失败：%s", path.c_str());
     return;
   }
+  // 67890/` 组件行随模式走（2026-12-14 用户令）：**每次保存**都校正——整句
+  // 模式补/迁移、字词模式删除。放在 update 之后，模式切换无需触发重建接入。
+  if (!ensure_llm_pkeys(&lines, g_p.sentence_mode))
+    log_error(L"[保存] 未找到 engine/processors 块，67890 长度键未校正：%s",
+              path.c_str());
   if (!write_lines(path, had_bom, lines)) {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"[失败] 写入方案失败：%s", path.c_str());
     log_error(L"[保存] 写入方案失败：%s", path.c_str());
@@ -1637,7 +1661,7 @@ static const wchar_t* const TIP_MAX_TOK =
     L"（已隐藏：上文 token 上限代码内固定 20，2026-12-03 退出 GUI。）";
 static const wchar_t* const TIP_MAX_CAND =
     L"整句档参数（2026-12-10）：\n"
-    L"· 组句束宽 sent_beam（4-8，默认 6）：LLM beam 组句的每码位保留\n"
+    L"· 组句束宽 sent_beam（4-8，默认 4）：LLM beam 组句的每码位保留\n"
     L"  状态数——直通后整句唯一 LLM 成本，\n"
     L"  wx1000 实测 beam8 为准确率峰值（9/10 回退）。\n"
     L"字词模式无配置项：CE 固定 20 行/步、CE2+CE3 两步（CE1 免费），\n"
