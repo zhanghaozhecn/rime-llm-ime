@@ -1669,10 +1669,11 @@ static const wchar_t* const TIP_MAX_CAND =
 static const wchar_t* const TIP_CORES =
     L"推理用的 CPU 线程数（默认 4）。不要超过本机物理核；\n"
     L"点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
-// 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 改为 beam6 整句口径）
+// 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 改为整句冷跑口径；
+// 2026-12-14 随生产默认束宽 4 同步）
 static const wchar_t* const TIP_BENCH =
-    L"线程数实测：加载本机模型，实测 4~8 线程下生产整句路径的 beam6 延迟\n"
-    L"（全拼整句冷跑：固定全拼句、6 路 beam、每次不走增量缓存；\n"
+    L"线程数实测：加载本机模型，实测 4~8 线程下生产整句路径的 beam4 延迟\n"
+    L"（全拼整句冷跑：固定全拼句、4 路 beam、每次不走增量缓存；\n"
     L"不是字词 CE 候选段——字词模式已足够快，不再作为线程标定口径）。\n"
     L"取最优 × 1.05 以内最快的线程数，且不超过物理核。\n"
     L"本机不足 5 线程时不做实测，直接取最大线程数。\n"
@@ -2361,7 +2362,8 @@ static void on_download_tick() {
 }
 
 // ── 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 用户令改为
-// 全拼整句 beam6 冷跑：字词 CE 候选段已与生产不匹配、字词也足够快）
+// 全拼整句冷跑：字词 CE 候选段已与生产不匹配、字词也足够快；
+// 2026-12-14 束宽随生产默认 4 同步）
 // 起 beam_bench.exe（与本程序同目录）子进程，读它逐行 flush 的结果文件做进度，
 // 结束时弹框给表 + 推荐值，选"是"回填 CPU 线程数输入框（不落盘——仍要点
 // 『保存并生效』）。推荐规则本体在 beam_bench.exe 的 `[RESULT]` 行内，
@@ -2394,7 +2396,7 @@ static std::wstring bench_exe_path() {
   size_t slash = p.find_last_of(L"\\/");
   if (slash == std::wstring::npos) return std::wstring();
   std::wstring dir = p.substr(0, slash + 1);
-  // 2026-12-12：优先 beam_bench.exe（生产 beam6 口径）；旧安装缺它时回退
+  // 2026-12-12：优先 beam_bench.exe（生产整句口径）；旧安装缺它时回退
   // bench_threads.exe（CE 口径）保证按钮仍可用。
   if (GetFileAttributesW((dir + L"beam_bench.exe").c_str()) !=
       INVALID_FILE_ATTRIBUTES)
@@ -2518,12 +2520,13 @@ static void bench_finish(DWORD code) {
   result_field(text, "beam", &beam);
   result_field(text, "code_len", &code_len);
   std::wstring msg;
-  if (mode == "beam6") {
-    msg = L"本机实测（beam6 全拼整句冷跑：" + utf8_to_wide(code_len) +
-          L" 码 × " + utf8_to_wide(beam) +
+  if (mode.rfind("beam", 0) == 0) {
+    std::wstring beamw = utf8_to_wide(beam);
+    msg = L"本机实测（beam" + beamw + L" 全拼整句冷跑：" + utf8_to_wide(code_len) +
+          L" 码 × " + beamw +
           L" 路 beam，毫秒/句，越小越快）：\r\n\r\n" + bench_table(text) +
-          L"\r\n推荐 CPU 线程数 = " + utf8_to_wide(rec) + L"（beam6 " +
-          utf8_to_wide(recms) + L" ms；最优 " + utf8_to_wide(bestms) +
+          L"\r\n推荐 CPU 线程数 = " + utf8_to_wide(rec) + L"（beam" + beamw +
+          L" " + utf8_to_wide(recms) + L" ms；最优 " + utf8_to_wide(bestms) +
           L" ms @ " + utf8_to_wide(best) + L" 线程，物理核 " +
           utf8_to_wide(phys) + L"）。\r\n\r\n" +
           L"采用该值吗？（采用后点『保存并生效』应用）";
@@ -2600,7 +2603,8 @@ static void on_bench_threads() {
   if (kill_stale_bench())
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"已结束上次遗留的实测进程，由本次接管…");
   DeleteFileW(g_bench_out.c_str());
-  // 2026-12-12 用户令：生产整句路径 beam6 冷跑口径（不再传 --cands 字词数）。
+  // 2026-12-12 用户令：生产整句路径冷跑口径（不再传 --cands 字词数；
+  // 束宽默认由 beam_bench 的 kBeamDefault 决定，2026-12-14 起 = 4）。
   std::wstring cmd = L"\"" + exe + L"\" --out \"" + g_bench_out + L"\" --trials " +
                      std::to_wstring(kBenchTrials) + L" --no-wait \"" + model + L"\"";
   std::vector<wchar_t> cl(cmd.begin(), cmd.end());
@@ -2622,7 +2626,7 @@ static void on_bench_threads() {
   SetTimer(g_hwnd, BENCH_TIMER_ID, 700, NULL);
   EnableWindow(GetDlgItem(g_hwnd, IDC_BENCH), FALSE);
   set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-             L"实测中…（4~%d 线程 × %d 次，beam6 全拼整句冷跑，约 1 分钟，期间请勿打字）",
+             L"实测中…（4~%d 线程 × %d 次，beam4 全拼整句冷跑，约 1 分钟，期间请勿打字）",
              cores < 8 ? cores : 8, kBenchTrials);
 }
 
@@ -2642,7 +2646,7 @@ static void on_bench_tick() {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"实测中… %s", utf8_to_wide(line).c_str());
   } else {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-               L"实测中…（4~8 线程 × %d 次，beam6 全拼整句冷跑，约 1 分钟，期间请勿打字）",
+               L"实测中…（4~8 线程 × %d 次，beam4 全拼整句冷跑，约 1 分钟，期间请勿打字）",
                kBenchTrials);
   }
 }

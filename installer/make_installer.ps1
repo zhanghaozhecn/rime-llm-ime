@@ -7,7 +7,7 @@
 #   ..\rime-llm-rerank\bin\bench_threads.exe（源码 cpp\bench_threads.cpp 也只住那边），
 #   本仓库不放副本（2026-09-30 去重铁律）→ 打包时现拷进 bin\ 与 installer\source\
 #   （两处均已 gitignore，不入库）。WeaselLLMSetup.exe 按**同目录**找它。
-# beam_bench.exe = 源码版线程实测（2026-12-12 用户令：全拼整句 beam6 冷跑；
+# beam_bench.exe = 源码版线程实测（2026-12-12 用户令：全拼整句 beam4 冷跑；
 #   scripts\build_beam_bench.bat 产物拷入 bin\）。GUI 优先找它，缺了回退
 #   bench_threads.exe（字词 CE 口径，旧安装兼容）。
 # 同步后手动 commit 推送；安装包另行 scripts\build_pkg.bat 编译。

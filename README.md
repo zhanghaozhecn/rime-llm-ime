@@ -1,5 +1,19 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-14 已发版 v2026.12.14-5（标准延迟测试与线程实测束宽同步为 4）**——
+> - 标准延迟测试 `probe-scratch/chime_conv/sent_latency100.py` 的沙箱
+>   `lat_ice_sbx`（user 与 user/build 两份 schema）`sent_beam` 6→**4**；
+>   脚本 docstring 同步。
+> - 控制台线程实测：`scripts/beam_bench.cpp` 默认 `kBeamDefault` 6→**4**
+>   （头部注释/usage 同步）；Setup/Studio 弹框改为按 `[RESULT]` 的
+>   `mode/beam` 动态展示（不再硬编码 beam6），状态/tooltip 文案 beam4；
+>   Studio 由 `gen_studio.py` 重生成。`beam_bench.exe` `e601e810`
+>   （5,851,136 B）/ `WeaselLLMSetup.exe` `339f3d00` / `WeaselLLMStudio.exe`
+>   `aeb48d35`；快速试跑输出 `mode=beam4 beam=4`。
+> - README CPU 线程数与 schema 示例已同步（`sent_beam: 4`）。
+> - 载荷 rime.dll 仍为 `5050655f`；setup **16,358,773 B sha1 `850ce2e4`**；
+>   细节 `memory/wiki10000-console-20261212.md` §29。
+>
 > **2026-12-14 已发版 v2026.12.14-4（句/词排序收口二轮 + 安装器错误代码 5 修复）**——
 > - **单字 tier 无表 fallback**：`Beam::SingleCharExactReading(text, slice)`
 >   （1=整读 / 0=读音与 slice 互为前缀 / -1=不判），修复 rime_ice 没有
@@ -432,7 +446,7 @@ llm_rerank:            # 参数节（GUI / schema_add.ps1 自动写入，键名�
   enabled: true
   code_pattern: '.{4}'   # 整句模式开启时锁定 '.{2,}'
   ce_cands: 10        # 层1序前 N 个候选算完整 CE1-3 + 尾长项（2026-12-07 CE4 已去；旧 ce_budget/max_candidates 只兼容读取）
-  sent_beam: 6        # 组句束宽（2026-12-07；仅整句模式消费，钳 [4,8]；缺键回落 env RIME_LLM_SENT_BEAM；默认 6 = 用户性价比定案）
+  sent_beam: 4        # 组句束宽（2026-12-07；仅整句模式消费，GUI 钳 [4,8]；缺键回落 env RIME_LLM_SENT_BEAM；默认 4 = 2026-12-13-7 用户定案）
   cpu_cores: 4
   sentence_mode: false   # true = 整句模式（LLM beam 出句；不全自信时加自信前缀）
   debug_fusion: false
@@ -444,13 +458,13 @@ llm_rerank:            # 参数节（GUI / schema_add.ps1 自动写入，键名�
 
 ### CPU 线程数（`cpu_cores`）
 
-默认 4 只是 GGML 默认值，最优值随机器而变。设置界面「推理规模」→ CPU 线程数右边的**『实测线程数』**：用本机模型实测 **4~8 线程**的 **t_cand**（候选段延迟：**标准测试 10 个 4-token 候选（CE2+CE3+CE4）**的候选段，预填充不计；约 30 秒，期间请勿打字），弹框给出逐档延迟表 + 推荐值，点「是」把推荐值填进输入框，再点『保存并生效』应用（自动重新部署）。
+默认 4 只是 GGML 默认值，最优值随机器而变。设置界面「推理规模」→ CPU 线程数右边的**『实测线程数』**：用本机模型实测 **4~8 线程（+10 起步进 2 到逻辑核）**的 **beam4 全拼整句冷跑**延迟（固定全拼句、4 路 beam、每次不走增量缓存；约 1 分钟，期间请勿打字），弹框给出逐档延迟表 + 推荐值，点「是」把推荐值填进输入框，再点『保存并生效』应用（自动重新部署）。
 
-- **延迟口径 = t_cand**：10 个 4-token 候选、首 token 互不相同（前缀去重失效的最坏情况）；**标准测试固定 10 个**（与「评分候选数」输入框解耦，保证不同配置下可比）
+- **延迟口径 = beam4 全拼整句冷跑**（2026-12-12 由字词 CE 候选段改为整句路径；2026-12-14 随生产默认束宽 4 同步）：固定全拼码 `jintiantianqizhenbucuo`、空上文锚、`RIME_LLM_BEAM_NOREUSE=1`，每 trial 完整 beam 搜索（根展开 + 逐位置 4 路 decode + 合并/剪枝 + 终态），对应生产最坏键
 - **推荐口径**：取最优延迟 × 1.05 以内**最快**（线程数最小）的档位，且不超过本机物理核——超出物理核的线程是 SMT 兄弟线程，对这个负载几乎不涨分
 - **本机不足 5 逻辑核不做实测**，直接取最大线程数
 - 实测不写盘：只填输入框，落盘仍走『保存并生效』；关掉界面会一并结束实测进程
-- 工具本身是 `bench_threads.exe`（与本设置程序同目录；规范源在插件版仓库 `..\rime-llm-rerank\cpp\bench_threads.cpp`），也可命令行单跑：`bench_threads.exe [模型路径] [--cands K] [--trials N]`
+- 工具本身是 `beam_bench.exe`（与本设置程序同目录；源在 `scripts/beam_bench.cpp`，旧安装缺它时回退 `bench_threads.exe`），也可命令行单跑：`beam_bench.exe [模型路径] [--trials N] [--beam 4]`
 
 ### 手动安装（无法运行安装包时）
 
