@@ -3715,17 +3715,19 @@ static bool syll_judge(const std::map<std::string, std::string> &syl,
   return false;
 }
 
-// 单字整读层 fallback（2026-12-14）：syll_chars.tsv 缺失时（如当前生产
-// rime_ice 方案）改用 beam 词表读音判定——读音拼接恰等于 span 为整读
-// （tier0）；读音与 slice 互为前缀（前缀简拼/双拼形态）→ tier1；表里无
-// 该文本 / 读音对不上（引擎独有读音）/ 未就绪 → 不判（tier0，保持引擎
-// 序）。表存在时仍以 syll_judge 为准。
-static bool single_char_tier_penalty(
+// 单字整读层判定（2026-12-15 精确化）：返回三档
+//   0 = 整读（syll_judge 命中 / fallback m==1：读音恰等于 span）
+//   1 = 前缀简拼/纠错（读音与 slice 互为前缀 / fallback m==0）
+//   2 = 无读音证据（fallback m==-1：表里无该字或读音对不上；fallback 关闭）
+// 排序只把 0 提前为整读层；1/2 同层按引擎序混排（-1 不再被当 tier0 顶到
+// 最前——1 码输入时真实汉字全是前缀层，表外/多音表未收字曾被顶到首位）。
+// 表存在时仍以 syll_judge 为准（无 2 档）。
+static int single_char_tier_class(
     const std::map<std::string, std::string> *syl,
     const std::string &text, const std::string &slice) {
   if (syl) {
     std::string key;
-    return !syll_judge(*syl, text, slice, &key);
+    return syll_judge(*syl, text, slice, &key) ? 0 : 1;
   }
   static const bool fb_on = [] {
     const char *t = getenv("RIME_LLM_EXACT_TIER");
@@ -3733,10 +3735,12 @@ static bool single_char_tier_penalty(
     const char *e = getenv("RIME_LLM_TIER_FALLBACK");
     return !(e && e[0] == '0');
   }();
-  if (!fb_on) return false;
+  if (!fb_on) return 2;
   const int m = rime_llm_beam::Beam::Instance().SingleCharExactReading(text,
                                                                         slice);
-  return m == 0;
+  if (m == 1) return 0;
+  if (m == 0) return 1;
+  return 2;
 }
 
 // 单字候选是否为「不完整音节」（前缀简拼 / 纠错）：1 字档首选与自动前缀
@@ -8117,8 +8121,8 @@ void LlmRerankTranslation::Collect() {
       for (auto &c : extra_cands) seq.push_back(c);
       // 2026-12-10 用户令：OOV 注入词与同层候选一起排序（生成侧已收窄到
       // 完整全拼词，不再是 share 顶格的缩写片段/同音变体，无需恒尾）。
-      // 单字块内再按整读层分两段（对齐 seq）
-      std::vector<char> tier1(seq.size(), 0);   // 1 = 前缀简拼 / 纠错
+      // 单字块内再按整读层分两段（对齐 seq；只把整读(0)提前，其余同层引擎序）
+      std::vector<char> tier1(seq.size(), 2);   // 0=整读 1=前缀 2=无证据
       {
         const std::map<std::string, std::string> *syl = nullptr;
         syll_chars_table(&syl);
@@ -8132,10 +8136,8 @@ void LlmRerankTranslation::Collect() {
           const long long e0 = e - (long long)seg_start_;
           if (s0 < 0 || e0 <= s0 || (size_t)e0 > input_.size())
             continue;
-          if (single_char_tier_penalty(
-                  syl, ev,
-                  input_.substr((size_t)s0, (size_t)(e0 - s0))))
-            tier1[i] = 1;
+          tier1[i] = (char)single_char_tier_class(
+              syl, ev, input_.substr((size_t)s0, (size_t)(e0 - s0)));
         }
       }
       std::vector<long long> span(seq.size(), 0);
@@ -8161,8 +8163,11 @@ void LlmRerankTranslation::Collect() {
           return comp[a] < comp[b];
         const bool oa = utf8_len(seq[a]->text()) == 1;
         const bool ob = utf8_len(seq[b]->text()) == 1;
-        if (oa && ob && tier1[a] != tier1[b])
-          return tier1[a] < tier1[b];
+        if (oa && ob) {
+          const bool ea = tier1[a] == 0;
+          const bool eb = tier1[b] == 0;
+          if (ea != eb) return ea;
+        }
         return false;
       });
       // OOV 摆放臂（2026-12-11 消融）：class_tail = 同类（同 span 层）末尾
@@ -8345,13 +8350,12 @@ void LlmRerankTranslation::Collect() {
             rankv[i] = it->second;
           }
           if (utf8_len(ev) == 1) {
+            tier[i] = 2;
             const long long s0 = s - (long long)seg_start_;
             const long long e0 = e - (long long)seg_start_;
-            if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
-                single_char_tier_penalty(
-                    syl, ev,
-                    input_.substr((size_t)s0, (size_t)(e0 - s0))))
-              tier[i] = 1;
+            if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size())
+              tier[i] = (char)single_char_tier_class(
+                  syl, ev, input_.substr((size_t)s0, (size_t)(e0 - s0)));
           }
           // CE 证据（仅同起点候选：跨起点的 CE 依赖前序词，不可比）：
           // 路径前缀 → 免费全式；单 token → 根行 CE1；其余 2+ token 攒批。
@@ -8508,7 +8512,7 @@ void LlmRerankTranslation::Collect() {
           SentLiveInfo si;
           si.span = (int)span[i];
           si.comp = comp[i] ? 1 : 0;
-          si.tier = tier[i] ? 1 : 0;
+          si.tier = (int)tier[i];
           si.cov = cov[i] ? 1 : 0;
           si.istop = istop[i] ? 1 : 0;
           si.ntok = ntok[i];
@@ -8603,8 +8607,11 @@ void LlmRerankTranslation::Collect() {
             if (istop[a] != istop[b]) return istop[a] > istop[b];
             if (comp[a] != comp[b]) return comp[a] < comp[b];
             if (utf8_len(seq[a]->text()) == 1 &&
-                utf8_len(seq[b]->text()) == 1 && tier[a] != tier[b])
-              return tier[a] < tier[b];
+                utf8_len(seq[b]->text()) == 1) {
+              const bool ea = tier[a] == 0;
+              const bool eb = tier[b] == 0;
+              if (ea != eb) return ea;
+            }
             if (cov[a] != cov[b]) return cov[a] > cov[b];
             if (cov[a] && cov[b]) {
               const double sa = cev[a] + mix_len * (double)span[a];
@@ -8617,10 +8624,15 @@ void LlmRerankTranslation::Collect() {
           }
           if (span[a] != span[b]) return span[a] > span[b];
           if (comp[a] != comp[b]) return comp[a] < comp[b];
-          // tier 只在单字之间比较（整读层 vs 前缀简拼/纠错层）
+          // tier 只在单字之间比较：只把整读层（0）提前；前缀简拼(1)与
+          // 无读音证据(2)同层按引擎序混排（2026-12-15 精确化）
           const bool oa = utf8_len(seq[a]->text()) == 1;
           const bool ob = utf8_len(seq[b]->text()) == 1;
-          if (oa && ob && tier[a] != tier[b]) return tier[a] < tier[b];
+          if (oa && ob) {
+            const bool ea = tier[a] == 0;
+            const bool eb = tier[b] == 0;
+            if (ea != eb) return ea;
+          }
           // 2026-12-14 用户令（第三批收尾）：**istop 彻底退出排序**。它原本只
           // 为「无上文单字排序混乱」兜底（beam 首选句曾含闭合标点先验；该
           // 闭合项已于 2026-12-15 删除）；现在
@@ -8668,7 +8680,7 @@ void LlmRerankTranslation::Collect() {
               snprintf(ltag, sizeof(ltag), "S");
             else
               snprintf(ltag, sizeof(ltag), "L%lld%s%s", span[i],
-                       comp[i] ? "c" : "", tier[i] ? "p" : "");
+                       comp[i] ? "c" : "", tier[i] == 1 ? "p" : "");
             char cm[160];
             if (cov[i])
               snprintf(cm, sizeof(cm), "%s%s CE%.2f", ptag.c_str(), ltag,
@@ -8894,13 +8906,12 @@ void LlmRerankTranslation::Collect() {
       if (!si) {
         const std::string ev = cand_evidence_text(c);
         if (utf8_len(ev) == 1) {
+          wtier = 2;
           const long long s0 = (long long)c->start() - (long long)seg_start_;
           const long long e0 = (long long)c->end() - (long long)seg_start_;
-          if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
-              single_char_tier_penalty(
-                  syl, ev,
-                  input_.substr((size_t)s0, (size_t)(e0 - s0))))
-            wtier = 1;
+          if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size())
+            wtier = single_char_tier_class(
+                syl, ev, input_.substr((size_t)s0, (size_t)(e0 - s0)));
         }
       }
       // 协议 v11（2026-12-14）：直通 C 行补齐实际排序键与 CE 证据——
