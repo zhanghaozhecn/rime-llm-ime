@@ -67,8 +67,6 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDC_CLOUD_HINT   1046   // 异步计算条开关（cloud_hint；默认开；仅整句显示）
 #define IDC_CLOUD_HINT_HELP 1047
 #define IDC_DEBUG        1023
-#define IDC_MAX_CAND     1024
-#define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
 // 方案接入（2026-09-29 GUI 化，语义同 installer\schema_add.ps1）
 #define IDC_SCHEMA       1031
 #define IDC_SCHEMAREM    1034
@@ -111,8 +109,9 @@ struct Params {
   // 2026-12-13 用户令：字词模式 CE 固定 32 行/步（CE1-3 三步，CE1 免费），
   // 退出用户配置面（旧 ce_cands 键只读忽略、保存不再写出）。
   // 组句束宽（2026-12-07 sent_beam 配置项，仅整句模式消费；直通后整句唯一
-  // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 4（2026-12-13
-  // 用户令默认 4，原 6）。GUI 参数行只在整句档显示「组句束宽」。
+  // LLM 成本）：2026-12-15 用户令退出控制台 GUI（束搜索对多数用户偏卡，
+  // 不再让用户手调）；默认 4（缺键回落 env RIME_LLM_SENT_BEAM → 4），
+  // 仅方案 yaml 手改生效；控制台读取时保留文件原值、保存时原样回写。
   int sent_beam = 4;
   bool has_sent_beam = false;
   // 第二句显示阈值（2026-12-15 用户令 sent_c2_tau 配置项）：第二句自身概率
@@ -1446,19 +1445,6 @@ static void set_ui_mode(int m) {
                  i == m ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
-// 参数行（2026-12-10 用户令）：字词模式 CE 固定 32 行/步（CE1-3 三步，
-// CE1 免费），该项退出配置面 → 字词档整行隐藏；整句档只留「组句束宽 sent_beam」。
-static std::wstring g_slot_beam = L"4";
-static void set_max_cand_row(int m) {
-  const bool sent = m >= 1;
-  ShowWindow(GetDlgItem(g_hwnd, IDC_MAX_CAND_LBL), sent ? SW_SHOW : SW_HIDE);
-  ShowWindow(GetDlgItem(g_hwnd, IDC_MAX_CAND), sent ? SW_SHOW : SW_HIDE);
-  if (!sent) return;
-  SetDlgItemTextW(g_hwnd, IDC_MAX_CAND_LBL, L"组句束宽(4-8):");
-  SetDlgItemTextW(g_hwnd, IDC_MAX_CAND,
-                  g_slot_beam.empty() ? L"4" : g_slot_beam.c_str());
-}
-
 // 整句档专属行（2026-12-15 用户令）：全量重算键 + 第二句显示阈值仅整句模式
 // 显示；字词档整行（标签/输入框/「?」徽标）隐藏。值保留在控件里，切回整句
 // 原样恢复，保存时也不会丢。
@@ -1481,18 +1467,10 @@ static void set_code_pat_row(int m) {
 
 // 模式切换：整句两档与字词档切换专属行显示（不再改写编码匹配文本）。
 // g_prev_mode 只用于判「是否跨字词/整句边界」——音码整句 ↔ 形码整句互切
-// 不换参数行槽（2026-12-08 三档摊平；否则会把 beam 值串进 ce 槽）。
+// 不换显隐（2026-12-08 三档摊平）。
 static int g_prev_mode = 0;
 static void on_mode_click() {
   int m = ui_mode();
-  // 参数行随模式（2026-12-10）：切出整句先存 beam 槽，字词档无参数。
-  if ((g_prev_mode >= 1) != (m >= 1)) {
-    wchar_t cb[64] = {0};
-    GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, cb, 64);
-    if (m < 1) g_slot_beam = cb;   // 切出整句 → 存 beam 槽
-    if (g_slot_beam.empty()) g_slot_beam = L"4";
-    set_max_cand_row(m);
-  }
   set_sent_only_rows(m);
   set_code_pat_row(m);
   g_prev_mode = m;
@@ -1516,13 +1494,6 @@ static void ui_to_params() {
     wchar_t cb[16];
     swprintf_s(cb, L"%d", v);
     SetDlgItemTextW(g_hwnd, IDC_CORES, cb);
-  }
-  // 参数行随模式（2026-12-10）：只有整句档消费框值（sent_beam 4-8）。
-  GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, buf, 64);
-  if (ui_mode() >= 1) {
-    int v = (int)wcstol(buf, NULL, 10);
-    // 组句束宽内部硬限制（2026-12-07 用户定案）：[4, 8]
-    g_p.sent_beam = v < 4 ? 4 : (v > 8 ? 8 : v);
   }
   // 编码匹配正则（原样收，不做数值解析；空串 = 不限制）。
   // 正则语法本身是 ASCII，按 ASCII 收窄即可（中文只在注释里，不入模式）
@@ -1578,7 +1549,7 @@ static std::wstring ui_signature() {
   s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_CLOUD_HINT), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
-  const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_REBEAM, IDC_MAX_CAND,
+  const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_REBEAM,
                      IDC_CORES, IDC_C2_TAU};
   wchar_t buf[512];
   for (int id : ids) {
@@ -1620,9 +1591,7 @@ static void params_to_ui() {
   // 模式三档（2026-12-08）：字词 / 音码整句 / 形码整句
   set_ui_mode(!g_p.sentence_mode ? 0 : (g_p.xingma ? 2 : 1));
   g_prev_mode = ui_mode();
-  // 参数行（2026-12-10）：只在整句档显示「组句束宽」；字词档整行隐藏。
-  g_slot_beam = std::to_wstring(g_p.sent_beam);
-  set_max_cand_row(g_p.sentence_mode ? 1 : 0);
+  // 束宽已退出 GUI：g_p.sent_beam 保持方案文件值（缺键 = 4），保存原样回写。
   set_sent_only_rows(g_p.sentence_mode ? 1 : 0);
   set_code_pat_row(g_p.sentence_mode ? 1 : 0);
   scan_models(GetDlgItem(g_hwnd, IDC_MODEL));
@@ -1738,13 +1707,6 @@ static const wchar_t* const TIP_CODE_PAT =
     L"仅字词模式显示/生效；整句模式不限制输入编码（本项隐藏、不生效）。";
 static const wchar_t* const TIP_MAX_TOK =
     L"（已隐藏：上文 token 上限代码内固定 20，2026-12-03 退出 GUI。）";
-static const wchar_t* const TIP_MAX_CAND =
-    L"整句档参数：\n"
-    L"· 组句束宽 sent_beam（4-8，默认 4）：LLM beam 组句的每码位保留\n"
-    L"  状态数——直通后整句唯一 LLM 成本。控制台钳 [4,8]；手改 yaml/env\n"
-    L"  可到 32（实验用，控制台保存会按 4-8 写回）。\n"
-    L"字词模式无配置项：CE 固定 32 行/步、CE1-3 三步（CE1 免费），\n"
-    L"该项已退出配置面。";
 static const wchar_t* const TIP_CORES =
     L"推理用的 CPU 线程数（默认 4，范围 1..本机逻辑核；超范围自动钳制）。\n"
     L"不要超过本机物理核；点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
@@ -1965,37 +1927,24 @@ static void make_ui() {
   }
   y += ts(10);
 
-  // ═══ 推理规模：三个参数各一行，标签列用同一个实测宽度
+  // ═══ 推理规模：CPU 线程数一行（2026-12-15 用户令：束宽 sent_beam 退出
+  // 控制台 GUI，默认 4，仅方案 yaml 手改生效；原「组句束宽」行整行删除）。
   // （2026-09-30 第二次定案：融合分不再平铺公式——公式移进「?」悬停说明；
   //  2026-11-05 用户定案：删「用户词频权重」行——freq_beta 为标定产物退出
   //  配置面 → FREQ_BETA=12 内置常数；2026-11-22 用户定案：「候选排序融合」
   //  组取消——整句模式移入「触发条件」组）═══
   {
-    struct { const wchar_t* label; int id; const wchar_t* tip; } rows[] = {
-        {L"组句束宽(4-8):", IDC_MAX_CAND, TIP_MAX_CAND},
-        {L"CPU 线程数:", IDC_CORES, TIP_CORES}};
-    int lw = 0;
-    for (int i = 0; i < 2; ++i) {
-      int w = tw(rows[i].label, g_font);
-      if (w > lw) lw = w;
-    }
-    // 动态标签（2026-12-07 sent_beam）整句态更宽：组句束宽(4-8):
-    {
-      int w = tw(L"组句束宽(4-8):", g_font);
-      if (w > lw) lw = w;
-    }
+    const wchar_t* lbl = L"CPU 线程数:";
+    int lw = tw(lbl, g_font);
     int gy = y; y += ts(26);
-    for (int i = 0; i < 2; ++i) {
-      int row_y = y;
-      row_input(y, lw, rows[i].label, rows[i].id, 64, ES_NUMBER, rows[i].tip,
-                HX, rows[i].id == IDC_MAX_CAND ? IDC_MAX_CAND_LBL : 0);
-      // 线程数实测（2026-10-01 用户定案）：与插件版同位置——本行输入框右侧
-      // （『?』徽标列在 HX，按钮右边界远在其左，不会相交）
-      if (rows[i].id == IDC_CORES) {
-        int bx = ts(24) + lw + ts(10) + ts(64) + ts(8);
-        mk_button_tip(L"实测线程数", bx, row_y, tw(L"实测线程数", g_font) + ts(20),
-                      ts(22), IDC_BENCH, TIP_BENCH);
-      }
+    int row_y = y;
+    row_input(y, lw, lbl, IDC_CORES, 64, ES_NUMBER, TIP_CORES, HX);
+    // 线程数实测（2026-10-01 用户定案）：与插件版同位置——本行输入框右侧
+    // （『?』徽标列在 HX，按钮右边界远在其左，不会相交）
+    {
+      int bx = ts(24) + lw + ts(10) + ts(64) + ts(8);
+      mk_button_tip(L"实测线程数", bx, row_y, tw(L"实测线程数", g_font) + ts(20),
+                    ts(22), IDC_BENCH, TIP_BENCH);
     }
     mk_group(L"推理规模", PAD, gy, CW, y - gy + ts(8));
   }
