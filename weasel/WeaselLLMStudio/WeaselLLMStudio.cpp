@@ -85,6 +85,8 @@ static int g_cfg_y = 0;   // 左列 y 起点（ts(8)，顶对齐）
 #define IDC_REBEAM_HELP  1043
 #define IDC_CODE_PAT_LBL 1044   // 编码匹配行（2026-12-15：仅字词模式显示）
 #define IDC_CODE_PAT_HELP 1045
+#define IDC_CLOUD_HINT   1046   // 异步计算条开关（cloud_hint；默认开；仅整句显示）
+#define IDC_CLOUD_HINT_HELP 1047
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 #define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
@@ -142,6 +144,9 @@ struct Params {
   // 自动执行、结果进隐藏槽位（独立提示条，不占常规候选框），本键选取精算句。
   // 默认反引号 `；显式空串 = 关闭自动精算与选重。
   std::string rebeam_key = "`";
+  // 异步计算条开关（2026-12-15 用户令 cloud_hint，仅整句模式显示/生效）：
+  // 默认开；关 = 只隐藏独立提示条，后台自动精算与精算选重键仍照常工作。
+  bool cloud_hint = true;
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
 };
@@ -394,6 +399,8 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.has_sent_beam = true;
     }
     else if (key == "rebeam_key") g_p.rebeam_key = val;
+    // 异步计算条开关（2026-12-15 用户令 cloud_hint）：缺键默认开。
+    else if (key == "cloud_hint") g_p.cloud_hint = (val == "true");
     // 第二句显示阈值（2026-12-15 用户令 sent_c2_tau 配置项）：读入钳 [0,1]。
     else if (key == "sent_c2_tau") {
       char* end = NULL;
@@ -435,6 +442,7 @@ static std::vector<std::string> build_llm_section() {
   sprintf_s(buf, "  sent_c2_tau: %.6g", g_p.sent_c2_tau); sec.push_back(buf);
   // 始终写出生效行（显式空串 '' = 关闭自动精算与选重；缺键 = 默认反引号）
   sec.push_back("  rebeam_key: " + yaml_scalar(g_p.rebeam_key));
+  sec.push_back(g_p.cloud_hint ? "  cloud_hint: true" : "  cloud_hint: false");
   sprintf_s(buf, "  cpu_cores: %d", g_p.cpu_cores); sec.push_back(buf);
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
   // 形码方案（2026-12-08 用户定案）：勾选 = 词典不做繁→简转换、不套异形词表。
@@ -1478,7 +1486,8 @@ static void set_max_cand_row(int m) {
 static void set_sent_only_rows(int m) {
   const bool sent = m >= 1;
   const int ids[] = {IDC_REBEAM_LBL, IDC_REBEAM, IDC_REBEAM_HELP,
-                     IDC_C2_TAU_LBL, IDC_C2_TAU, IDC_C2_TAU_HELP};
+                     IDC_C2_TAU_LBL, IDC_C2_TAU, IDC_C2_TAU_HELP,
+                     IDC_CLOUD_HINT, IDC_CLOUD_HINT_HELP};
   for (int id : ids)
     ShowWindow(GetDlgItem(g_hwnd, id), sent ? SW_SHOW : SW_HIDE);
 }
@@ -1515,6 +1524,7 @@ static int logical_cores();   // 定义在下方（线程实测章节）
 static void ui_to_params() {
   g_p.enabled = SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED;
   g_p.debug_fusion = SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED;
+  g_p.cloud_hint = SendMessageW(GetDlgItem(g_hwnd, IDC_CLOUD_HINT), BM_GETCHECK, 0, 0) == BST_CHECKED;
   wchar_t buf[512];
   // CPU 线程数：输入钳 [1, 逻辑核]（空/0 → 默认 4；超逻辑核按逻辑核）
   {
@@ -1588,6 +1598,7 @@ static std::wstring ui_signature() {
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
+  s += SendMessageW(GetDlgItem(g_hwnd, IDC_CLOUD_HINT), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_REBEAM, IDC_MAX_CAND,
                      IDC_CORES, IDC_C2_TAU};
   wchar_t buf[512];
@@ -1606,6 +1617,8 @@ static void params_to_ui() {
                g_p.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_SETCHECK,
                g_p.debug_fusion ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(GetDlgItem(g_hwnd, IDC_CLOUD_HINT), BM_SETCHECK,
+               g_p.cloud_hint ? BST_CHECKED : BST_UNCHECKED, 0);
   SetDlgItemTextW(g_hwnd, IDC_MODEL, shown_model().c_str());
   // 编码匹配：方案值原样回填（仅字词模式显示/生效；2026-12-15 用户令）。
   SetDlgItemTextW(g_hwnd, IDC_CODE_PAT,
@@ -1799,6 +1812,12 @@ static const wchar_t* const TIP_C2_TAU =
     L"第二句自身概率 p2 ≥ 阈值才显示为候选 2（否则只保留首选句）。\n"
     L"范围 0-1，默认 0.01（1%）；0 = 恒显示第二句。\n"
     L"低概率第二句多为束搜索边缘假设（首选句近满信时尤甚）。";
+static const wchar_t* const TIP_CLOUD_HINT =
+    L"异步计算条（仅整句模式显示/生效；方案 cloud_hint）：\n"
+    L"开启 = 每键后台自动精算时，在候选框外显示独立小提示条\n"
+    L"（计算中显示「精算中…」；就绪且与首选不同显示「选重键 精算：句子」）。\n"
+    L"关闭 = 只隐藏该提示条；后台自动精算与精算选重键仍照常工作。\n"
+    L"默认开启（环境变量 RIME_LLM_CLOUD_HINT=0 亦可关闭）。";
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后向实时调试窗口推送数据（候选排序/CE/整句槽位），\n"
     L"并把事件/错误写入用户文件夹 llm_rerank\\<方案>\\rime_llm_debug.txt\n"
@@ -1960,6 +1979,14 @@ static void cfg_make_ui() {
     // 第二句显示阈值（2026-12-15 用户令）：p2 ≥ 阈值才显示，默认 0.01。
     row_input(y, lw_trig, L"第二句阈值(0-1):", IDC_C2_TAU, 80, 0, TIP_C2_TAU, HX,
               IDC_C2_TAU_LBL, IDC_C2_TAU_HELP);
+    // 异步计算条开关（2026-12-15 用户令 cloud_hint）：仅整句模式显示/生效。
+    {
+      HWND cb = mk(0, L"异步计算条", BS_AUTOCHECKBOX | WS_TABSTOP, LX, y,
+                   tw(L"异步计算条", g_font) + ts(26), ts(22), IDC_CLOUD_HINT);
+      tip_add(cb, TIP_CLOUD_HINT);
+      mk_help(HX, y + ts(2), TIP_CLOUD_HINT, IDC_CLOUD_HINT_HELP);
+      y += ts(30);
+    }
     mk_group(L"触发条件", PAD, gy, CW, y - gy + ts(8));
   }
   y += ts(10);

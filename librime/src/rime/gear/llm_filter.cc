@@ -5827,6 +5827,7 @@ static long long g_cloud_ui_gen = -1;
 static std::string g_cloud_ui_text;
 static std::string g_cloud_ui_key = "`";
 static std::atomic<bool> g_cloud_key_on{true};
+static std::atomic<bool> g_cloud_hint_on{true};   // 异步计算条开关（cloud_hint，默认开）
 static std::atomic<bool> g_cloud_worker_started{false};
 static const bool g_cloud_auto_on = [] {
   const char *e = getenv("RIME_LLM_AUTO_REBEAM");
@@ -5850,6 +5851,7 @@ void llm_cloud_set_key_display(const std::string &spec) {
   g_cloud_ui_key = spec.empty() ? std::string("`") : spec;
 }
 void llm_cloud_set_enabled(bool on) { g_cloud_key_on.store(on); }
+void llm_cloud_set_hint_enabled(bool on) { g_cloud_hint_on.store(on); }
 
 // 每键 Apply 入口：输入变化即作废旧代次/取消在途任务并隐藏提示。
 static void cloud_note_key(const std::string &input, const std::string &code) {
@@ -10271,7 +10273,8 @@ extern "C" RIME_API Bool RimeLlmCloudHint(RimeSessionId session_id, int *state,
   Context *ctx = session->context();
   if (!ctx || !ctx->IsComposing()) return False;
   std::lock_guard<std::mutex> lk(g_cloud_mu);
-  if (!g_cloud_auto_on || !g_cloud_key_on.load()) return False;
+  if (!g_cloud_auto_on || !g_cloud_key_on.load() || !g_cloud_hint_on.load())
+    return False;
   if (ctx->input() != g_cloud_cur_input) return False;
   if (g_cloud_ui_gen != g_cloud_gen || g_cloud_ui_state == 0) return False;
   auto copy_utf8 = [](char *dst, size_t cap, const std::string &s) {

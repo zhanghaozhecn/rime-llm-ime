@@ -28,6 +28,7 @@ int llm_cloud_select_query(const std::string &cur_input, std::string *text);
 void llm_cloud_clear();
 void llm_cloud_set_enabled(bool on);
 void llm_cloud_set_key_display(const std::string &spec);
+void llm_cloud_set_hint_enabled(bool on);
 
 namespace {
 
@@ -106,6 +107,18 @@ LlmPkeysProcessor::LlmPkeysProcessor(const Ticket& ticket)
     rebeam_on_ = true;
   llm_cloud_set_enabled(rebeam_on_);
   llm_cloud_set_key_display(rebeam_on_ ? spec : std::string());
+  // 异步计算条开关（2026-12-15 用户令 cloud_hint，仅整句模式）：缺键默认开；
+  // 关闭只隐藏独立提示条，后台精算与选重键仍照常工作。
+  bool cloud_hint = true;
+  if (engine_ && engine_->schema()) {
+    if (Config *config = engine_->schema()->config()) {
+      bool h = true;
+      if (config->GetBool("llm_rerank/cloud_hint", &h)) cloud_hint = h;
+    }
+  }
+  if (const char *e = getenv("RIME_LLM_CLOUD_HINT"); e && e[0] == '0' && !e[1])
+    cloud_hint = false;
+  llm_cloud_set_hint_enabled(cloud_hint);
 }
 
 ProcessResult LlmPkeysProcessor::ProcessKeyEvent(const KeyEvent& key_event) {
