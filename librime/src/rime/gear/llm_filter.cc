@@ -586,6 +586,9 @@ static int g_ce_cands = 32;        // 进入 CE 的候选数（层 1 序前 N；
 static int g_sent_beam = 4;        // 组句束宽（2026-12-07 sent_beam 配置项；
                                    //   仅整句模式消费，钳 [4,8]；默认 4 =
                                    //   2026-12-13 用户令，原 6（12-07 定案））
+static double g_sent_c2_tau = 0.01; // 第二句显示阈值（2026-12-15 用户令：
+                                   //   sent_c2_tau 配置项，p2 ≥ 阈值才显示，
+                                   //   值域 [0,1]，默认 0.01）
 
 // ==== 参数来源（2026-09-30 用户定案：两版统一回归 Rime 原生做法）====
 // **只读方案 schema.yaml 的 llm_rerank: 配置节**（部署期快照 Apply/Initialize）。
@@ -617,6 +620,8 @@ struct LlmParamSet {
   bool has_ce_cands = false;     int ce_cands = 10;   // 旧键：解析保留、不再生效
   // 2026-12-07：组句束宽 sent_beam（仅整句模式消费，直通后唯一 LLM 成本）。
   bool has_sent_beam = false;    int sent_beam = 4;
+  // 2026-12-15：第二句显示阈值 sent_c2_tau（p2 ≥ 阈值才显示，值域 [0,1]）。
+  bool has_sent_c2_tau = false;  double sent_c2_tau = 0.01;
   bool has_cpu_cores = false;    int cpu_cores = 4;
   bool has_debug_fusion = false; bool debug_fusion = false;
   // 2026-12-08：形码方案（用户勾选）——词典不做繁→简归一化、不套异形词表。
@@ -644,12 +649,10 @@ static void llm_apply_params() {
     // 字词模式：旧键不参与任何逻辑（保留解析仅为兼容历史方案）。
   }
   // 触发条件：code_pattern。空串 = 不限制（总是匹配）。
-  // 整句模式锁定编码匹配（2026-11-22 用户定案）：sentence_mode on 时
-  // 恒 '.{2,}'（2 码起参与重排）——方案节该行读取端忽略（手改 yaml 也
-  // 不生效）；off 时方案节值生效
+  // 2026-12-15 用户令：整句模式**不限制输入编码长度**（原锁定 '.{2,}' 改为
+  // 忽略 code_pattern——1 码起也参与推理；方案节该行仍原样保留/回写，
+  // 仅字词模式生效）。字词模式照旧按方案节 code_pattern 匹配。
   g_code_pattern = s.has_code_pattern ? s.code_pattern : kDefaultCodePattern;
-  if (g_sentence_mode)
-    g_code_pattern = ".{2,}";
   g_code_re_ok = true;
   if (!g_code_pattern.empty()) {
     try {
@@ -707,6 +710,17 @@ static void llm_apply_params() {
   // 上限 32（2026-12-13）：束宽扫描实验 b12/b16 用；GUI 参数行仍钳 [4,8]，
   // 生产默认 4 不变。
   if (g_sent_beam > 32) g_sent_beam = 32;
+  // 第二句显示阈值（2026-12-15 用户令 sent_c2_tau 配置项）：方案缺键回落
+  // env RIME_LLM_SENT_C2_TAU（A/B 旋钮）→ 0.01；值域钳 [0,1]。
+  // 语义：第二句自身概率 p2 ≥ 阈值才显示（0 = 恒显示旧行为）。
+  g_sent_c2_tau = s.has_sent_c2_tau ? s.sent_c2_tau
+                : [] {
+                    const char *e = getenv("RIME_LLM_SENT_C2_TAU");
+                    if (!e || !*e) return 0.01;
+                    return atof(e);
+                  }();
+  if (g_sent_c2_tau < 0.0) g_sent_c2_tau = 0.0;
+  if (g_sent_c2_tau > 1.0) g_sent_c2_tau = 1.0;
   g_n_threads = s.has_cpu_cores ? s.cpu_cores : 4;
   // cap threads at hardware cores: 低核机器不应超订（变慢 + 每线程额外内存）
   unsigned hw = std::thread::hardware_concurrency();
@@ -7491,14 +7505,11 @@ void LlmRerankTranslation::Collect() {
           const char *e = getenv("RIME_LLM_SENT_SLOTS");
           return std::string(e && e[0] ? e : "2sn");
         }();
-        static const double c2_tau = [] {
-          const char *e = getenv("RIME_LLM_SENT_C2_TAU");
-          // 候选 2 显示门（2026-12-14 用户令，不再标定）：**第二句自身概率
-          // ≥ 1% 才显示**——<1% 的第二句是束搜索的边缘假设（首选句近满信
-          // 时尤甚），正是「不合理第二句」的主体。旧值 0 = 恒显示；env 设
-          // 0 恢复旧行为。
-          return e ? atof(e) : 0.01;
-        }();
+        // 候选 2 显示门（2026-12-14 用户令，不再标定；2026-12-15 用户令
+        // 改为方案配置项 sent_c2_tau，默认 0.01，值域 0-1）：**第二句自身
+        // 概率 ≥ 阈值才显示**——低概率第二句是束搜索的边缘假设（首选句近
+        // 满信时尤甚），正是「不合理第二句」的主体。0 = 恒显示旧行为。
+        const double c2_tau = g_sent_c2_tau;
         static const double c2_ratio = [] {
           const char *e = getenv("RIME_LLM_SENT_C2_RATIO");
           return e ? atof(e) : 1e9;   // 默认关（p2/p1 ≤ 1）
@@ -10826,6 +10837,12 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
       p.has_sent_beam = true;
       p.sent_beam = v < 4 ? 4 : (v > 32 ? 32 : v);
     }
+    // 第二句显示阈值（2026-12-15 sent_c2_tau 配置项）：读入钳 [0,1]。
+    double dv = 0.0;
+    if (config->GetDouble("llm_rerank/sent_c2_tau", &dv)) {
+      p.has_sent_c2_tau = true;
+      p.sent_c2_tau = dv < 0.0 ? 0.0 : (dv > 1.0 ? 1.0 : dv);
+    }
     if (config->GetInt("llm_rerank/cpu_cores", &v)) { p.has_cpu_cores = true; p.cpu_cores = v; }
     // bool b 复用上方 enabled/debug_fusion 的声明（同作用域）
     // 整句模式（2026-11-22 取代 two_code_sentence）：新键优先；旧键只在新键
@@ -11702,8 +11719,10 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
     // 触发条件（2026-09-30）：编码串全串匹配 code_pattern（与 speller/
     // auto_select_pattern 同引擎同语义）。空模式 = 不限制。
     // 2026-11-22 整句模式：匹配对象 = 活动段切片 code（多段续打正确）。
+    // 2026-12-15 用户令：整句模式不限制输入编码（忽略 code_pattern，1 码起
+    // 也参与重排）。
     bool matched = true;
-    if (!g_code_pattern.empty()) {
+    if (!g_sentence_mode && !g_code_pattern.empty()) {
       matched = g_code_re_ok && boost::regex_match(code, g_code_re);
     }
     if (!matched) {

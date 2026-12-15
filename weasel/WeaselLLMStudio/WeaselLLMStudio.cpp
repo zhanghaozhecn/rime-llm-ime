@@ -77,7 +77,14 @@ static int g_cfg_y = 0;   // 左列 y 起点（ts(8)，顶对齐）
 #define IDC_MODE_WORD    1032
 #define IDC_MODE_SENT    1033   // 音码整句（sentence_mode: true）
 #define IDC_MODE_XM_SENT 1037   // 形码整句（sentence_mode: true + xingma: true）
-#define IDC_REBEAM       1038   // 全量重算键（rebeam_key；留空=关闭）
+#define IDC_REBEAM       1038   // 全量重算键（rebeam_key；留空=关闭；仅整句显示）
+#define IDC_C2_TAU       1039   // 第二句显示阈值（sent_c2_tau；0-1 默认 0.01；仅整句显示）
+#define IDC_C2_TAU_LBL   1040
+#define IDC_C2_TAU_HELP  1041
+#define IDC_REBEAM_LBL   1042
+#define IDC_REBEAM_HELP  1043
+#define IDC_CODE_PAT_LBL 1044   // 编码匹配行（2026-12-15：仅字词模式显示）
+#define IDC_CODE_PAT_HELP 1045
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 #define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
@@ -127,6 +134,10 @@ struct Params {
   // 用户令默认 4，原 6）。GUI 参数行只在整句档显示「组句束宽」。
   int sent_beam = 4;
   bool has_sent_beam = false;
+  // 第二句显示阈值（2026-12-15 用户令 sent_c2_tau 配置项）：第二句自身概率
+  // p2 ≥ 阈值才显示；值域 [0,1]，默认 0.01（0 = 恒显示旧行为）。
+  double sent_c2_tau = 0.01;
+  bool has_sent_c2_tau = false;
   // 全量重算键（2026-12-14 用户令）：单键字符（如 `）或 Rime 键名（如
   // grave）；空 = 关闭全量重算（默认）。纠错编辑边已并入全量重算。
   std::string rebeam_key;
@@ -275,6 +286,13 @@ static bool load_legacy_params(Params* p) {
       p->sent_beam = v < 4 ? 4 : (v > 32 ? 32 : v);
     }
     else if (key == "rebeam_key") p->rebeam_key = val;
+    else if (key == "sent_c2_tau") {
+      char* end = NULL;
+      double d = strtod(val.c_str(), &end);
+      if (end && end != val.c_str()) {
+        p->sent_c2_tau = d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d);
+      }
+    }
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") p->cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") p->debug_fusion = (val == "true");
@@ -291,7 +309,7 @@ static bool load_legacy_params(Params* p) {
 // ---- 方案内 llm_rerank: 配置节读写（2026-09-30 用户定案：两版统一回归
 // Rime 原生做法——配置作为节写在方案 schema.yaml 里，取消源码版全局
 // %APPDATA%\Rime\llm_rerank.yaml）----
-// 节内键序：enabled / code_pattern / sent_beam / rebeam_key（可选）/
+// 节内键序：enabled / code_pattern / sent_beam / sent_c2_tau / rebeam_key（可选）/
 // cpu_cores / sentence_mode / xingma（可选）/ debug_fusion / model_path ——
 // 两版方案配置节相同，仅组件行不同。
 // （2026-12-14 用户令：旧「整句纠错」correction 键退场——纠错并入
@@ -375,6 +393,15 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.has_sent_beam = true;
     }
     else if (key == "rebeam_key") g_p.rebeam_key = val;
+    // 第二句显示阈值（2026-12-15 用户令 sent_c2_tau 配置项）：读入钳 [0,1]。
+    else if (key == "sent_c2_tau") {
+      char* end = NULL;
+      double d = strtod(val.c_str(), &end);
+      if (end && end != val.c_str()) {
+        g_p.sent_c2_tau = d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d);
+        g_p.has_sent_c2_tau = true;
+      }
+    }
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") g_p.cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") g_p.debug_fusion = (val == "true");
@@ -387,6 +414,12 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
     int v = (e && *e) ? atoi(e) : 4;
     g_p.sent_beam = (v >= 4 && v <= 32) ? v : 4;
   }
+  // 第二句显示阈值（2026-12-15 sent_c2_tau）：方案缺键回落 env（A/B 旋钮）→ 0.01。
+  if (!g_p.has_sent_c2_tau) {
+    const char* e = getenv("RIME_LLM_SENT_C2_TAU");
+    double d = (e && *e) ? atof(e) : 0.01;
+    g_p.sent_c2_tau = d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d);
+  }
   return true;
 }
 
@@ -398,6 +431,7 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back(g_p.enabled ? "  enabled: true" : "  enabled: false");
   sec.push_back("  code_pattern: " + yaml_scalar(g_p.code_pattern));
   sprintf_s(buf, "  sent_beam: %d", g_p.sent_beam); sec.push_back(buf);
+  sprintf_s(buf, "  sent_c2_tau: %.6g", g_p.sent_c2_tau); sec.push_back(buf);
   if (!g_p.rebeam_key.empty())
     sec.push_back("  rebeam_key: " + yaml_scalar(g_p.rebeam_key));
   else
@@ -1405,12 +1439,9 @@ static void on_schema_remove() {
 }
 
 // ---- 控件读写 ----
-// 整句模式锁定编码匹配（2026-11-22）：勾选 → 框固定 '.{2,}' 禁用；
-// 取消 → 恢复勾选前的值可编辑（params_to_ui 读入路径显式设置框状态，
-// 不依赖本事件——BM_SETCHECK 不发 BN_CLICKED，无联动循环）
-static std::wstring g_pat_before_sent;
-// 模式（2026-12-03 → 2026-12-08 三互斥单选）：音码整句/形码整句都锁定
-// 编码匹配 .{2,}（同旧勾选语义）；形码整句另置 xingma。
+// 模式（2026-12-03 → 2026-12-08 三互斥单选）；形码整句另置 xingma。
+// 2026-12-15 用户令：整句模式不限制编码（原锁定 .{2,} 取消），编码匹配
+// 配置项改为**仅字词模式显示**，切模式不再改写/禁用该输入框。
 static const int kModeIds[3] = {IDC_MODE_WORD, IDC_MODE_SENT, IDC_MODE_XM_SENT};
 static const int kModeCount = 3;
 
@@ -1427,8 +1458,6 @@ static void set_ui_mode(int m) {
   for (int i = 0; i < kModeCount; ++i)
     SendMessageW(GetDlgItem(g_hwnd, kModeIds[i]), BM_SETCHECK,
                  i == m ? BST_CHECKED : BST_UNCHECKED, 0);
-  EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT), m >= 1 ? FALSE : TRUE);
-  if (m >= 1) SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
 }
 
 // 参数行（2026-12-10 用户令）：字词模式 CE 固定 32 行/步（CE1-3 三步，
@@ -1444,13 +1473,31 @@ static void set_max_cand_row(int m) {
                   g_slot_beam.empty() ? L"4" : g_slot_beam.c_str());
 }
 
-// 模式切换：整句模式锁编码匹配（不再需要任何 ngram/万象资产）。
+// 整句档专属行（2026-12-15 用户令）：全量重算键 + 第二句显示阈值仅整句模式
+// 显示；字词档整行（标签/输入框/「?」徽标）隐藏。值保留在控件里，切回整句
+// 原样恢复，保存时也不会丢。
+static void set_sent_only_rows(int m) {
+  const bool sent = m >= 1;
+  const int ids[] = {IDC_REBEAM_LBL, IDC_REBEAM, IDC_REBEAM_HELP,
+                     IDC_C2_TAU_LBL, IDC_C2_TAU, IDC_C2_TAU_HELP};
+  for (int id : ids)
+    ShowWindow(GetDlgItem(g_hwnd, id), sent ? SW_SHOW : SW_HIDE);
+}
+
+// 编码匹配行（2026-12-15 用户令：仅字词模式显示；整句模式不限制编码）。
+static void set_code_pat_row(int m) {
+  const bool word = m < 1;
+  const int ids[] = {IDC_CODE_PAT_LBL, IDC_CODE_PAT, IDC_CODE_PAT_HELP};
+  for (int id : ids)
+    ShowWindow(GetDlgItem(g_hwnd, id), word ? SW_SHOW : SW_HIDE);
+}
+
+// 模式切换：整句两档与字词档切换专属行显示（不再改写编码匹配文本）。
 // g_prev_mode 只用于判「是否跨字词/整句边界」——音码整句 ↔ 形码整句互切
 // 不换参数行槽（2026-12-08 三档摊平；否则会把 beam 值串进 ce 槽）。
 static int g_prev_mode = 0;
 static void on_mode_click() {
   int m = ui_mode();
-  HWND pat = GetDlgItem(g_hwnd, IDC_CODE_PAT);
   // 参数行随模式（2026-12-10）：切出整句先存 beam 槽，字词档无参数。
   if ((g_prev_mode >= 1) != (m >= 1)) {
     wchar_t cb[64] = {0};
@@ -1459,22 +1506,9 @@ static void on_mode_click() {
     if (g_slot_beam.empty()) g_slot_beam = L"4";
     set_max_cand_row(m);
   }
+  set_sent_only_rows(m);
+  set_code_pat_row(m);
   g_prev_mode = m;
-  if (m >= 1) {
-    if (g_pat_before_sent.empty()) {
-      wchar_t buf[512] = {0};
-      GetDlgItemTextW(g_hwnd, IDC_CODE_PAT, buf, 512);
-      if (buf[0] && wcscmp(buf, L".{2,}") != 0) g_pat_before_sent = buf;
-    }
-    SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
-    EnableWindow(pat, FALSE);
-  } else {
-    EnableWindow(pat, TRUE);
-    if (!g_pat_before_sent.empty()) {
-      SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, g_pat_before_sent.c_str());
-      g_pat_before_sent.clear();
-    }
-  }
 }
 
 static int logical_cores();   // 定义在下方（线程实测章节）
@@ -1519,12 +1553,25 @@ static void ui_to_params() {
       if (*p < 128) rk += (char)*p;
     g_p.rebeam_key = trim(rk);
   }
+  // 第二句显示阈值（sent_c2_tau）：空/非法 → 0.01；值域钳 [0,1]，回写规范值。
+  {
+    GetDlgItemTextW(g_hwnd, IDC_C2_TAU, buf, 64);
+    wchar_t* end = NULL;
+    double d = wcstod(buf, &end);
+    if (!end || end == buf) d = 0.01;
+    if (d < 0.0) d = 0.0;
+    if (d > 1.0) d = 1.0;
+    g_p.sent_c2_tau = d;
+    wchar_t cb[32];
+    swprintf_s(cb, L"%.6g", d);
+    SetDlgItemTextW(g_hwnd, IDC_C2_TAU, cb);
+  }
   int mode = ui_mode();
   g_p.sentence_mode = (mode >= 1);
   // 形码整句（模式第三档；2026-12-08 摊平）：sentence_mode + xingma 同写。
   g_p.xingma = (mode == 2);
-  // 整句模式锁定编码匹配（2026-11-22）：模式 ≥1 时恒 '.{2,}'
-  if (g_p.sentence_mode) g_p.code_pattern = ".{2,}";
+  // 2026-12-15 用户令：整句模式不限制编码（不再强制写 code_pattern；引擎侧
+  // 整句模式忽略该键，保留字词模式配置原值即可）。
   // 2026-12-03：统一整句模式（LLM beam），ngram/前缀确认键退役。
   g_p.ngram_group = false;
   g_p.prefix_confirm = false;
@@ -1543,7 +1590,7 @@ static std::wstring ui_signature() {
   s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_REBEAM, IDC_MAX_CAND,
-                     IDC_CORES};
+                     IDC_CORES, IDC_C2_TAU};
   wchar_t buf[512];
   for (int id : ids) {
     buf[0] = 0;
@@ -1561,15 +1608,17 @@ static void params_to_ui() {
   SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_SETCHECK,
                g_p.debug_fusion ? BST_CHECKED : BST_UNCHECKED, 0);
   SetDlgItemTextW(g_hwnd, IDC_MODEL, shown_model().c_str());
-  // 整句模式锁定编码匹配显示（2026-11-22）：勾选 → 框固定 '.{2,}' 禁用；
-  // 未勾选 → 方案值可编辑（勾选前的原值记在 g_pat_before_sent 供恢复）
+  // 编码匹配：方案值原样回填（仅字词模式显示/生效；2026-12-15 用户令）。
   SetDlgItemTextW(g_hwnd, IDC_CODE_PAT,
-                  g_p.sentence_mode ? L".{2,}"
-                                    : utf8_to_wide(g_p.code_pattern).c_str());
-  EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT),
-               g_p.sentence_mode ? FALSE : TRUE);
+                  utf8_to_wide(g_p.code_pattern).c_str());
+  EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT), TRUE);
   SetDlgItemTextW(g_hwnd, IDC_REBEAM,
                   utf8_to_wide(g_p.rebeam_key).c_str());
+  {
+    wchar_t cb[32];
+    swprintf_s(cb, L"%.6g", g_p.sent_c2_tau);
+    SetDlgItemTextW(g_hwnd, IDC_C2_TAU, cb);
+  }
   wchar_t buf[64];
   struct { int id; int v; } rows[] = {
       {IDC_CORES, g_p.cpu_cores}};
@@ -1583,6 +1632,8 @@ static void params_to_ui() {
   // 参数行（2026-12-10）：只在整句档显示「组句束宽」；字词档整行隐藏。
   g_slot_beam = std::to_wstring(g_p.sent_beam);
   set_max_cand_row(g_p.sentence_mode ? 1 : 0);
+  set_sent_only_rows(g_p.sentence_mode ? 1 : 0);
+  set_code_pat_row(g_p.sentence_mode ? 1 : 0);
   scan_models(GetDlgItem(g_hwnd, IDC_MODEL));
   refresh_model_status();
   g_ui_sig = ui_signature();   // 脏标记基准（打开下拉是否重读当前文件）
@@ -1656,7 +1707,7 @@ static void hook_button(HWND c) { SetWindowSubclass(c, btn_subclass, 1, 0); }
 // 新增控件请沿用 tw() 排栅格与 HX 徽标列；改完务必截图核对。
 static HWND mk_group(const wchar_t* title, int x, int y, int w, int h);
 static HWND mk_hint(const wchar_t* text, int x, int y, int w);
-static HWND mk_help(int x, int y, const wchar_t* tip);  // 「?」徽标
+static HWND mk_help(int x, int y, const wchar_t* tip, int id = 0);  // 「?」徽标
 static void tip_add(HWND ctl, const wchar_t* text);     // 控件挂悬停提示
 static void tip_init();                                 // tooltips_class32 窗口
 static int  tw(const wchar_t* s, HFONT f);   // 文字像素宽
@@ -1693,7 +1744,7 @@ static const wchar_t* const TIP_CODE_PAT =
     L"　.{4,} 4 码以上　　.{3,4} 3~4 码\n"
     L"　[abcde]{4} 指定首码　　空 = 不限制\n"
     L"含 \\ 的写法要用单引号，如 '\\d{4}'。\n"
-    L"整句模式开启时本项固定为 .{2,}（输入框锁定）。";
+    L"仅字词模式显示/生效；整句模式不限制输入编码（本项隐藏、不生效）。";
 static const wchar_t* const TIP_MAX_TOK =
     L"（已隐藏：上文 token 上限代码内固定 20，2026-12-03 退出 GUI。）";
 static const wchar_t* const TIP_MAX_CAND =
@@ -1724,24 +1775,30 @@ static const wchar_t* const TIP_TCS =
     L"LLM 评分窗——全拼/简拼整句的满覆盖候选优先，部分编码对应的\n"
     L"候选保持引擎序排后；两码一字方案（双拼/五笔/郑码）下与旧\n"
     L"「词长==⌊码长/2⌋」效果一致。\n"
-    L"开启后编码匹配固定为 .{2,}（2 码起参与重排，输入框锁定）。\n"
+    L"整句模式不限制输入编码（编码匹配配置项隐藏且不生效）。\n"
     L"取代 two_code_sentence 两码整句（2026-11-22）。";
 static const wchar_t* const TIP_MODE =
     L"模式（三互斥单选）：\n"
     L"· 字词：只对单个词做 LLM 重排（默认）。\n"
     L"· 音码整句：全拼/带调全拼/方言等音码方案。LLM beam 直接生成整句——\n"
-    L"  候选 1 = 整句首选；候选 2 = 第二句（第二句概率 ≥1% 才显示；\n"
-    L"  不再回退自信前缀；6–10 字前缀提交用数字键 6–0）。\n"
+    L"  候选 1 = 整句首选；候选 2 = 第二句（第二句概率 ≥ 第二句阈值才显示，\n"
+    L"  默认 1%；不再回退自信前缀；6–10 字前缀提交用数字键 6–0）。\n"
     L"  方案词典做繁→简归一化，套异形词改写表（方言繁体词典同样适用）。\n"
     L"· 形码整句：五笔/虎码等码由字形派生的方案——形码无繁简归一化、\n"
     L"  无异形词问题（繁简字形编码不同，如 开 fl / 開 af）。\n"
-    L"整句两档均锁定编码匹配 .{2,}，且不需要 ngram/万象词库资产。";
+    L"整句两档不限制输入编码（编码匹配配置项隐藏且不生效），\n"
+    L"且不需要 ngram/万象词库资产。";
 static const wchar_t* const TIP_REBEAM =
-    L"全量重算键（仅整句模式生效）：组合中按此键触发一次 beam10 全量重算\n"
+    L"全量重算键（仅整句模式显示/生效）：组合中按此键触发一次 beam10 全量重算\n"
     L"（弃增量缓存，替换候选 1/2 句；纠错编辑边并入本次重算）。\n"
     L"填单个字符（如 `）或 Rime 键名（如 grave / F9）；留空 = 关闭全量重算\n"
     L"（默认）。请避开方案里会正常输入的字母/数字键。\n"
     L"保存时会自动补齐 llm_pkeys 组件行（speller 前）。";
+static const wchar_t* const TIP_C2_TAU =
+    L"第二句显示阈值（仅整句模式显示/生效；方案 sent_c2_tau）：\n"
+    L"第二句自身概率 p2 ≥ 阈值才显示为候选 2（否则只保留首选句）。\n"
+    L"范围 0-1，默认 0.01（1%）；0 = 恒显示第二句。\n"
+    L"低概率第二句多为束搜索边缘假设（首选句近满信时尤甚）。";
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后向实时调试窗口推送数据（候选排序/CE/整句槽位），\n"
     L"并把事件/错误写入用户文件夹 llm_rerank\\<方案>\\rime_llm_debug.txt\n"
@@ -1758,12 +1815,12 @@ static const wchar_t* const TIP_CLOSE = L"关闭窗口（不保存未保存的�
 // 一行 = 标签 + 输入框 + 行末「?」徽标（全界面共用一个标签列宽与徽标列）
 static void row_input(int& y, int label_w, const wchar_t* label, int id,
                       int box_w, DWORD style, const wchar_t* tip, int hx,
-                      int label_id = 0) {
+                      int label_id = 0, int help_id = 0) {
   mk(1, label, 0, ts(24), y + ts(3), label_w + ts(4), ts(20), label_id);
   HWND e = mk(2, L"", WS_BORDER | WS_TABSTOP | style, ts(24) + label_w + ts(10),
               y, ts(box_w), ts(22), id);
   tip_add(e, tip);
-  mk_help(hx, y + ts(2), tip);
+  mk_help(hx, y + ts(2), tip, help_id);
   y += ts(30);
 }
 
@@ -1872,13 +1929,12 @@ static void cfg_make_ui() {
     {
       int w = tw(L"全量重算键:", g_font);
       if (w > lw_trig) lw_trig = w;
+      w = tw(L"第二句阈值(0-1):", g_font);
+      if (w > lw_trig) lw_trig = w;
     }
-    row_input(y, lw_trig, L"编码匹配:", IDC_CODE_PAT, 240, 0,
-              TIP_CODE_PAT, HX);
-    // 模式（2026-12-03 定案 2 档 → 2026-12-08 用户令摊平为 3 个互斥单选）：
-    // 字词 / 音码整句 / 形码整句——原「形码」复选框升为第三档，与字词同级。
-    // 整句两档 = LLM beam 出句（候选 1 = 首句、2 = 第二句），不再有
-    // ngram 组句/前缀自动确认/自信前缀槽。
+    // 模式行最前（2026-12-15 用户令：调整配置项位置）；字词 / 音码整句 /
+    // 形码整句三档互斥。整句两档 = LLM beam 出句（候选 1 = 首句、2 = 第二句），
+    // 不再有 ngram 组句/前缀自动确认/自信前缀槽。
     {
       const wchar_t* mtxt[3] = {L"字词", L"音码整句", L"形码整句"};
       int mx = PAD + ts(12);
@@ -1894,8 +1950,16 @@ static void cfg_make_ui() {
     }
     mk_help(HX, y + ts(4), TIP_MODE);
     y += ts(30);
+    // 编码匹配行：仅字词模式显示（2026-12-15 用户令：整句模式不限制编码）。
+    row_input(y, lw_trig, L"编码匹配:", IDC_CODE_PAT, 240, 0, TIP_CODE_PAT, HX,
+              IDC_CODE_PAT_LBL, IDC_CODE_PAT_HELP);
+    // 以下两行仅整句模式显示（2026-12-15 用户令）：
     // 全量重算键（2026-12-14 用户令）：留空 = 不开启全量重算（默认）。
-    row_input(y, lw_trig, L"全量重算键:", IDC_REBEAM, 160, 0, TIP_REBEAM, HX);
+    row_input(y, lw_trig, L"全量重算键:", IDC_REBEAM, 160, 0, TIP_REBEAM, HX,
+              IDC_REBEAM_LBL, IDC_REBEAM_HELP);
+    // 第二句显示阈值（2026-12-15 用户令）：p2 ≥ 阈值才显示，默认 0.01。
+    row_input(y, lw_trig, L"第二句阈值(0-1):", IDC_C2_TAU, 80, 0, TIP_C2_TAU, HX,
+              IDC_C2_TAU_LBL, IDC_C2_TAU_HELP);
     mk_group(L"触发条件", PAD, gy, CW, y - gy + ts(8));
   }
   y += ts(10);
@@ -2068,10 +2132,10 @@ static void tip_add(HWND ctl, const wchar_t* text) {
 // 坑：静态控件**不带 SS_NOTIFY 时 WM_NCHITTEST 返回 HTTRANSPARENT**（鼠标
 // 消息直接穿透给父窗口）→ tooltip 的 TTF_SUBCLASS 永远收不到 WM_MOUSEMOVE，
 // 悬停没反应（2026-09-30 实测：徽标画得出、提示不出）。故必须带 SS_NOTIFY。
-static HWND mk_help(int x, int y, const wchar_t* tip) {
+static HWND mk_help(int x, int y, const wchar_t* tip, int id) {
   HWND c = CreateWindowW(L"STATIC", L"?",
                          WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOTIFY, x + g_cfg_x, y + g_cfg_y,
-                         ts(18), ts(18), g_hwnd, NULL, NULL, NULL);
+                         ts(18), ts(18), g_hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
   tip_add(c, tip);
   return c;
 }
