@@ -37,6 +37,19 @@ void ContextUpdater::Store(Deserializer::KeyType const& k,
     _StoreCand(k, value);
     return;
   }
+
+  if (k[1] == L"cloud_state") {
+    m_pTarget->p_context->cloud_state = _wtoi(value.c_str());
+    return;
+  }
+  if (k[1] == L"cloud_text") {
+    m_pTarget->p_context->cloud_text = unescape_string(value);
+    return;
+  }
+  if (k[1] == L"cloud_key") {
+    m_pTarget->p_context->cloud_key = unescape_string(value);
+    return;
+  }
 }
 
 void ContextUpdater::_StoreText(Text& target,

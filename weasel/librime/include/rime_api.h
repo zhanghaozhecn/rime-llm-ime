@@ -562,6 +562,16 @@ RIME_API int RimeLlmAsyncRevision(void);
 //! 的确认要等下一个 LLM 结果落地才生效。
 RIME_API Bool RimeLlmPendingConfirm(void);
 
+//! Auto cloud-rebeam hint state (2026-12-15; source UI, independent hint bar).
+//! state: 1 = computing, 2 = ready (sentence differs from candidate 0).
+//! text_buf = recomputed sentence (UTF-8), key_buf = selection key display.
+//! Returns False when hidden / not composing / stale / feature off.
+//! NOTE: ASCII only -- rime_api.h is compiled by plugin projects without
+//! /utf-8; keep Chinese out of this block.
+RIME_API Bool RimeLlmCloudHint(RimeSessionId session_id, int* state,
+                               char* text_buf, size_t text_buf_size,
+                               char* key_buf, size_t key_buf_size);
+
 //! Length-key ruler (2026-12-13; source UI). When candidate 0 is the LLM
 //! first sentence and the 67890 length-key snapshot is fresh, write the
 //! codepoint span of chars 6-10 as "start,count" (0-based, i.e. "5,count").

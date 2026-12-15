@@ -523,6 +523,25 @@ RimeGetCandidatePkeysFn GetCandidatePkeysFn() {
   return fn;
 }
 
+// 自动精算提示条（2026-12-15）：独立小窗状态（计算中/就绪句），符号缺失
+// （旧 dll/官方 dll）→ 提示条关闭。
+typedef Bool (*RimeLlmCloudHintFn)(RimeSessionId,
+                                   int*,
+                                   char*,
+                                   size_t,
+                                   char*,
+                                   size_t);
+
+RimeLlmCloudHintFn GetCloudHintFn() {
+  static RimeLlmCloudHintFn fn = []() -> RimeLlmCloudHintFn {
+    HMODULE h = GetModuleHandleW(L"rime.dll");
+    if (!h)
+      return nullptr;
+    return (RimeLlmCloudHintFn)(void*)GetProcAddress(h, "RimeLlmCloudHint");
+  }();
+  return fn;
+}
+
 // "s,c;s,c"（Unicode 码点，0 基）→ 候选 Text 的 wchar 区间（HIGHLIGHTED）
 void AppendDiffAttrs(weasel::Text* text, const char* spans) {
   if (!text || !spans || !spans[0])
@@ -1008,6 +1027,26 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
                 .append(L"\n");
           }
           break;
+        }
+      }
+      // 自动精算提示条（2026-12-15）：独立小窗，不占常规候选框。
+      if (RimeLlmCloudHintFn cf = GetCloudHintFn()) {
+        int cs = 0;
+        char ctxt[512] = {0};
+        char ckey[128] = {0};
+        if (cf(session_id, &cs, ctxt, sizeof(ctxt), ckey, sizeof(ckey)) &&
+            cs != 0) {
+          body.append(L"ctx.cloud_state=")
+              .append(std::to_wstring(cs))
+              .append(L"\n");
+          if (ctxt[0])
+            body.append(L"ctx.cloud_text=")
+                .append(escape_string(u8tow(ctxt)))
+                .append(L"\n");
+          if (ckey[0])
+            body.append(L"ctx.cloud_key=")
+                .append(escape_string(u8tow(ckey)))
+                .append(L"\n");
         }
       }
     }

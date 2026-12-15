@@ -119,15 +119,20 @@ struct CandidateInfo {
 };
 
 struct Context {
-  Context() {}
+  Context() : cloud_state(0) {}
   void clear() {
     preedit.clear();
     aux.clear();
     cinfo.clear();
+    cloud_state = 0;
+    cloud_text.clear();
+    cloud_key.clear();
   }
   bool empty() const { return preedit.empty() && aux.empty() && cinfo.empty(); }
   bool operator==(const Context& ctx) {
-    if (preedit == ctx.preedit && aux == ctx.aux && cinfo == ctx.cinfo)
+    if (preedit == ctx.preedit && aux == ctx.aux && cinfo == ctx.cinfo &&
+        cloud_state == ctx.cloud_state && cloud_text == ctx.cloud_text &&
+        cloud_key == ctx.cloud_key)
       return true;
     return false;
   }
@@ -143,6 +148,11 @@ struct Context {
   Text preedit;
   Text aux;
   CandidateInfo cinfo;
+  // 自动精算提示条（2026-12-15；独立小窗，不进候选框）：state 0=隐藏 /
+  // 1=计算中 / 2=就绪（与首选不同）。text = 精算句，key = 选重键展示。
+  int cloud_state;
+  std::wstring cloud_text;
+  std::wstring cloud_key;
 };
 // for icon type in tip
 enum IconType { SCHEMA, FULL_SHAPE };

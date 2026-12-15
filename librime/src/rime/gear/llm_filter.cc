@@ -5795,17 +5795,239 @@ bool llm_pkeys_query(std::string *top, std::vector<int> *off) {
   return true;
 }
 
-// 全量重算请求（2026-12-13 用户令 ②；2026-12-14 用户令：束宽 8→10，
-// 触发键改为方案配置 llm_rerank/rebeam_key〔空 = 关闭〕，llm_pkeys 处理器
-// 匹配到该键时调用；纠错编辑边并入本次重算）：置位后下一次 Collect 以
-// beam10 全量重算（ResetCache 弃增量缓存），候选 1/2 句整体替换。返回
-// false = 未置位（非整句模式/模型未就绪），处理器放行该键原样上屏。
-static bool g_rebeam_pending = false;
-bool llm_rebeam_request() {
-  if (!g_sentence_mode || !g_loaded.load() || g_load_failed.load())
-    return false;
-  g_rebeam_pending = true;
-  return true;
+// ===== 自动全量精算（2026-12-15） =====
+// 每键常规排序完成后，后台自动对当前活动段跑一次 beam10 全量精算（不读/
+// 不写增量缓存、纠错编辑边并入），结果存隐藏槽位（不进常规候选列表）；
+// 额外选重键（rebeam_key，默认反引号）就绪时提交该句，计算中吞键不等待，
+// 下一键取消旧任务并重新调度。独立提示条经 RimeLlmCloudHint 读状态。
+struct CloudJob {
+  long long gen = 0;
+  std::string input;   // 引擎完整输入（选取校验）
+  std::string code;    // 活动段切片
+  std::string ctx;     // 原始应用上文
+  std::string conf;    // 组合区已确认前缀
+  std::vector<rime_llm_beam::LatEdge> lattice;
+  bool has_lattice = false;
+  std::string base_top;  // 本键常规首选文本（相同则提示条隐藏）
+  bool corr = false;
+};
+static std::atomic<bool> g_cloud_cancel{false};
+static std::mutex g_cloud_mu;
+static std::condition_variable g_cloud_cv;
+static long long g_cloud_gen = 0;
+static bool g_cloud_has_job = false;
+static CloudJob g_cloud_job;
+static std::chrono::steady_clock::time_point g_cloud_due{};
+static std::string g_cloud_cur_input, g_cloud_cur_code;
+static int g_cloud_result_state = 0;  // 0 none / 1 computing / 2 ready
+static long long g_cloud_result_gen = -1;
+static std::string g_cloud_result_text;
+static int g_cloud_ui_state = 0;      // 0 hide / 1 computing / 2 ready(diff)
+static long long g_cloud_ui_gen = -1;
+static std::string g_cloud_ui_text;
+static std::string g_cloud_ui_key = "`";
+static std::atomic<bool> g_cloud_key_on{true};
+static std::atomic<bool> g_cloud_worker_started{false};
+static const bool g_cloud_auto_on = [] {
+  const char *e = getenv("RIME_LLM_AUTO_REBEAM");
+  return !(e && e[0] == '0');
+}();
+static const int g_cloud_quiet_ms = [] {
+  const char *e = getenv("RIME_LLM_CLOUD_QUIET_MS");
+  if (!e || !*e) return 100;
+  int v = atoi(e);
+  return v < 0 ? 0 : (v > 1000 ? 1000 : v);
+}();
+static const double g_cloud_deadline_ms = [] {
+  const char *e = getenv("RIME_LLM_CLOUD_DEADLINE_MS");
+  if (!e || !*e) return 700.0;
+  double v = atof(e);
+  return (v >= 50.0 && v <= 5000.0) ? v : 700.0;
+}();
+
+void llm_cloud_set_key_display(const std::string &spec) {
+  std::lock_guard<std::mutex> lk(g_cloud_mu);
+  g_cloud_ui_key = spec.empty() ? std::string("`") : spec;
+}
+void llm_cloud_set_enabled(bool on) { g_cloud_key_on.store(on); }
+
+// 每键 Apply 入口：输入变化即作废旧代次/取消在途任务并隐藏提示。
+static void cloud_note_key(const std::string &input, const std::string &code) {
+  std::lock_guard<std::mutex> lk(g_cloud_mu);
+  if (input == g_cloud_cur_input && code == g_cloud_cur_code &&
+      (g_cloud_result_state != 0 || g_cloud_has_job))
+    return;  // 同组合重翻译（刷新/重建）：保留当前精算状态
+  ++g_cloud_gen;
+  g_cloud_cancel.store(true);
+  g_cloud_has_job = false;
+  g_cloud_cur_input = input;
+  g_cloud_cur_code = code;
+  g_cloud_result_state = 0;
+  g_cloud_result_gen = g_cloud_gen;
+  g_cloud_result_text.clear();
+  g_cloud_ui_state = 0;
+  g_cloud_ui_gen = g_cloud_gen;
+  g_cloud_ui_text.clear();
+  g_cloud_cv.notify_all();
+}
+
+static void cloud_worker_loop();
+static void cloud_schedule(const std::string &input, const std::string &code,
+                           const std::string &ctx, const std::string &conf,
+                           const std::vector<rime_llm_beam::LatEdge> &lat,
+                           bool has_lat, const std::string &base_top,
+                           bool corr) {
+  if (!g_cloud_auto_on || !g_cloud_key_on.load() || !g_sentence_mode ||
+      !g_loaded.load() || g_load_failed.load() || code.empty() ||
+      input.empty())
+    return;
+  if (!g_cloud_worker_started.load()) {
+    std::lock_guard<std::mutex> lk(g_cloud_mu);
+    if (!g_cloud_worker_started.load()) {
+      std::thread(cloud_worker_loop).detach();
+      g_cloud_worker_started.store(true);
+    }
+  }
+  std::lock_guard<std::mutex> lk(g_cloud_mu);
+  if (input == g_cloud_cur_input && code == g_cloud_cur_code &&
+      g_cloud_result_state != 0)
+    return;  // 同组合已调度/已有结果
+  ++g_cloud_gen;
+  const long long gen = g_cloud_gen;
+  g_cloud_cancel.store(true);  // 取消上一键在途搜索
+  g_cloud_job = CloudJob{};
+  g_cloud_job.gen = gen;
+  g_cloud_job.input = input;
+  g_cloud_job.code = code;
+  g_cloud_job.ctx = ctx;
+  g_cloud_job.conf = conf;
+  g_cloud_job.lattice = lat;
+  g_cloud_job.has_lattice = has_lat;
+  g_cloud_job.base_top = base_top;
+  g_cloud_job.corr = corr;
+  g_cloud_due = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(g_cloud_quiet_ms);
+  g_cloud_has_job = true;
+  g_cloud_cur_input = input;
+  g_cloud_cur_code = code;
+  g_cloud_result_state = 1;
+  g_cloud_result_gen = gen;
+  g_cloud_result_text.clear();
+  g_cloud_ui_state = 1;
+  g_cloud_ui_gen = gen;
+  g_cloud_ui_text.clear();
+  g_cloud_cv.notify_all();
+}
+
+static void cloud_worker_loop() {
+  for (;;) {
+    CloudJob job;
+    {
+      std::unique_lock<std::mutex> lk(g_cloud_mu);
+      while (!g_cloud_has_job) g_cloud_cv.wait(lk);
+      job = g_cloud_job;
+      g_cloud_has_job = false;
+      for (;;) {
+        if (job.gen != g_cloud_gen) break;
+        if (std::chrono::steady_clock::now() >= g_cloud_due) break;
+        g_cloud_cv.wait_until(lk, g_cloud_due);
+        if (g_cloud_has_job) {
+          job = g_cloud_job;
+          g_cloud_has_job = false;
+        }
+      }
+      if (job.gen != g_cloud_gen) continue;
+      g_cloud_cancel.store(false);
+    }
+    bool ok = false;
+    rime_llm_beam::Result r;
+    bool stale = false;
+    if (g_loaded.load() && !g_load_failed.load() && g_ctx && g_vocab &&
+        rime_llm_beam::Beam::Instance().ready()) {
+      {
+        std::lock_guard<std::mutex> lk(g_cloud_mu);
+        if (job.gen != g_cloud_gen) stale = true;
+      }
+      if (!stale) {
+        std::unique_lock<std::mutex> ctx_lk(g_mutex);
+        if (g_cloud_cancel.load()) {
+          stale = true;
+        } else {
+          std::string ctx_used;
+          auto ids = ctx_ids_with_conf(normalize_ctx(job.ctx),
+                                      normalize_ctx(job.conf), &ctx_used);
+          if (!ids.empty() && g_vocab) {
+            const int vs = llama_vocab_n_tokens(g_vocab);
+            float m = 0.0f;
+            double lse = 0.0;
+            const float *cl = ensure_ctx_kv(ids, vs, m, lse);
+            if (cl) {
+              std::vector<float> root(cl, cl + vs);
+              std::vector<uint32_t> beam_ids(ids.begin(), ids.end());
+              ok = rime_llm_beam::Beam::Instance().RunFull(
+                  job.code, beam_ids, root,
+                  job.has_lattice ? &job.lattice : nullptr, &g_cloud_cancel,
+                  g_cloud_deadline_ms, 10, job.corr, &r);
+            }
+          }
+        }
+      }
+    }
+    const bool was_cancelled = g_cloud_cancel.load();
+    {
+      std::lock_guard<std::mutex> lk(g_cloud_mu);
+      if (job.gen != g_cloud_gen) continue;  // 新一代已接管
+      if (ok && r.ok && !r.sentences.empty() && !was_cancelled &&
+          !r.sentences[0].text.empty()) {
+        g_cloud_result_state = 2;
+        g_cloud_result_gen = job.gen;
+        g_cloud_result_text = r.sentences[0].text;
+        g_cloud_ui_gen = job.gen;
+        if (g_cloud_result_text != job.base_top) {
+          g_cloud_ui_state = 2;
+          g_cloud_ui_text = g_cloud_result_text;
+        } else {
+          g_cloud_ui_state = 0;  // 与常规首选相同：提示条隐藏
+          g_cloud_ui_text.clear();
+        }
+        log_msg("cloud: ready gen=%lld code='%s' text='%s' diff=%d ms=%.1f",
+                job.gen, job.code.c_str(), r.sentences[0].text.c_str(),
+                (int)(g_cloud_result_text != job.base_top), r.ms);
+      } else {
+        g_cloud_result_state = 0;
+        g_cloud_result_gen = job.gen;
+        g_cloud_result_text.clear();
+        g_cloud_ui_state = 0;
+        g_cloud_ui_text.clear();
+        log_msg("cloud: none gen=%lld code='%s' ok=%d cancel=%d stale=%d",
+                job.gen, job.code.c_str(), (int)ok, (int)was_cancelled,
+                (int)stale);
+      }
+    }
+  }
+}
+
+// 额外选重键查询（llm_pkeys 调用）：返回 0=不处理（关闭/输入不符/无状态）、
+// 1=计算中（吞键）、2=就绪（文本写入 *text，提交）。
+int llm_cloud_select_query(const std::string &cur_input, std::string *text) {
+  std::lock_guard<std::mutex> lk(g_cloud_mu);
+  if (!g_cloud_auto_on || !g_cloud_key_on.load()) return 0;
+  if (cur_input != g_cloud_cur_input) return 0;
+  if (g_cloud_result_gen != g_cloud_gen) return 0;
+  if (g_cloud_result_state == 1) return 1;
+  if (g_cloud_result_state == 2 && !g_cloud_result_text.empty()) {
+    if (text) *text = g_cloud_result_text;
+    return 2;
+  }
+  return 0;
+}
+// 提交后清掉隐藏结果与提示（组合结束/新组合 Apply 也会清）。
+void llm_cloud_clear() {
+  std::lock_guard<std::mutex> lk(g_cloud_mu);
+  g_cloud_result_state = 0;
+  g_cloud_result_text.clear();
+  g_cloud_ui_state = 0;
+  g_cloud_ui_text.clear();
 }
 
 // 无头探针上文注入（2026-12-01，仅 RimeSetPrecedingText 调用）：直接写
@@ -6365,40 +6587,12 @@ void LlmRerankTranslation::Collect() {
     // 搭 beam 首位置 decode 同批执行（省 score_batch 独立 step2 的一道
     // 权重流式地板）——锁必须连续覆盖 seq_cp 与 decode，否则 worker 的
     // 评分尾清理可能擦掉刚 cp 的 KV。
-    // 全量重算键（2026-12-13 用户令 ②；2026-12-14 用户令束宽 8→**10**）：
-    // `` ` `` 置位 → beam10 全量重算（ResetCache 弃增量缓存与 seq 池；本
-    // 点在 ensure_ctx_kv 之前，ctx 根 seq 随后重建）。槽位 1/2 = 新首选
-    // 句/第二句；W flags 追加 rb。一次性消费；重算后的增量缓存 beam=10，
-    // 下一键（beam4）自动冷跑一次。束宽定案依据：束宽扫描一次性口径
-    // b10-12 为 SER 平台期（~27.4%），b10 最差延迟 413ms 可接受（memory
-    // §28c ⑦）。需要大池（RIME_LLM_SEQ_MAX，默认已抬 768）——一次性全句
-    // 在 256 池会 seq 池耗尽丢假设。
-    if (g_rebeam_pending) {
-      g_rebeam_pending = false;
-      w_rebeam = true;
-      if (g_pkeys_dbg)
-        fprintf(stderr, "pkeys: rebeam consume code='%s'\n", input_.c_str());
-      rime_llm_beam::Beam::Instance().SetBeam(10);
-      rime_llm_beam::Beam::Instance().ResetCache();
-      // 纠错并入全量重算（2026-12-14 用户令）：`` ` `` 一次性重算开启
-      // 编辑边（邻键替换/换位，12-09 通道原样），覆盖整码所有位置——
-      // 同步通道每键 +37.7ms 不可接受（12-09 封存），一次性口径摊销无感。
-      // RIME_LLM_REBEAM_CORR=0 关；形码不启用（字母码非拼音）。Run 之后
-      // 在按键束宽恢复点一并 SetCorrection(false)，增量路径零编辑边。
-      static const bool rb_corr_on = [] {
-        const char *e = getenv("RIME_LLM_REBEAM_CORR");
-        return !(e && e[0] == '0');
-      }();
-      if (rb_corr_on && !g_xingma) {
-        rime_llm_beam::Beam::Instance().SetCorrection(true);
-        w_rebeam_corr = true;
-        w_corr_on = true;
-      }
-    } else {
+    // 旧「反引号同步触发 beam10 替换候选 1/2」已退役（2026-12-15 用户令）：
+    // 全量精算改为每键后台自动执行、结果进隐藏槽位（见 cloud_schedule），
+    // 反引号键只负责选取隐藏结果；常规候选框与首选完全不动。
+    {
       // 测试/实验旋钮（2026-12-14）：RIME_LLM_CORR=1 在**按键路径**强制开
-      // 编辑边——只用于无头探针验证纠错通道（反引号在部分沙箱被 punctuator
-      // 吃掉，探针到不了 llm_pkeys）；代价 = 12-09 实测每键 +37.7ms，生产
-      // 不要开（正式入口是 `` ` `` 一次性重算）。
+      // 编辑边——只用于无头探针验证纠错通道；生产不要开。
       static const bool corr_force = [] {
         const char *e = getenv("RIME_LLM_CORR");
         return e && e[0] == '1';
@@ -9016,6 +9210,34 @@ void LlmRerankTranslation::Collect() {
             wflags, wcomp);
     w_written = true;
   }
+  // 自动全量精算调度（2026-12-15）：本键常规候选与排序已全部完成，后台
+  // 排队 beam10 冷搜（隐藏槽位，不进常规候选框）；下一键 Apply 会取消。
+  {
+    std::vector<rime_llm_beam::LatEdge> clat;
+    bool has_clat = false;
+    if (auto lat = live_lattice(input_)) {
+      has_clat = !lat->empty();
+      clat.reserve(lat->size());
+      for (const auto &le : *lat) {
+        rime_llm_beam::LatEdge x;
+        x.start = le.start;
+        x.end = le.end;
+        x.syllable = le.syllable;
+        x.type = (le.type == 0) ? 0 : (le.type == 1 ? 2 : 1);
+        clat.push_back(std::move(x));
+      }
+    }
+    static const bool cloud_corr_on = [] {
+      const char *e = getenv("RIME_LLM_REBEAM_CORR");
+      return !(e && e[0] == '0');
+    }();
+    const std::string full_input =
+        engine_ ? engine_->context()->input() : input_;
+    const std::string base_top =
+        candidates_.empty() ? std::string() : candidates_[0]->text();
+    cloud_schedule(full_input, input_, ctx_, conf_, clat, has_clat, base_top,
+                   cloud_corr_on && !g_xingma);
+  }
 }
 
 // ============================================================
@@ -9782,6 +10004,7 @@ an<Translation> LlmFilter::Apply(an<Translation> translation,
   const std::string code =
       engine_->context()->input().substr(seg_start, seg_end - seg_start);
   g_last_input = code;
+  cloud_note_key(engine_->context()->input(), code);
   if (g_pkeys_dbg)
     fprintf(stderr, "pkeys: apply gen=%lld code='%s' seg=%zu-%zu\n",
             g_pkeys_gen, code.c_str(), seg_start, seg_end);
@@ -10028,6 +10251,42 @@ extern "C" RIME_API Bool RimeGetCandidateDiff(RimeSessionId session_id,
   if (out.size() + 1 > span_buf_size)
     return False;
   memcpy(span_buf, out.c_str(), out.size() + 1);
+  return True;
+}
+
+// 自动精算提示条状态（2026-12-15）：状态 1=计算中 / 2=就绪且与首选不同；
+// 文本 = 精算句，key = 额外选重键展示串。前端轮询刷新时读取；不占候选框。
+extern "C" RIME_API Bool RimeLlmCloudHint(RimeSessionId session_id, int *state,
+                                          char *text_buf,
+                                          size_t text_buf_size,
+                                          char *key_buf,
+                                          size_t key_buf_size) {
+  using namespace rime;
+  if (state) *state = 0;
+  if (text_buf && text_buf_size) text_buf[0] = 0;
+  if (key_buf && key_buf_size) key_buf[0] = 0;
+  if (!state) return False;
+  an<Session> session(Service::instance().GetSession(session_id));
+  if (!session) return False;
+  Context *ctx = session->context();
+  if (!ctx || !ctx->IsComposing()) return False;
+  std::lock_guard<std::mutex> lk(g_cloud_mu);
+  if (!g_cloud_auto_on || !g_cloud_key_on.load()) return False;
+  if (ctx->input() != g_cloud_cur_input) return False;
+  if (g_cloud_ui_gen != g_cloud_gen || g_cloud_ui_state == 0) return False;
+  auto copy_utf8 = [](char *dst, size_t cap, const std::string &s) {
+    if (!dst || cap == 0) return;
+    size_t n = s.size();
+    if (n >= cap) {
+      n = cap - 1;
+      while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) --n;
+    }
+    memcpy(dst, s.data(), n);
+    dst[n] = 0;
+  };
+  *state = g_cloud_ui_state;
+  copy_utf8(text_buf, text_buf_size, g_cloud_ui_text);
+  copy_utf8(key_buf, key_buf_size, g_cloud_ui_key);
   return True;
 }
 

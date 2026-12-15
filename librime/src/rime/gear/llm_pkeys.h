@@ -28,9 +28,11 @@ class LlmPkeysProcessor : public Processor {
   ProcessResult ProcessKeyEvent(const KeyEvent& key_event) override;
 
  private:
-  // 全量重算键（2026-12-14）：来自方案 llm_rerank/rebeam_key（空 = 关闭）；
-  // 兼容旧测试旋钮 RIME_LLM_REBEAM=1（= 默认反引号 `）或直接指定键名。
+  // 额外选重键（原全量重算键，2026-12-15 改语义）：方案 llm_rerank/
+  // rebeam_key（缺键 = 默认反引号 `，显式空串 = 关闭）；兼容旧测试旋钮
+  // RIME_LLM_REBEAM=1（默认反引号）/0（关）/其它 = 直接指定键。
   bool rebeam_on_ = false;
+  bool sentence_mode_ = false;
   int rebeam_keycode_ = 0;
   int rebeam_modifier_ = 0;
   std::string rebeam_spec_;

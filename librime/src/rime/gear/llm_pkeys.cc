@@ -22,10 +22,12 @@ namespace rime {
 // 返回 false = 数字键不劫持（开关关 / 代次失效 / 无整句快照）。
 bool llm_pkeys_query(std::string *top, std::vector<int> *off);
 
-// 全量重算键置位（定义在 llm_filter.cc）：触发 beam10 全量重算并替换
-// 候选 1/2 句（纠错并入本次重算）。返回 false = 非整句模式/模型未就绪，
-// 处理器放行该键。
-bool llm_rebeam_request();
+// 自动精算隐藏槽位（定义在 llm_filter.cc）：返回 0=不处理/关闭、1=计算中
+// （吞键）、2=就绪（*text = 精算句）。
+int llm_cloud_select_query(const std::string &cur_input, std::string *text);
+void llm_cloud_clear();
+void llm_cloud_set_enabled(bool on);
+void llm_cloud_set_key_display(const std::string &spec);
 
 namespace {
 
@@ -77,12 +79,20 @@ LlmPkeysProcessor::LlmPkeysProcessor(const Ticket& ticket)
   // correction 开关。兼容旧测试旋钮 RIME_LLM_REBEAM：1 = 默认反引号 `，
   // 0 = 强制关闭，其它非空值 = 直接指定键（A/B/探针）。
   std::string spec;
+  bool key_present = false;
   if (engine_ && engine_->schema()) {
     if (Config *config = engine_->schema()->config()) {
       std::string s;
-      if (config->GetString("llm_rerank/rebeam_key", &s)) spec = trim_ws(s);
+      if (config->GetString("llm_rerank/rebeam_key", &s)) {
+        key_present = true;
+        spec = trim_ws(s);
+      }
+      bool sent = false;
+      if (config->GetBool("llm_rerank/sentence_mode", &sent))
+        sentence_mode_ = sent;
     }
   }
+  if (!key_present) spec = "`";  // 缺键 = 默认反引号（2026-12-15 用户令）
   if (const char *e = getenv("RIME_LLM_REBEAM"); e && *e) {
     if (e[0] == '0' && !e[1])
       spec.clear();
@@ -94,6 +104,8 @@ LlmPkeysProcessor::LlmPkeysProcessor(const Ticket& ticket)
   rebeam_spec_ = spec;
   if (parse_rebeam_spec(spec, &rebeam_keycode_, &rebeam_modifier_))
     rebeam_on_ = true;
+  llm_cloud_set_enabled(rebeam_on_);
+  llm_cloud_set_key_display(rebeam_on_ ? spec : std::string());
 }
 
 ProcessResult LlmPkeysProcessor::ProcessKeyEvent(const KeyEvent& key_event) {
@@ -109,33 +121,44 @@ ProcessResult LlmPkeysProcessor::ProcessKeyEvent(const KeyEvent& key_event) {
               key_event.keycode(), (int)key_event.ctrl(), (int)key_event.alt(),
               (int)key_event.release());
   }
-  // 全量重算键（2026-12-13 用户令 ②；2026-12-14 改为方案配置
-  // llm_rerank/rebeam_key，空 = 关闭）：触发 beam10 全量重算并替换
-  // 候选 1/2 句（纠错编辑边并入本次重算）；同码 set_input 走 Compose
-  // 重翻译，filter 消费标志。非整句模式/模型未就绪 → 放行（原样上屏）。
+  // 额外选重键（2026-12-15 用户令）：全量精算已改为每键后台自动执行，
+  // 本键只在整句模式组合态下选取隐藏精算句：就绪 → 临时单候选菜单提交；
+  // 计算中/未就绪 → 吞键不等待（避免落入标点）；非整句模式 → 放行。
   const int ev_mod = key_event.modifier() & kModifierMask & ~kLockMask;
   if (rebeam_on_ && key_event.keycode() == rebeam_keycode_ &&
       ev_mod == rebeam_modifier_ && !key_event.release()) {
     Context *ctx = engine_->context();
-    bool req = false;
-    if (ctx && ctx->IsComposing())
-      req = llm_rebeam_request();
     static const bool dbg = [] {
       const char *e = getenv("RIME_LLM_PKEYS_DBG");
       return e && e[0] == '1';
     }();
-    if (dbg)
-      fprintf(stderr, "pkeys: rebeam spec='%s' on=%d composing=%d req=%d\n",
-              rebeam_spec_.c_str(), (int)rebeam_on_,
-              ctx ? (int)ctx->IsComposing() : -1, (int)req);
-    if (req) {
-      // 同码 set_input 不会重译（Segmentation::Reset 保留 kGuess 段，
-      // TranslateSegments 跳过）→ 先把末段打回 kVoid 强制重翻译。
-      auto& comp = ctx->composition();
-      if (!comp.empty())
-        comp.back().status = Segment::kVoid;
-      ctx->set_input(ctx->input());
-      return kAccepted;
+    if (ctx && ctx->IsComposing() && sentence_mode_) {
+      std::string txt;
+      const int st = llm_cloud_select_query(ctx->input(), &txt);
+      if (dbg)
+        fprintf(stderr, "pkeys: cloud spec='%s' st=%d text='%s'\n",
+                rebeam_spec_.c_str(), st, txt.c_str());
+      if (st == 2 && !txt.empty()) {
+        auto& comp = ctx->composition();
+        if (!comp.empty()) {
+          Segment& seg = comp.back();
+          auto cand = New<SimpleCandidate>("llm_cloud", seg.start, seg.end,
+                                           txt);
+          if (cand) {
+            auto tr = New<FifoTranslation>();
+            tr->Append(cand);
+            auto m = New<Menu>();
+            m->AddTranslation(tr);
+            seg.menu = m;
+            seg.selected_index = 0;
+            if (ctx->ConfirmCurrentSelection()) {
+              llm_cloud_clear();
+              return kAccepted;
+            }
+          }
+        }
+      }
+      return kAccepted;  // 计算中/未就绪：吞键，不等待、不输入标点
     }
     return kNoop;
   }

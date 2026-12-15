@@ -117,9 +117,10 @@ struct Params {
   // p2 ≥ 阈值才显示；值域 [0,1]，默认 0.01（0 = 恒显示旧行为）。
   double sent_c2_tau = 0.01;
   bool has_sent_c2_tau = false;
-  // 全量重算键（2026-12-14 用户令）：单键字符（如 `）或 Rime 键名（如
-  // grave）；空 = 关闭全量重算（默认）。纠错编辑边已并入全量重算。
-  std::string rebeam_key;
+  // 额外选重键（2026-12-15 用户令，原全量重算键）：全量精算改为每键后台
+  // 自动执行、结果进隐藏槽位（独立提示条，不占常规候选框），本键选取精算句。
+  // 默认反引号 `；显式空串 = 关闭自动精算与选重。
+  std::string rebeam_key = "`";
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
 };
@@ -411,10 +412,8 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back("  code_pattern: " + yaml_scalar(g_p.code_pattern));
   sprintf_s(buf, "  sent_beam: %d", g_p.sent_beam); sec.push_back(buf);
   sprintf_s(buf, "  sent_c2_tau: %.6g", g_p.sent_c2_tau); sec.push_back(buf);
-  if (!g_p.rebeam_key.empty())
-    sec.push_back("  rebeam_key: " + yaml_scalar(g_p.rebeam_key));
-  else
-    sec.push_back("  # rebeam_key: <单键字符或 Rime 键名，如 ` / grave；留空=关闭全量重算>");
+  // 始终写出生效行（显式空串 '' = 关闭自动精算与选重；缺键 = 默认反引号）
+  sec.push_back("  rebeam_key: " + yaml_scalar(g_p.rebeam_key));
   sprintf_s(buf, "  cpu_cores: %d", g_p.cpu_cores); sec.push_back(buf);
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
   // 形码方案（2026-12-08 用户定案）：勾选 = 词典不做繁→简转换、不套异形词表。
@@ -1768,10 +1767,11 @@ static const wchar_t* const TIP_MODE =
     L"整句两档不限制输入编码（编码匹配配置项隐藏且不生效），\n"
     L"且不需要 ngram/万象词库资产。";
 static const wchar_t* const TIP_REBEAM =
-    L"全量重算键（仅整句模式显示/生效）：组合中按此键触发一次 beam10 全量重算\n"
-    L"（弃增量缓存，替换候选 1/2 句；纠错编辑边并入本次重算）。\n"
-    L"填单个字符（如 `）或 Rime 键名（如 grave / F9）；留空 = 关闭全量重算\n"
-    L"（默认）。请避开方案里会正常输入的字母/数字键。\n"
+    L"精算选重键（仅整句模式显示/生效）：每键常规排序后后台自动做一次 beam10\n"
+    L"全量精算（纠错并入；独立提示条显示「计算中/精算句」，不改常规候选框）；\n"
+    L"就绪后按此键提交精算句；计算中按键不等待、下一键照常输入并取消旧任务。\n"
+    L"填单个字符（如 `）或 Rime 键名（如 grave / F9）；默认反引号 `。\n"
+    L"显式清空 = 关闭自动精算与选重（环境变量 RIME_LLM_REBEAM=0 亦可关闭）。\n"
     L"保存时会自动补齐 llm_pkeys 组件行（speller 前）。";
 static const wchar_t* const TIP_C2_TAU =
     L"第二句显示阈值（仅整句模式显示/生效；方案 sent_c2_tau）：\n"
@@ -1901,7 +1901,7 @@ static void make_ui() {
     int gy = y; y += ts(26);
     int lw_trig = tw(L"编码匹配:", g_font);
     {
-      int w = tw(L"全量重算键:", g_font);
+      int w = tw(L"精算选重键:", g_font);
       if (w > lw_trig) lw_trig = w;
       w = tw(L"第二句阈值(0-1):", g_font);
       if (w > lw_trig) lw_trig = w;
@@ -1928,8 +1928,8 @@ static void make_ui() {
     row_input(y, lw_trig, L"编码匹配:", IDC_CODE_PAT, 240, 0, TIP_CODE_PAT, HX,
               IDC_CODE_PAT_LBL, IDC_CODE_PAT_HELP);
     // 以下两行仅整句模式显示（2026-12-15 用户令）：
-    // 全量重算键（2026-12-14 用户令）：留空 = 不开启全量重算（默认）。
-    row_input(y, lw_trig, L"全量重算键:", IDC_REBEAM, 160, 0, TIP_REBEAM, HX,
+    // 精算选重键（2026-12-15 用户令）：默认反引号；显式清空 = 关闭。
+    row_input(y, lw_trig, L"精算选重键:", IDC_REBEAM, 160, 0, TIP_REBEAM, HX,
               IDC_REBEAM_LBL, IDC_REBEAM_HELP);
     // 第二句显示阈值（2026-12-15 用户令）：p2 ≥ 阈值才显示，默认 0.01。
     row_input(y, lw_trig, L"第二句阈值(0-1):", IDC_C2_TAU, 80, 0, TIP_C2_TAU, HX,

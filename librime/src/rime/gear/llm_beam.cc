@@ -1490,6 +1490,53 @@ bool Beam::Run(const std::string &code, const std::vector<uint32_t> &ctx_ids,
                    extra_out);
 }
 
+bool Beam::RunFull(const std::string &code,
+                   const std::vector<uint32_t> &ctx_ids,
+                   const std::vector<float> &root_logits,
+                   const std::vector<LatEdge> *lattice,
+                   const std::atomic<bool> *cancel, double deadline_ms,
+                   int beam, bool corr, Result *out) {
+  if (!ready_ || !impl_ || !out) return false;
+  Impl &s = *impl_;
+  if (!s.ctx || !s.ctx_mu) return false;
+  if (ctx_ids.empty() || (int)root_logits.size() != s.n_vocab) return false;
+  const int beam_save = s.beam;
+  const bool corr_save = s.corr;
+  const bool bg_save = s.bg;
+  const bool bg_reuse_save = s.bg_reuse;
+  const int bg_tail_save = s.bg_tail;
+  const int bg_max_save = s.bg_max_edits;
+  const bool has_dl_save = s.has_deadline;
+  const auto dl_save = s.deadline;
+  const std::atomic<bool> *cancel_save = s.cancel;
+  s.beam = beam < 1 ? 1 : (beam > 32 ? 32 : beam);
+  s.corr = corr;
+  s.bg = true;          // 后台搜索：不读/不写增量缓存
+  s.bg_reuse = false;
+  s.bg_tail = 0;
+  s.bg_max_edits = -1;  // 编辑边不设上限（与旧一次性重算同口径）
+  s.cancel = cancel;
+  s.has_deadline = deadline_ms > 0.0;
+  if (s.has_deadline)
+    s.deadline = std::chrono::steady_clock::now() +
+                 std::chrono::milliseconds((long long)deadline_ms);
+  // 全量重算：弃增量缓存与 beam 分区 seq（CE 分区 0..kSeqBase 保留）。
+  s.cache = BeamCache{};
+  s.ResetSeqAlloc();
+  const bool ok = RunLocked(code, ctx_ids, root_logits, true, lattice, out);
+  s.beam = beam_save;
+  s.corr = corr_save;
+  s.bg = bg_save;
+  s.bg_reuse = bg_reuse_save;
+  s.bg_tail = bg_tail_save;
+  s.bg_max_edits = bg_max_save;
+  s.has_deadline = has_dl_save;
+  s.deadline = dl_save;
+  s.cancel = cancel_save;
+  s.ResetSeqAlloc();  // 释放本次精算分配的 beam seq（cache 已清空）
+  return ok;
+}
+
 bool Beam::RunLocked(const std::string &code,
                      const std::vector<uint32_t> &prefix_ids,
                      const std::vector<float> &root_logits_in,
@@ -1499,6 +1546,9 @@ bool Beam::RunLocked(const std::string &code,
   Impl &s = *impl_;
   const int n = (int)code.size();
   if (n == 0) return false;
+  if (s.cancel && s.cancel->load()) return false;
+  if (s.has_deadline && std::chrono::steady_clock::now() > s.deadline)
+    return false;
   const int beam_eff = s.beam;
   beam_log("beam: enter code='%s' n=%d lat=%d ext=%d beam=%d", code.c_str(), n,
            lattice ? (int)lattice->size() : -1, ext_prefix ? 1 : 0, beam_eff);
@@ -1768,6 +1818,9 @@ bool Beam::RunLocked(const std::string &code,
   };
   std::vector<std::vector<SEdge>> edges((size_t)n);
   for (int st = 0; st < n; st++) {
+    if (s.cancel && s.cancel->load()) return false;
+    if (s.has_deadline && std::chrono::steady_clock::now() > s.deadline)
+      return false;
     if (syl[(size_t)st].empty()) continue;
     struct St {
       int cur;

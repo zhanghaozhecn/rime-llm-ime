@@ -78,6 +78,9 @@ int main(int argc, char** argv) {
   GetSentFn get_sent = nullptr;
   typedef void (*SetCtxFn)(RimeSessionId, const char*);
   SetCtxFn set_ctx = nullptr;
+  typedef Bool (*CloudHintFn)(RimeSessionId, int*, char*, size_t, char*, size_t);
+  CloudHintFn cloud_hint_fn =
+      (CloudHintFn)GetProcAddress(h, "RimeLlmCloudHint");
   // 一次性全量翻译（2026-12-14，束宽扫描全量口径）：整码 set_input 单次
   // 重翻译 = `` ` 全量重算语义；dll 未导出时 I 行回落逐键 simulate。
   typedef Bool (*SetInputFn)(RimeSessionId, const char*);
@@ -586,6 +589,37 @@ int main(int argc, char** argv) {
              t2 - t0, count, out.c_str());
       if (want_cmt)
         printf("CMT\t%d\t%s\n", count, cmt_out.c_str());
+    }
+    // 自动精算提示条探针（2026-12-15）：RIME_PROBE_CLOUD_WAIT_MS 等待后台
+    // 精算后查询 RimeLlmCloudHint；RIME_PROBE_CLOUD_SELECT=1 再按反引号并
+    // 输出提交文本（K 行）。
+    {
+      const char* cw = getenv("RIME_PROBE_CLOUD_WAIT_MS");
+      if (cw && *cw) {
+        int ms = atoi(cw);
+        if (ms > 0) Sleep((DWORD)ms);
+        int st = 0;
+        char tb[512] = {0};
+        char kb[128] = {0};
+        if (cloud_hint_fn &&
+            cloud_hint_fn(sid, &st, tb, sizeof(tb), kb, sizeof(kb)))
+          printf("H\t%d\t%s\t%s\n", st, tb, kb);
+        else
+          printf("H\t0\t\t\n");
+        const char* cs = getenv("RIME_PROBE_CLOUD_SELECT");
+        if (cs && strcmp(cs, "1") == 0) {
+          api->process_key(sid, 0x60, 0);
+          RimeCommit commit;
+          RIME_STRUCT_INIT(RimeCommit, commit);
+          if (api->get_commit && api->get_commit(sid, &commit)) {
+            printf("K\t%s\n", commit.text ? commit.text : "");
+            if (api->free_commit) api->free_commit(&commit);
+          } else {
+            printf("K\t\n");
+          }
+        }
+        fflush(stdout);
+      }
     }
     fflush(stdout);
   }

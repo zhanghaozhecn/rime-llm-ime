@@ -243,6 +243,15 @@ class Beam {
            const std::vector<LatEdge> *lattice, Result *out,
            const std::vector<ExtraRow> *extra, ExtraOut *extra_out);
 
+  // 自动全量精算（2026-12-15）：按给定束宽冷搜整码（不读/不写增量缓存，
+  // 清空 beam 分区 seq 后重建），带取消标志与 deadline（每位置检查）。
+  // 须持 ctx_mu 调用（与合批版相同）。返回 false = 取消/超时/不可达。
+  bool RunFull(const std::string &code, const std::vector<uint32_t> &ctx_ids,
+               const std::vector<float> &root_logits,
+               const std::vector<LatEdge> *lattice,
+               const std::atomic<bool> *cancel, double deadline_ms, int beam,
+               bool corr, Result *out);
+
   // 词典读音推导源快照（2026-12-04，llm_dict_lex 消费）：token 表面 +
   // 编译期基准读音（tid → 读音列表，读音 = 音节序列）。内部短持 ctx 锁
   // 拷贝（约几 MB，一次性）。
