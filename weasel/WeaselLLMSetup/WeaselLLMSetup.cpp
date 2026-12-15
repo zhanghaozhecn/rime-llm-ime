@@ -3,11 +3,12 @@
 // 直接安装版（2026-08-27）：读写 %APPDATA%\Rime\llm_rerank.yaml（平面
 // key: value）。llm_filter（librime）对该文件热重载——保存即生效，无需
 // 重新部署。参数三级优先级：schema llm_rerank 节 > 本文件 > 内置默认。
+// 2026-09-30 起配置回归方案 schema.yaml 的 llm_rerank 节（全局
+// %APPDATA%\Rime\llm_rerank.yaml 已废弃，仅作旧 model_path 一次迁移）。
 // 2026-09-04 改版：模型下载移入安装包（装时可选、默认不下载），本界面
-// 只管配置——去掉下载按钮/首次下载提示；模型路径改下拉框（扫描 Rime
-// 用户目录与 %USERPROFILE%\gguf_models 的 .gguf + 浏览），新增模型状态
-// 行（文件存在性/大小）、debug_fusion 诊断开关。（「打开用户文件夹」按钮已于
-// 2026-10-01 按用户要求删除。）
+// 只管配置——模型路径下拉/浏览自 2026-12-02 隐藏（值仍在内部承载并原样
+// 回写，可手改 schema），新增模型状态行、debug_fusion 诊断开关。
+// （「打开用户文件夹」按钮已于 2026-10-01 按用户要求删除。）
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -55,6 +56,7 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #define IDC_MODE_WORD    1032
 #define IDC_MODE_SENT    1033   // 音码整句（sentence_mode: true）
 #define IDC_MODE_XM_SENT 1037   // 形码整句（sentence_mode: true + xingma: true）
+#define IDC_REBEAM       1038   // 全量重算键（rebeam_key；留空=关闭）
 #define IDC_DEBUG        1023
 #define IDC_MAX_CAND     1024
 #define IDC_MAX_CAND_LBL 1036   // 参数行标签（2026-12-07 sent_beam：随模式切换文本）
@@ -97,13 +99,16 @@ struct Params {
   // freq_beta 已删（2026-11-05 标定产物退出用户配置面 → β=12 内置常数，两版统一；
 // v3 2026-11-06 六维联合标定：β12/τ400；用户 bigram 项 2026-11-08 退役，
 // 融合项只剩累计 Unigram log(0.5·p1)）
-  // 2026-12-10 用户令：字词模式 CE 固定 20 行/步（CE2+CE3 两步，CE1 免费），
+  // 2026-12-13 用户令：字词模式 CE 固定 32 行/步（CE1-3 三步，CE1 免费），
   // 退出用户配置面（旧 ce_cands 键只读忽略、保存不再写出）。
   // 组句束宽（2026-12-07 sent_beam 配置项，仅整句模式消费；直通后整句唯一
   // LLM 成本）：钳 [4,8]，缺键回落 env RIME_LLM_SENT_BEAM → 4（2026-12-13
   // 用户令默认 4，原 6）。GUI 参数行只在整句档显示「组句束宽」。
   int sent_beam = 4;
   bool has_sent_beam = false;
+  // 全量重算键（2026-12-14 用户令）：单键字符（如 `）或 Rime 键名（如
+  // grave）；空 = 关闭全量重算（默认）。纠错编辑边已并入全量重算。
+  std::string rebeam_key;
   bool debug_fusion = false;
   std::wstring model_path;  // 显示值（空 = 默认路径）
 };
@@ -243,8 +248,12 @@ static bool load_legacy_params(Params* p) {
     else if (key == "code_pattern") p->code_pattern = val;
     // expected_length_weight 已退役（2026-11-07 → 布尔开关），不迁移
     else if (key == "max_tokens") p->max_tokens = atoi(val.c_str());
-    // ce_cands 2026-12-10 退出配置面（字词固定 20 行/步），旧行忽略
-    else if (key == "sent_beam") p->sent_beam = atoi(val.c_str());
+    // ce_cands 2026-12-13 退出配置面（字词固定 32 行/步），旧行忽略
+    else if (key == "sent_beam") {
+      int v = atoi(val.c_str());
+      p->sent_beam = v < 4 ? 4 : (v > 32 ? 32 : v);
+    }
+    else if (key == "rebeam_key") p->rebeam_key = val;
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") p->cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") p->debug_fusion = (val == "true");
@@ -261,12 +270,13 @@ static bool load_legacy_params(Params* p) {
 // ---- 方案内 llm_rerank: 配置节读写（2026-09-30 用户定案：两版统一回归
 // Rime 原生做法——配置作为节写在方案 schema.yaml 里，取消源码版全局
 // %APPDATA%\Rime\llm_rerank.yaml）----
-// 节内键序：enabled / code_pattern / sent_beam / cpu_cores / sentence_mode /
-// xingma（可选）/ debug_fusion / model_path —— 两版方案配置节相同，仅组件行不同。
-// （2026-12-12：按键内纠错已从控制台删除——体感延迟；引擎仍认方案键
-//   llm_rerank/correction 与 env RIME_LLM_IDLE_CORR，需手动写 yaml）
+// 节内键序：enabled / code_pattern / sent_beam / rebeam_key（可选）/
+// cpu_cores / sentence_mode / xingma（可选）/ debug_fusion / model_path ——
+// 两版方案配置节相同，仅组件行不同。
+// （2026-12-14 用户令：旧「整句纠错」correction 键退场——纠错并入
+//   全量重算；入口 = 本节的 rebeam_key，空/缺键 = 不开全量重算）
 // （max_tokens 2026-12-03 退出 GUI：代码内固定 20，旧行读入后不再写出）
-// （ce_cands 2026-12-10 退出 GUI：字词固定 20 行/步，旧行读入后不再写出）
+// （ce_cands 2026-12-13 退出 GUI：字词固定 32 行/步，旧行读入后不再写出）
 // （freq_beta 已删 2026-11-05：标定产物退出配置面；旧方案残留行读取时忽略）
 static const char* kCfgSection = "llm_rerank:";
 
@@ -317,8 +327,8 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.xingma = (val == "true");
       g_p.has_xingma = true;
     }
-    // correction（2026-12-12 控制台已删除该开关）：读取端忽略、保存时不写出；
-    // 引擎仍认方案键/env，需要时手写 yaml。
+    // correction 旧键：2026-12-14 用户令纠错并入全量重算（入口 = rebeam_key），
+    // 读取端忽略、保存时不写出。
     // two_code_sentence 旧键（2026-11-22 改名 sentence_mode）：只在新键缺席时
     // 兜底一次——真机旧方案直升整句模式，保存后自然换新键（硬忽略会让
     // 已启用整句的机器静默退化）
@@ -337,21 +347,24 @@ static bool parse_llm_section(const std::vector<std::string>& lines) {
       g_p.has_prefix_confirm = true;
     }
     else if (key == "max_tokens") g_p.max_tokens = atoi(val.c_str());
-    // ce_cands 2026-12-10 退出配置面（字词固定 20 行/步）：旧行只读忽略
+    // ce_cands 2026-12-13 退出配置面（字词固定 32 行/步）：旧行只读忽略
     else if (key == "sent_beam") {
-      g_p.sent_beam = atoi(val.c_str());
+      int v = atoi(val.c_str());
+      g_p.sent_beam = v < 4 ? 4 : (v > 32 ? 32 : v);  // 与引擎读入钳 [4,32] 同口径
       g_p.has_sent_beam = true;
     }
+    else if (key == "rebeam_key") g_p.rebeam_key = val;
     // 旧键 ce_budget / max_candidates 语义已废弃（2026-12-03），忽略。
     else if (key == "cpu_cores") g_p.cpu_cores = atoi(val.c_str());
     else if (key == "debug_fusion") g_p.debug_fusion = (val == "true");
     else if (key == "model_path") g_p.model_path = utf8_to_wide(val);
   }
   // 组句束宽（2026-12-07 sent_beam）：方案缺键回落 env（A/B 旋钮）→ 4。
+  // 读入范围与引擎一致 [4,32]（控制台输入保存时仍按 GUI 契约钳 [4,8]）。
   if (!g_p.has_sent_beam) {
     const char* e = getenv("RIME_LLM_SENT_BEAM");
     int v = (e && *e) ? atoi(e) : 4;
-    g_p.sent_beam = (v >= 4 && v <= 8) ? v : 4;
+    g_p.sent_beam = (v >= 4 && v <= 32) ? v : 4;
   }
   return true;
 }
@@ -364,11 +377,16 @@ static std::vector<std::string> build_llm_section() {
   sec.push_back(g_p.enabled ? "  enabled: true" : "  enabled: false");
   sec.push_back("  code_pattern: " + yaml_scalar(g_p.code_pattern));
   sprintf_s(buf, "  sent_beam: %d", g_p.sent_beam); sec.push_back(buf);
+  if (!g_p.rebeam_key.empty())
+    sec.push_back("  rebeam_key: " + yaml_scalar(g_p.rebeam_key));
+  else
+    sec.push_back("  # rebeam_key: <单键字符或 Rime 键名，如 ` / grave；留空=关闭全量重算>");
   sprintf_s(buf, "  cpu_cores: %d", g_p.cpu_cores); sec.push_back(buf);
   sec.push_back(g_p.sentence_mode ? "  sentence_mode: true" : "  sentence_mode: false");
   // 形码方案（2026-12-08 用户定案）：勾选 = 词典不做繁→简转换、不套异形词表。
   if (g_p.xingma) sec.push_back("  xingma: true");
-  // correction 键不再写出（控制台已删除该开关；引擎仍支持手写方案键）。
+  // correction 键不再写出（2026-12-14 用户令：纠错并入全量重算，
+  // 入口 = 上方 rebeam_key；旧键残留读取端忽略、保存时清除）。
   // 2026-12-03：统一整句模式（LLM beam）。ngram_group / prefix_confirm /
   // native_sent / prefix_dyn 已退役，不再写出（旧方案残留键运行期忽略）。
   sec.push_back(g_p.debug_fusion ? "  debug_fusion: true" : "  debug_fusion: false");
@@ -704,7 +722,8 @@ static bool insert_llm_filter(std::vector<std::string>* lines,
 }
 
 // processors 块内幂等插入/迁移 "    - llm_pkeys"（speller 之前；无
-// processors 块返回 false）。67890 长度键 + 全量重算键 `（2026-12-13）。
+// processors 块返回 false）。67890 长度键 + 全量重算键 rebeam_key
+// （2026-12-13；默认键反引号 `，可由方案 rebeam_key 自定义）。
 // 2026-12-13 -7：插入点 selector 前 → **speller 前**——rime_ice 的
 // alphabet 含 `（隔音），speller 会先吃掉 `，全量重算键收不到；已在
 // punctuator/selector 前的旧行迁移到 speller 前（同一次保存内完成）。
@@ -748,7 +767,7 @@ static bool ensure_llm_pkeys(std::vector<std::string>* lines, bool want) {
   }
   if (existing >= 0) return true;
   int at = speller >= 0 ? speller : proc_end + 1;
-  lines->insert(lines->begin() + at, "    - llm_pkeys  # 67890 长度键 + 全量重算 `（2026-12-13）");
+  lines->insert(lines->begin() + at, "    - llm_pkeys  # 67890 长度键 + 全量重算键（rebeam_key）");
   return true;
 }
 
@@ -1391,9 +1410,9 @@ static void set_ui_mode(int m) {
   if (m >= 1) SetDlgItemTextW(g_hwnd, IDC_CODE_PAT, L".{2,}");
 }
 
-// 参数行（2026-12-10 用户令）：字词模式 CE 固定 20 行/步（CE2+CE3 两步），
-// 该项退出配置面 → 字词档整行隐藏；整句档只留「组句束宽 sent_beam」。
-static std::wstring g_slot_beam = L"6";
+// 参数行（2026-12-10 用户令）：字词模式 CE 固定 32 行/步（CE1-3 三步，
+// CE1 免费），该项退出配置面 → 字词档整行隐藏；整句档只留「组句束宽 sent_beam」。
+static std::wstring g_slot_beam = L"4";
 static void set_max_cand_row(int m) {
   const bool sent = m >= 1;
   ShowWindow(GetDlgItem(g_hwnd, IDC_MAX_CAND_LBL), sent ? SW_SHOW : SW_HIDE);
@@ -1401,7 +1420,7 @@ static void set_max_cand_row(int m) {
   if (!sent) return;
   SetDlgItemTextW(g_hwnd, IDC_MAX_CAND_LBL, L"组句束宽(4-8):");
   SetDlgItemTextW(g_hwnd, IDC_MAX_CAND,
-                  g_slot_beam.empty() ? L"6" : g_slot_beam.c_str());
+                  g_slot_beam.empty() ? L"4" : g_slot_beam.c_str());
 }
 
 // 模式切换：整句模式锁编码匹配（不再需要任何 ngram/万象资产）。
@@ -1416,7 +1435,7 @@ static void on_mode_click() {
     wchar_t cb[64] = {0};
     GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, cb, 64);
     if (m < 1) g_slot_beam = cb;   // 切出整句 → 存 beam 槽
-    if (g_slot_beam.empty()) g_slot_beam = L"6";
+    if (g_slot_beam.empty()) g_slot_beam = L"4";
     set_max_cand_row(m);
   }
   g_prev_mode = m;
@@ -1437,15 +1456,23 @@ static void on_mode_click() {
   }
 }
 
+static int logical_cores();   // 定义在下方（线程实测章节）
+
 static void ui_to_params() {
   g_p.enabled = SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED;
   g_p.debug_fusion = SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED;
   wchar_t buf[512];
-  struct { int id; int* v; } ints[] = {
-      {IDC_CORES, &g_p.cpu_cores}};
-  for (auto& r : ints) {
-    GetDlgItemTextW(g_hwnd, r.id, buf, 64);
-    *r.v = (int)wcstol(buf, NULL, 10);
+  // CPU 线程数：输入钳 [1, 逻辑核]（空/0 → 默认 4；超逻辑核按逻辑核）
+  {
+    GetDlgItemTextW(g_hwnd, IDC_CORES, buf, 64);
+    int v = (int)wcstol(buf, NULL, 10);
+    const int maxc = logical_cores();
+    if (v < 1) v = 4;
+    if (maxc > 0 && v > maxc) v = maxc;
+    g_p.cpu_cores = v;
+    wchar_t cb[16];
+    swprintf_s(cb, L"%d", v);
+    SetDlgItemTextW(g_hwnd, IDC_CORES, cb);
   }
   // 参数行随模式（2026-12-10）：只有整句档消费框值（sent_beam 4-8）。
   GetDlgItemTextW(g_hwnd, IDC_MAX_CAND, buf, 64);
@@ -1462,6 +1489,14 @@ static void ui_to_params() {
     for (const wchar_t* p = buf; *p; ++p)
       if (*p < 128) pat += (char)*p;
     g_p.code_pattern = trim(pat);
+  }
+  // 全量重算键（rebeam_key）：单键字符或 Rime 键名，空 = 关闭全量重算。
+  GetDlgItemTextW(g_hwnd, IDC_REBEAM, buf, 128);
+  {
+    std::string rk;
+    for (const wchar_t* p = buf; *p; ++p)
+      if (*p < 128) rk += (char)*p;
+    g_p.rebeam_key = trim(rk);
   }
   int mode = ui_mode();
   g_p.sentence_mode = (mode >= 1);
@@ -1486,7 +1521,8 @@ static std::wstring ui_signature() {
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
   s += (wchar_t)(L'0' + ui_mode());
   s += SendMessageW(GetDlgItem(g_hwnd, IDC_DEBUG), BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0";
-  const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_MAX_CAND, IDC_CORES};
+  const int ids[] = {IDC_MODEL, IDC_CODE_PAT, IDC_REBEAM, IDC_MAX_CAND,
+                     IDC_CORES};
   wchar_t buf[512];
   for (int id : ids) {
     buf[0] = 0;
@@ -1511,6 +1547,8 @@ static void params_to_ui() {
                                     : utf8_to_wide(g_p.code_pattern).c_str());
   EnableWindow(GetDlgItem(g_hwnd, IDC_CODE_PAT),
                g_p.sentence_mode ? FALSE : TRUE);
+  SetDlgItemTextW(g_hwnd, IDC_REBEAM,
+                  utf8_to_wide(g_p.rebeam_key).c_str());
   wchar_t buf[64];
   struct { int id; int v; } rows[] = {
       {IDC_CORES, g_p.cpu_cores}};
@@ -1610,13 +1648,13 @@ static const wchar_t* const TIP_ENABLED =
     L"总开关：开 = 加载模型参与候选重排；关 = 卸载模型释放内存。\n"
     L"保存后立即生效，无需重新部署。";
 static const wchar_t* const TIP_MODEL =
-    L"GGUF 模型文件路径（留空 = 用户文件夹里的默认名）。\n"
-    L"下拉列出用户文件夹与本机 gguf_models 下的模型；\n"
-    L"换模型保存后会自动卸载并重载。";
+    L"GGUF 模型文件路径（方案 llm_rerank/model_path；控制台已隐藏该输入框，\n"
+    L"可手改方案 yaml）。留空 = 用户文件夹里的默认名 chime12l-q4km.gguf。";
 static const wchar_t* const TIP_BROWSE = L"浏览…：选择 .gguf 模型文件。";
 static const wchar_t* const TIP_DOWNLOAD =
-    L"下载模型：ModelScope 直连断点续传（curl -C -），落点 = 左边的模型路径框\n"
-    L"（留空 = 用户文件夹里的默认名 chime12l-q4km.gguf）。\n"
+    L"下载模型：从 GitHub Release 断点续传（curl -C -）下载 chime12l-q4km.gguf\n"
+    L"（约 145MB）。落点 = 方案已配置的模型路径；未配置则默认用户文件夹\n"
+    L"\\chime12l-q4km.gguf（模型状态行会显示文件状态）。\n"
     L"失败会保留 .download 分片，再点一次即续传。";
 static const wchar_t* const TIP_SCHEMA =
     L"配置就写在选中的方案文件里。下拉列出**用户文件夹** %APPDATA%\\Rime 与\n"
@@ -1638,15 +1676,15 @@ static const wchar_t* const TIP_CODE_PAT =
 static const wchar_t* const TIP_MAX_TOK =
     L"（已隐藏：上文 token 上限代码内固定 20，2026-12-03 退出 GUI。）";
 static const wchar_t* const TIP_MAX_CAND =
-    L"整句档参数（2026-12-10）：\n"
+    L"整句档参数：\n"
     L"· 组句束宽 sent_beam（4-8，默认 4）：LLM beam 组句的每码位保留\n"
-    L"  状态数——直通后整句唯一 LLM 成本，\n"
-    L"  wx1000 实测 beam8 为准确率峰值（9/10 回退）。\n"
-    L"字词模式无配置项：CE 固定 20 行/步、CE2+CE3 两步（CE1 免费），\n"
-    L"该项已按 2026-12-10 用户令退出配置面。";
+    L"  状态数——直通后整句唯一 LLM 成本。控制台钳 [4,8]；手改 yaml/env\n"
+    L"  可到 32（实验用，控制台保存会按 4-8 写回）。\n"
+    L"字词模式无配置项：CE 固定 32 行/步、CE1-3 三步（CE1 免费），\n"
+    L"该项已退出配置面。";
 static const wchar_t* const TIP_CORES =
-    L"推理用的 CPU 线程数（默认 4）。不要超过本机物理核；\n"
-    L"点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
+    L"推理用的 CPU 线程数（默认 4，范围 1..本机逻辑核；超范围自动钳制）。\n"
+    L"不要超过本机物理核；点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
 // 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 改为整句冷跑口径；
 // 2026-12-14 随生产默认束宽 4 同步）
 static const wchar_t* const TIP_BENCH =
@@ -1668,21 +1706,27 @@ static const wchar_t* const TIP_TCS =
     L"开启后编码匹配固定为 .{2,}（2 码起参与重排，输入框锁定）。\n"
     L"取代 two_code_sentence 两码整句（2026-11-22）。";
 static const wchar_t* const TIP_MODE =
-    L"模式（三互斥单选；2026-12-03 定案，2026-12-08 摊平为三档）：\n"
+    L"模式（三互斥单选）：\n"
     L"· 字词：只对单个词做 LLM 重排（默认）。\n"
     L"· 音码整句：全拼/带调全拼/方言等音码方案。LLM beam 直接生成整句——\n"
-    L"  候选 1 = 整句首选；候选 2 = 不全自信时的最长自信前缀（可跨多个词，\n"
-    L"  选中只上屏前缀、剩余码继续组合）；全自信时只显示候选 1。\n"
+    L"  候选 1 = 整句首选；候选 2 = 第二句（第二句概率 ≥1% 才显示；\n"
+    L"  不再回退自信前缀；6–10 字前缀提交用数字键 6–0）。\n"
     L"  方案词典做繁→简归一化，套异形词改写表（方言繁体词典同样适用）。\n"
     L"· 形码整句：五笔/虎码等码由字形派生的方案——形码无繁简归一化、\n"
     L"  无异形词问题（繁简字形编码不同，如 开 fl / 開 af）。\n"
     L"整句两档均锁定编码匹配 .{2,}，且不需要 ngram/万象词库资产。";
+static const wchar_t* const TIP_REBEAM =
+    L"全量重算键（仅整句模式生效）：组合中按此键触发一次 beam10 全量重算\n"
+    L"（弃增量缓存，替换候选 1/2 句；纠错编辑边并入本次重算）。\n"
+    L"填单个字符（如 `）或 Rime 键名（如 grave / F9）；留空 = 关闭全量重算\n"
+    L"（默认）。请避开方案里会正常输入的字母/数字键。\n"
+    L"保存时会自动补齐 llm_pkeys 组件行（speller 前）。";
 static const wchar_t* const TIP_DEBUG =
-    L"诊断日志：开启后每次重排都往用户文件夹的 llm_rerank\\<方案> 子目录写\n"
-    L"rime_llm_debug.txt（逐候选 CE / 词频 / 词长与名次变化；语料/账本/CE 偏置表\n"
-    L"同目录，按方案隔离）。排障用，平时关闭。\n"
-    L"实时调试窗口：插件版随『复制文件』装到 Rime 用户文件夹\n"
-    L"llm_rerank\\viewer\\open_debug_window.bat；源码版走托盘「LLM 控制台」。";
+    L"诊断日志：开启后向实时调试窗口推送数据（候选排序/CE/整句槽位），\n"
+    L"并把事件/错误写入用户文件夹 llm_rerank\\<方案>\\rime_llm_debug.txt\n"
+    L"（字词模式另写逐候选 P/D 行；整句模式逐候选信息在实时窗口，\n"
+    L"不写 D 行；语料/账本/CE 偏置表同目录按方案隔离）。排障用，平时关闭。\n"
+    L"实时调试窗口在托盘「LLM 控制台」右列（也可单独运行 WeaselLLMDebug.exe）。";
 static const wchar_t* const TIP_SAVE =
     L"把上面的参数写进选中方案文件的 llm_rerank 配置节（键名与该节里相同），\n"
     L"随后自动触发重新部署——部署完成即生效（配置在方案里，不再有全局文件）。\n"
@@ -1782,7 +1826,7 @@ static void make_ui() {
     ShowWindow(browse, SW_HIDE);
     mk_button_tip(L"下载模型", LX, y - ts(3), dlW, ts(26), IDC_DOWNLOAD,
                   TIP_DOWNLOAD);
-    mk_help(HX, y + ts(2), TIP_MODEL);
+    mk_help(HX, y + ts(2), TIP_DOWNLOAD);
     y += ts(30);
     mk(1, L"", 0, LX, y, ts(140), ts(18), IDC_MSTATUS);
     // 第二段（灰色小字，紧跟状态后）：ID 供 refresh_model_status 填字
@@ -1798,12 +1842,17 @@ static void make_ui() {
   // 满覆盖准入本质是触发/准入条件；复选框不再带英文键名）
   {
     int gy = y; y += ts(26);
-    row_input(y, tw(L"编码匹配:", g_font), L"编码匹配:", IDC_CODE_PAT, 240, 0,
+    int lw_trig = tw(L"编码匹配:", g_font);
+    {
+      int w = tw(L"全量重算键:", g_font);
+      if (w > lw_trig) lw_trig = w;
+    }
+    row_input(y, lw_trig, L"编码匹配:", IDC_CODE_PAT, 240, 0,
               TIP_CODE_PAT, HX);
     // 模式（2026-12-03 定案 2 档 → 2026-12-08 用户令摊平为 3 个互斥单选）：
     // 字词 / 音码整句 / 形码整句——原「形码」复选框升为第三档，与字词同级。
-    // 整句两档 = LLM beam 出句（候选 1 = 句、2 = 自信前缀/第二句），
-    // 不再有 ngram 组句/前缀自动确认两档。
+    // 整句两档 = LLM beam 出句（候选 1 = 首句、2 = 第二句），不再有
+    // ngram 组句/前缀自动确认/自信前缀槽。
     {
       const wchar_t* mtxt[3] = {L"字词", L"音码整句", L"形码整句"};
       int mx = PAD + ts(12);
@@ -1819,6 +1868,8 @@ static void make_ui() {
     }
     mk_help(HX, y + ts(4), TIP_MODE);
     y += ts(30);
+    // 全量重算键（2026-12-14 用户令）：留空 = 不开启全量重算（默认）。
+    row_input(y, lw_trig, L"全量重算键:", IDC_REBEAM, 160, 0, TIP_REBEAM, HX);
     mk_group(L"触发条件", PAD, gy, CW, y - gy + ts(8));
   }
   y += ts(10);

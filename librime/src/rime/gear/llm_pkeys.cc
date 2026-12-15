@@ -4,11 +4,17 @@
 #include <rime/gear/llm_pkeys.h>
 
 #include <rime/candidate.h>
+#include <rime/config.h>
 #include <rime/context.h>
 #include <rime/engine.h>
 #include <rime/key_event.h>
+#include <rime/key_table.h>
 #include <rime/menu.h>
+#include <rime/schema.h>
 #include <rime/translation.h>
+
+#include <cctype>
+#include <cstdlib>
 
 namespace rime {
 
@@ -16,8 +22,9 @@ namespace rime {
 // 返回 false = 数字键不劫持（开关关 / 代次失效 / 无整句快照）。
 bool llm_pkeys_query(std::string *top, std::vector<int> *off);
 
-// 全量重算键置位（定义在 llm_filter.cc）：`` ` `` 触发 beam8 全量重算并
-// 替换候选 1/2 句。返回 false = 非整句模式/模型未就绪，处理器放行该键。
+// 全量重算键置位（定义在 llm_filter.cc）：触发 beam10 全量重算并替换
+// 候选 1/2 句（纠错并入本次重算）。返回 false = 非整句模式/模型未就绪，
+// 处理器放行该键。
 bool llm_rebeam_request();
 
 namespace {
@@ -35,10 +42,59 @@ size_t byte_offset_of_char(const std::string &s, int k) {
   return pos;
 }
 
+std::string trim_ws(const std::string &s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (unsigned char)s[a] <= 0x20) ++a;
+  while (b > a && (unsigned char)s[b - 1] <= 0x20) --b;
+  return s.substr(a, b - a);
+}
+
+// 解析方案 llm_rerank/rebeam_key：单个字符（如 `）或 Rime 键名
+// （如 grave / F9）；支持带修饰的 Rime 写法（如 Control+grave）。
+// 返回 false = 空/无法解析 → 不开启全量重算。
+bool parse_rebeam_spec(const std::string &spec, int *keycode, int *modifier) {
+  if (spec.empty()) return false;
+  if (spec.size() == 1) {
+    unsigned char c = (unsigned char)spec[0];
+    if (c == 0) return false;
+    *keycode = (int)c;
+    *modifier = 0;
+    return true;
+  }
+  KeyEvent ke(spec);
+  if (ke.keycode() <= 0) return false;
+  *keycode = ke.keycode();
+  *modifier = ke.modifier() & kModifierMask & ~kLockMask;
+  return true;
+}
+
 }  // namespace
 
 LlmPkeysProcessor::LlmPkeysProcessor(const Ticket& ticket)
-    : Processor(ticket) {}
+    : Processor(ticket) {
+  // 2026-12-14 用户令：全量重算键改为方案配置 llm_rerank/rebeam_key，
+  // 留空 = 不开全量重算（默认）。纠错编辑边已并入全量重算，不再有独立
+  // correction 开关。兼容旧测试旋钮 RIME_LLM_REBEAM：1 = 默认反引号 `，
+  // 0 = 强制关闭，其它非空值 = 直接指定键（A/B/探针）。
+  std::string spec;
+  if (engine_ && engine_->schema()) {
+    if (Config *config = engine_->schema()->config()) {
+      std::string s;
+      if (config->GetString("llm_rerank/rebeam_key", &s)) spec = trim_ws(s);
+    }
+  }
+  if (const char *e = getenv("RIME_LLM_REBEAM"); e && *e) {
+    if (e[0] == '0' && !e[1])
+      spec.clear();
+    else if (e[0] == '1' && !e[1])
+      spec = "`";
+    else
+      spec = trim_ws(e);
+  }
+  rebeam_spec_ = spec;
+  if (parse_rebeam_spec(spec, &rebeam_keycode_, &rebeam_modifier_))
+    rebeam_on_ = true;
+}
 
 ProcessResult LlmPkeysProcessor::ProcessKeyEvent(const KeyEvent& key_event) {
   // 诊断（RIME_LLM_PKEYS_DBG=2）：逐键打印键码/修饰位——探针里「反引号到不了
@@ -53,30 +109,25 @@ ProcessResult LlmPkeysProcessor::ProcessKeyEvent(const KeyEvent& key_event) {
               key_event.keycode(), (int)key_event.ctrl(), (int)key_event.alt(),
               (int)key_event.release());
   }
-  // 全量重算键（2026-12-13 用户令 ②）：`` ` ``（XK_grave）= beam8 全量
-  // 重算并替换候选 1/2 句；同码 set_input 走 Compose 重翻译，filter 消费
-  // 标志。非整句模式/模型未就绪 → 放行（原样上屏）。
-  // 2026-12-14 用户令：**默认关**——价值分析（memory §28b）：错误句条件
-  // 命中率 ~10%（wiki）/ ~23%（wx1000），同键位成本的候选 2 选择（21% 必
-  // 成）与 67890 前缀提交（0 额外键、剩余重算正确率 >95%）期望收益更高。
-  // RIME_LLM_REBEAM=1 显式开启。
-  if (key_event.keycode() == 0x60 && !key_event.ctrl() && !key_event.alt() &&
-      !key_event.release()) {
-    static const bool rebeam_on = [] {
-      const char *e = getenv("RIME_LLM_REBEAM");
-      return e && e[0] == '1';
-    }();
+  // 全量重算键（2026-12-13 用户令 ②；2026-12-14 改为方案配置
+  // llm_rerank/rebeam_key，空 = 关闭）：触发 beam10 全量重算并替换
+  // 候选 1/2 句（纠错编辑边并入本次重算）；同码 set_input 走 Compose
+  // 重翻译，filter 消费标志。非整句模式/模型未就绪 → 放行（原样上屏）。
+  const int ev_mod = key_event.modifier() & kModifierMask & ~kLockMask;
+  if (rebeam_on_ && key_event.keycode() == rebeam_keycode_ &&
+      ev_mod == rebeam_modifier_ && !key_event.release()) {
     Context *ctx = engine_->context();
     bool req = false;
-    if (rebeam_on && ctx && ctx->IsComposing())
+    if (ctx && ctx->IsComposing())
       req = llm_rebeam_request();
     static const bool dbg = [] {
       const char *e = getenv("RIME_LLM_PKEYS_DBG");
       return e && e[0] == '1';
     }();
     if (dbg)
-      fprintf(stderr, "pkeys: grave on=%d composing=%d req=%d\n",
-              (int)rebeam_on, ctx ? (int)ctx->IsComposing() : -1, (int)req);
+      fprintf(stderr, "pkeys: rebeam spec='%s' on=%d composing=%d req=%d\n",
+              rebeam_spec_.c_str(), (int)rebeam_on_,
+              ctx ? (int)ctx->IsComposing() : -1, (int)req);
     if (req) {
       // 同码 set_input 不会重译（Segmentation::Reset 保留 kGuess 段，
       // TranslateSegments 跳过）→ 先把末段打回 kVoid 强制重翻译。

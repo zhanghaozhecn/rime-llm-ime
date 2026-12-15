@@ -45,27 +45,36 @@
 //                                                    "词"列加 ◇ 前缀）
 //                                                    v10（2026-12-09）尾追三字段
 //                                                    （仅整句直通分支发送）：
-//                                                    whit=层内 beam 命中、
-//                                                    wrank=rank_words 名次(1基)、
-//                                                    wtier=单字非整读层标记
-//   B|HH:MM:SS|input|top|pfull|conf|prefix|prefix_end|uf_on|uf_tick|uf_hits|uf_bonus|rank_n
+//                                                    whit=层内 beam 命中（诊断，
+//                                                    已不参与排序）、wrank=
+//                                                    rank_words 名次(1基，诊断)、
+//                                                    wtier=单字非整读层标记(排序)
+//                                                    v11（2026-12-14）尾追四字段：
+//                                                    span=候选覆盖码长(排序键)、
+//                                                    comp=1 联想/补全(排序键)、
+//                                                    cov=1 有 CE 证据、
+//                                                    qterm=A5 惩罚项(字词模式
+//                                                    进总分；f29)
+//   B|HH:MM:SS|input|top|pfull|conf|prefix|prefix_end|uf_on|uf_tick|uf_hits|uf_bonus|rank_n|s2_text|s2_p|s2_shown
 //                                                    整句模式 beam 摘要（v9，
 //                                                    2026-12-04；仅整句模式且
 //                                                    beam 出句时发送）：
 //                                                    top=首选句文本
 //                                                    pfull=整句置信 p_末
 //                                                    conf=1 全自信
-//                                                    prefix=自信前缀（可空）
-//                                                    prefix_end=前缀码偏移
-//                                                    （替代 12.03 退役的 T 行
-//                                                    句子 CE 表——原区域改造为
-//                                                    「整句模式区」）
+//                                                    prefix/prefix_end=退役前缀槽
+//                                                    （字段留空保位；v11 起
+//                                                    候选2 改用尾三字段）
 //                                                    v10 尾五字段（2026-12-09）：
 //                                                    uf_on=beam 用户词频开关、
 //                                                    uf_tick=查询 tick、uf_hits=
 //                                                    首选路径命中词数、uf_bonus=
 //                                                    命中 bonus 合计(nats)、
 //                                                    rank_n=rank_words 词池大小
+//                                                    v11 尾三字段（2026-12-14）：
+//                                                    s2_text=第二句文本、
+//                                                    s2_p=第二句概率、
+//                                                    s2_shown=1 实际进菜单
 //   U|HH:MM:SS|input|i|word|slice|eff|bonus        用户词频命中（协议 v10，
 //                                                    2026-12-09）：首选路径上
 //                                                    实际吃到 bonus 的 token，
@@ -173,6 +182,8 @@ struct Row {
   std::wstring seg;            // v7: token 边界段显（cm/ak；空=显示原词）
   // v10（2026-12-09，整句直通）：层内 beam 命中 / 名次 / 单字非整读层
   std::wstring whit, wrank, wtier;
+  // v11（2026-12-14）：直通排序键（span/comp/cov）+ 字词模式 A5 惩罚项
+  std::wstring span, comp, cov, qterm;
   bool win0 = false;  // 尾窗透传（灰字）
 };
 // 句子 CE 行（协议 v8 T 行，2026-11-30）：组句段显 / CE（总 CE = 逐 token 求和）
@@ -454,12 +465,16 @@ static std::wstring u1_proc(const Row &r, int wl, int wu) {
   return lead + b;
 }
 
-// 总分格：融合分纯分值（= 词频两项 + CE + CE偏置，各过程在自带格内；
-// 尾窗透传行无融合分 → —）
+// 总分格：融合分纯分值（= 词频两项 + CE + CE偏置 + A5 惩罚 qterm；
+// 各过程在自带格内；qterm 非 0 时尾注，尾窗透传行无融合分 → —）
 static std::wstring fused_proc(const Row &r, int wl) {
   double fu;
   if (!num_of(r.fused, fu)) return L"—";
-  return padl(f1(fu), wl);
+  std::wstring s = padl(f1(fu), wl);
+  double q;
+  if (num_of(r.qterm, q) && q != 0.0)
+    s += L" (A5 " + f1(q) + L")";
+  return s;
 }
 
 // 词列文本：token 边界段显（v7 seg，如 cm/ak；单 token 词服务端原样发）
@@ -470,11 +485,12 @@ static std::wstring word_txt(const Row &r) {
   return base;
 }
 
-// 词列（协议 v10，2026-12-09）：在段显/原词前加证据标签——
-//   P1  = beam 候选 1（首选句置顶槽，避免与引擎首选混淆）
-//   B<n> = 层内 beam 命中，n = rank_words 名次（1 基）
-//   T1  = 单字前缀简拼/纠错层（排序里排在整读之后）
-//   ◇   = OOV 注入词（v9，紧跟词面）
+// 词列（协议 v10/v11）：在段显/原词前加证据标签——
+//   P1    = beam 候选 1（首选句置顶槽，避免与引擎首选混淆）
+//   L<s>[c] = 直通排序层：span=s 码长、c=联想/补全（v11 排序键）
+//   B<n>  = beam rank_words 名次（1 基）——**仅诊断，v2026.12.14 起已不参与排序**
+//   T1    = 单字前缀简拼/纠错层（排序里排在整读之后）
+//   ◇     = OOV 注入词（v9，紧跟词面）
 // 标签只加在格内文本、不单独占列（Studio 右列网格宽度已满）。
 static std::wstring word_cell(const Inv &inv, const Row &r) {
   std::wstring pre;
@@ -485,6 +501,11 @@ static std::wstring word_cell(const Inv &inv, const Row &r) {
       break;
     }
   if (p1) pre += L"P1 ";
+  if (!r.span.empty()) {
+    pre += L"L" + r.span;
+    if (r.comp == L"1") pre += L"c";
+    pre += L" ";
+  }
   if (r.whit == L"1" && !r.wrank.empty() && r.wrank != L"0")
     pre += L"B" + r.wrank + L" ";
   if (r.wtier == L"1") pre += L"T1 ";
@@ -556,8 +577,8 @@ static std::wstring ce_sum_expr(const SentRow &r) {
 
 // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——12.03 句子 CE 退役
 // 后 T 行不再发送，区域改由 B 行驱动：候选1 = beam 首选句 + pfull 置信
-// （全自信标 ✓）；前缀槽已退役（2026-12-13），引擎 B 行前缀字段恒空，
-// 候选2 行不再出现。旧 T 行解析保留但不再驱动显示）
+// （全自信标 ✓）；v11（2026-12-14）：候选2 = 第二句（2sn 槽位）+ p2 概率 +
+// 是否实际进菜单。旧 T 行解析保留但不再驱动显示）
 static void fill_sent(const Inv &inv) {
   ListView_DeleteAllItems(h_sent);
   if (inv.beam.empty() && inv.uf.empty() && inv.uf_on.empty()) {
@@ -834,6 +855,13 @@ static void handle_line(const std::string &line) {
       r.wrank = u8w(f[24]);
     if (f.size() > 25)  // v10：单字非整读层标记（1=前缀简拼/纠错）
       r.wtier = u8w(f[25]);
+    if (f.size() > 28) {  // v11：直通排序键 span|comp|cov
+      r.span = u8w(f[26]);
+      r.comp = u8w(f[27]);
+      r.cov = u8w(f[28]);
+    }
+    if (f.size() > 29)  // v11：字词模式 A5 惩罚项（进总分）
+      r.qterm = u8w(f[29]);
     g_invs.back().rows.push_back(std::move(r));
     if (!g_paused) {
       if (g_view == (int)g_invs.size() - 1) update_current();
@@ -860,11 +888,21 @@ static void handle_line(const std::string &line) {
     b.text = u8w(f[3]);
     b.conf = L"pfull=" + u8w(f[4]) + (f[5] == "1" ? L" ✓自信" : L"");
     g_invs.back().beam.push_back(std::move(b));
-    if (!u8w(f[6]).empty()) {
+    // 协议 v11（2026-12-14）：候选2 = 第二句（2sn 槽位；s2_text/s2_p/s2_shown）。
+    // 旧 DLL 的 prefix 字段（f[6]）兼容保留兜底。
+    if (f.size() > 15 && !u8w(f[13]).empty()) {
+      BeamRow p;
+      p.slot = L"候选2";
+      p.text = u8w(f[13]);
+      std::wstring pp = u8w(f[14]);
+      if (!pp.empty()) pp = L"p2=" + pp;
+      p.conf = pp + (f[15] == "1" ? L" 显示" : L" 未显示");
+      g_invs.back().beam.push_back(std::move(p));
+    } else if (!u8w(f[6]).empty()) {
       BeamRow p;
       p.slot = L"候选2";
       p.text = u8w(f[6]) + L"@0-" + u8w(f[7]);
-      p.conf = L"自信前缀";
+      p.conf = L"自信前缀(旧)";
       g_invs.back().beam.push_back(std::move(p));
     }
     // 协议 v10（2026-12-09）：用户词频先验状态（尾五字段）
@@ -1027,9 +1065,9 @@ static void make_ui() {
                     8, 360, 1078, 188, IDC_STREAM, g_font);
   SendMessageW(h_stream, LB_SETITEMHEIGHT, 0, (LPARAM)ts(18));
   // 整句模式区（2026-12-04 v9：原「句子 CE」两列退役——T 行不再发送；
-  // 改三列 槽位/文本/置信，数据 = 协议 v9 B 行：候选1 = beam 首选句 +
-  // pfull、候选2 = 自信前缀）。
-  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 6–10 字提交按数字键 6–0）", SS_LEFT,
+  // 改三列 槽位/文本/置信，数据 = 协议 v9/v11 B 行：候选1 = beam 首选句 +
+  // pfull、候选2 = 第二句；6–10 字提交按数字键 6–0）。
+  mk_ctl(L"STATIC", L"整句模式（候选1 = beam 首选句 · 候选2 = 第二句 · 6–10 字提交按数字键 6–0）", SS_LEFT,
          8, 552, 700, 16, IDC_SENTLBL, g_font_hint);
   h_sent = mk_ctl(WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT |
                                       LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
@@ -1053,7 +1091,7 @@ static void make_ui() {
   h_foot = mk_ctl(L"STATIC",
                   L"数据源 \\\\.\\pipe\\rime_llm_live · 开关 = 方案 "
                   L"llm_rerank/debug_fusion（改后重新部署）· 预解 = 上文 KV 预解码"
-                  L"命中",
+                  L"命中 · L<s>/T1=排序层 B<n>=词池名次(仅诊断)",
                   SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 8, 758, 1078, 16, IDC_FOOT,
                   g_font_hint);
 }
