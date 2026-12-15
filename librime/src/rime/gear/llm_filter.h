@@ -25,6 +25,7 @@ class LlmRerankTranslation : public Translation {
                        const std::string& input,
                        size_t seg_start, size_t seg_end,
                        const std::string& ctx,
+                       const std::string& conf,
                        const std::string& src,
                        Engine* engine);
   bool Next() override;
@@ -39,6 +40,7 @@ class LlmRerankTranslation : public Translation {
   size_t seg_start_ = 0;  // 活动段在原始 input 中的区间 [seg_start_, seg_end_)
   size_t seg_end_ = 0;    // （整句模式满覆盖 FM 判定用；单段 = [0, input 全长)）
   std::string ctx_;    // normalized context text (TSF or commit history)
+  std::string conf_;   // confirmed composition segments (temporary context)
   std::string src_;    // context source: "tsf" | "rime"
   Engine* engine_ = nullptr;  // N-gram 组句（schema_id / 已确认前缀）
   size_t index_ = 0;
@@ -62,12 +64,6 @@ class LlmFilter : public Filter {
   // Commit history fallback: concat all committed texts of this session.
   // Engine thread only (Context is not thread-safe).
   std::string CommitHistoryText() const;
-
-  // 前缀软确认执行（2026-11-23）：context update_notifier 回调。选在
-  // PushInput 时（composition 仍是上一轮的、menu 已填充）执行 ctx->Select；
-  // filter 阶段 seg.menu 尚未 AddTranslation（恒 null），不能在那里做。
-  void OnContextUpdate(Context* ctx);
-  connection update_conn_;
 
   // Engine commit sink: fired when text is committed to the frontend.
   // Starts async pre-decode of the upcoming context (TSF context text

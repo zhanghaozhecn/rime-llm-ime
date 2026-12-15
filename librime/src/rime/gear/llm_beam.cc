@@ -1,5 +1,6 @@
 // llm_beam.cc — LLM 整句 beam（Route A 移植，见 llm_beam.h 头注释）。
 #include <rime/gear/llm_beam.h>
+#include <rime/gear/llm_ctx_common.h>
 
 #include <rime/gear/llm_pinyin_table.h>
 
@@ -94,7 +95,7 @@ static int kMaxSeqs_rt() {
 // worker 行 1..、整句基座 19——全部维持现值不动），beam 分区 [64..255]：
 // prefix seq = kSeqBase，假设行 AllocSeq 从 kSeqBase+1 起。容量 192 ≥
 // PruneSeqs 预算 96 + 本键新分配余量。
-constexpr int kSeqBase = 64;
+constexpr int kSeqBase = llm_ctx::kBeamSeqBase;
 
 struct TrieNode {
   std::unordered_map<std::string, int> child;
