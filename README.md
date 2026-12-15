@@ -15,6 +15,9 @@
 > - 载荷：rime.dll `881d6c5e`（10,410,496 B）/ WeaselLLMSetup `aa731608` /
 >   WeaselLLMStudio `9ac50281` / WeaselLLMDebug `6e4e3841`；包
 >   **16,372,984 B sha1 `2235ad3f`**；细节 `memory/wiki10000-console-20261212.md` §30。
+> - **插件版同步（2026-12-15）**：`rime-llm-rerank` 提交 `a02dfe8`（已推送）——
+>   `rebeam_key` 配置键、协议 v11、comment 只留排序键、安装器全量重算键输入框
+>   等同步完成；插件侧无 dll 改动（仍 `9BE62695`）。
 >
 > **2026-12-14 已发版 v2026.12.14-5（标准延迟测试与线程实测束宽同步为 4）**——
 > - 标准延迟测试 `probe-scratch/chime_conv/sent_latency100.py` 的沙箱
