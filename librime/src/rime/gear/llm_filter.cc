@@ -3804,6 +3804,23 @@ static bool cand_is_sentence(const an<Candidate> &c) {
   return false;
 }
 
+// 排序证据文本（2026-12-15）：简化器（emoji/简繁）与唯一化器会给候选套
+// ShadowCandidate/UniquifiedCandidate（文本可能变成 emoji 单码点等），
+// 读音层/CE/读音支持判定须按真身文本判——否则 emoji 影子候选会被当成
+// 单字且读音表查无此字 → 误判 tier0 整读层（1 码输入时真实汉字全是前缀
+// 层 tier1 → emoji 全部被顶到最前）。真身缺失回退显示文本。
+static std::string cand_evidence_text(const an<Candidate> &c) {
+  if (!c)
+    return std::string();
+  const std::string t = c->type();
+  if (t == "uniquified" || t == "shadow" || t == "simplified") {
+    an<Candidate> g = Candidate::GetGenuineCandidate(c);
+    if (g && g.get() != c.get())
+      return g->text();
+  }
+  return c->text();
+}
+
 // 垃圾候选文本守卫（2026-12-05）：字面 "<unk>"（SPM unk 词面）与 U+FFFD
 // 替换符永不是合法候选——进评分窗占免费席、进菜单显脏。收集期丢弃，
 // debug 留痕（引擎若真产出此类候选，日志可见、语料 engine_top 不再被污染）。
@@ -8106,7 +8123,8 @@ void LlmRerankTranslation::Collect() {
         const std::map<std::string, std::string> *syl = nullptr;
         syll_chars_table(&syl);
         for (size_t i = 0; i < seq.size(); i++) {
-          if (utf8_len(seq[i]->text()) != 1)
+          const std::string ev = cand_evidence_text(seq[i]);
+          if (utf8_len(ev) != 1)
             continue;
           const long long s = (long long)seq[i]->start();
           const long long e = (long long)seq[i]->end();
@@ -8115,7 +8133,7 @@ void LlmRerankTranslation::Collect() {
           if (s0 < 0 || e0 <= s0 || (size_t)e0 > input_.size())
             continue;
           if (single_char_tier_penalty(
-                  syl, seq[i]->text(),
+                  syl, ev,
                   input_.substr((size_t)s0, (size_t)(e0 - s0))))
             tier1[i] = 1;
         }
@@ -8306,6 +8324,7 @@ void LlmRerankTranslation::Collect() {
         std::vector<char> cesrc(seq.size(), 2);
         for (size_t i = 0; i < seq.size(); i++) {
           const an<Candidate> &c = seq[i];
+          const std::string ev = cand_evidence_text(c);
           comp[i] = cand_is_completion(c) ? 1 : 0;
           if (!top_text.empty() && c->text() == top_text) istop[i] = 1;
           const long long s = (long long)c->start();
@@ -8325,12 +8344,12 @@ void LlmRerankTranslation::Collect() {
             hit[i] = 1;
             rankv[i] = it->second;
           }
-          if (utf8_len(c->text()) == 1) {
+          if (utf8_len(ev) == 1) {
             const long long s0 = s - (long long)seg_start_;
             const long long e0 = e - (long long)seg_start_;
             if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
                 single_char_tier_penalty(
-                    syl, c->text(),
+                    syl, ev,
                     input_.substr((size_t)s0, (size_t)(e0 - s0))))
               tier[i] = 1;
           }
@@ -8338,7 +8357,7 @@ void LlmRerankTranslation::Collect() {
           // 路径前缀 → 免费全式；单 token → 根行 CE1；其余 2+ token 攒批。
           std::vector<llama_token> toks;
           if (ce_on || sent_dump) {
-            toks = tokenize(c->text().c_str());
+            toks = tokenize(ev.c_str());
             ntok[i] = (int)toks.size();
           }
           if (ce_on && s == (long long)seg_start_ && !toks.empty()) {
@@ -8354,7 +8373,7 @@ void LlmRerankTranslation::Collect() {
                 if (s0 < 0 || e0 <= s0 || (size_t)e0 > input_.size())
                   return true;
                 return rime_llm_beam::Beam::Instance().SupportsReading(
-                    c->text(), input_.substr((size_t)s0, (size_t)(e0 - s0)));
+                    ev, input_.substr((size_t)s0, (size_t)(e0 - s0)));
               }();
               int hitp = -1;
               for (size_t p = 0; p < beam_res.paths.size() && hitp < 0; p++) {
@@ -8412,7 +8431,7 @@ void LlmRerankTranslation::Collect() {
               } else if (ce_fill_steps >= 2 && !beam_ctx_keep.empty() &&
                          ce_fill_maxq > 0 && lex_ok &&
                          !toks_have_unk(toks) &&
-                         (int)toks.size() <= (int)utf8_len(c->text()) &&
+                         (int)toks.size() <= (int)utf8_len(ev) &&
                          (ce_fill_steps >= 3
                               ? (int)toks.size() >= 2
                               : (int)toks.size() == 2)) {
@@ -8872,14 +8891,17 @@ void LlmRerankTranslation::Collect() {
         if (it != sent_live_info.end()) si = &it->second;
       }
       int wtier = si ? si->tier : 0;
-      if (!si && utf8_len(c->text()) == 1) {
-        const long long s0 = (long long)c->start() - (long long)seg_start_;
-        const long long e0 = (long long)c->end() - (long long)seg_start_;
-        if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
-            single_char_tier_penalty(
-                syl, c->text(),
-                input_.substr((size_t)s0, (size_t)(e0 - s0))))
-          wtier = 1;
+      if (!si) {
+        const std::string ev = cand_evidence_text(c);
+        if (utf8_len(ev) == 1) {
+          const long long s0 = (long long)c->start() - (long long)seg_start_;
+          const long long e0 = (long long)c->end() - (long long)seg_start_;
+          if (s0 >= 0 && e0 > s0 && (size_t)e0 <= input_.size() &&
+              single_char_tier_penalty(
+                  syl, ev,
+                  input_.substr((size_t)s0, (size_t)(e0 - s0))))
+            wtier = 1;
+        }
       }
       // 协议 v11（2026-12-14）：直通 C 行补齐实际排序键与 CE 证据——
       //   ce(f4) = -加权CE（与字词模式同格法），ce1..3/tailw = 原始分量/尾项；

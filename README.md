@@ -1,5 +1,16 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-15 已发版 v2026.12.15-5（修复整句模式 1 码 emoji 影子候选插到最前）**——
+> - **根因**：emoji 影子（ShadowCandidate）显示文本为 emoji 单码点，1 码输入时
+>   真实汉字读音是 slice 前缀 → tier1；emoji 文本查读音表 miss → 被误判 tier0
+>   整读层（排序链 tier 先于 CE）→ 全部插到最前。
+> - **修复**：排序证据（读音层/CE tokenize/读音支持/补算队列）统一用
+>   `cand_evidence_text()` 剥到真身文本；emoji 与真身同层同证据、稳定排序紧邻
+>   真身。插件 `llm_filter.lua` 同名同语义同步。
+> - 验证：沙箱真模型 `y` final 由 🈶,🌧,🚬…（修复前）→ 要,用,音,有,🈶,一,1️⃣…
+>   （修复后）；载荷 rime.dll `da03d142`（9,332,224 B）；setup 15,939,822 B
+>   sha1 `ddc5deb3`；插件 `smoke_sent_rank` 9/9 等全过。
+>
 > **2026-12-15 已发版 v2026.12.15-4（上文管理简化 + 恢复已确认段作临时上下文）**——
 > - **删除恒假旧管线**：运行期恒 false 的 ngram 组句 / 前缀软确认 / 句子 CE /
 >   native_sent / prefix_dyn 全部移除；旧统一回退 `RIME_LLM_CTX_UNIFIED/ANCHOR/CAP`
