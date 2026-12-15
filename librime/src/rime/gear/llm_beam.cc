@@ -48,7 +48,7 @@ static const bool kBeamCeLseOff = [] {
   return !(e && e[0] == '0');
 }();
 
-// 稀疏 head（2026-12-11 最小引擎）：beam 步只算 lattice 边/闭合标点的
+// 稀疏 head（2026-12-11 最小引擎）：beam 步只算 lattice 边的
 // logits（gather 输出词表行），不再算满 36k 词表；CE/ctx 路径保持满 head。
 // A/B：RIME_LLM_SPARSE_HEAD=0 关闭。与 kBeamRows 互斥（后者要整行 lse）。
 static const bool kSparseHead = [] {
@@ -510,7 +510,6 @@ struct Beam::Impl {
   // 独立锁（sup_mu）：读侧在 filter 主线程逐候选查询，与 ctx_mu 无关。
   std::unordered_map<std::string, std::vector<std::vector<std::string>>> sup;
   mutable std::mutex sup_mu;
-  int closure_ids[4] = {-1, -1, -1, -1};
   int beam = 8;
   // 2026-12-09 实验：纠错编辑边开关（filter 每键设置；形码关闭）。
   bool corr = false;
@@ -991,12 +990,6 @@ bool Beam::Init(llama_model *model, const llama_vocab *vocab, int n_threads,
   }
   base_entries.clear();
   base_entries.shrink_to_fit();
-
-  const char *cl[4] = {"。", "，", "？", "！"};
-  for (int i = 0; i < 4; i++) {
-    auto it = s.tok_id.find(cl[i]);
-    s.closure_ids[i] = it == s.tok_id.end() ? -1 : (int)it->second;
-  }
 
   ready_ = !s.trie.empty() && s.trie[0].child.size() > 0;
   beam_log("beam: init ok vocab=%d trie_nodes=%d syls=%d trad=%d beam=%d",
@@ -2184,17 +2177,11 @@ bool Beam::RunLocked(const std::string &code,
     }
   }
 
-  std::vector<uint32_t> cids;
-  for (int i = 0; i < 4; i++)
-    if (s.closure_ids[i] >= 0) cids.push_back((uint32_t)s.closure_ids[i]);
-
-  // 稀疏 head 的 id 集：该位置的格边 token + 终态的闭合标点（去重）
+  // 稀疏 head 的 id 集：该位置的格边 token（去重）
   auto make_sparse_ids = [&](int pos) {
     std::vector<int32_t> ids;
     if (pos < n)
       for (const auto &e : edges[(size_t)pos]) ids.push_back((int32_t)e.tid);
-    if (pos == n)
-      for (uint32_t t : cids) ids.push_back((int32_t)t);
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
@@ -2578,36 +2565,6 @@ bool Beam::RunLocked(const std::string &code,
     }
 
     if (pos == n) {
-      if (!cids.empty()) {
-        for (int i = 0; i < m; i++) {
-          const float *lg = logits_of(i);
-          if (!lg) continue;
-          double best = -INFINITY;
-          for (uint32_t t : cids)
-            best = (std::max)(best, (double)(lg[t] - kLogZ));
-          double se = 0.0;
-          for (uint32_t t : cids) se += std::exp((double)(lg[t] - kLogZ) - best);
-          double lse = best + std::log((std::max)(se, 1e-12));
-          double cl = (std::max)(-9.5, (std::min)(0.0, lse));
-          // 2026-12-14 用户令（单字排序）：**单 token 句的闭合标点项降权**。
-          // 闭合项 = P(。|该句)，对多 token 句是合法的句末信号；单字/单词输入
-          // 时整句就是一个 token，该项退化为「这个字后面接句号的概率」——既
-          // 不是字频也不是上文推理，但恰好与本机 93 码普查里「常用字」高度
-          // 吻合（P(。|福) 型句末字 vs 弗/李/吴 型句首字），全开时会把生僻
-          // 句首字压到后面、全关时反过来（普查 6/93 → 11/93 例外）。取舍
-          // 见 memory：默认 0.5 折中。A/B：RIME_LLM_SENT_CLOSE1=0/1 全关/全开。
-          static const double close1_w = [] {
-            const char *e = getenv("RIME_LLM_SENT_CLOSE1");
-            double v = (e && *e) ? atof(e) : 0.5;
-            if (v < 0.0) v = 0.0;
-            if (v > 1.0) v = 1.0;
-            return v;
-          }();
-          double cl_term = 1.05 * cl;
-          if (active[(size_t)i].tseq.size() == 1) cl_term *= close1_w;
-          active[(size_t)i].lm += cl_term;
-        }
-      }
       // 闲时纠错（2026-12-10）：首选假设的累计编辑数上限。多编辑路径
       // （Stage 1 的 23%）在闲时方案里不做——错码被改两处的句子容易整句
       // 走样，用户硬约束是「原先正确的句子尽量不被误纠」。全部超限时

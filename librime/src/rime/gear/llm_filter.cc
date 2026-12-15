@@ -10370,7 +10370,8 @@ void LlmRerankTranslation::Collect() {
           const bool ob = utf8_len(seq[b]->text()) == 1;
           if (oa && ob && tier[a] != tier[b]) return tier[a] < tier[b];
           // 2026-12-14 用户令（第三批收尾）：**istop 彻底退出排序**。它原本只
-          // 为「无上文单字排序混乱」兜底（beam 首选句含闭合标点先验）；现在
+          // 为「无上文单字排序混乱」兜底（beam 首选句曾含闭合标点先验；该
+          // 闭合项已于 2026-12-15 删除）；现在
           // 无上文直接不吃 CE、退回引擎序（t2s 下更准），有上文则由带上文的
           // CE 决定，istop 不再需要。保留作调试标签 `*`。
           if (cov[a] != cov[b]) return cov[a] > cov[b];
