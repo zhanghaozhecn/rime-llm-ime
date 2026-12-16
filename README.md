@@ -1,5 +1,19 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-16 已发版 v2026.12.16-5（异步重算提示条样式与候选框统一）**——
+> - 异步重算提示条不再用系统 infobk 配色/消息字体：分层小窗改用与候选框
+>   同一套 `UIStyle` 绘制——背景 `back_color`、边框宽度/颜色 `border` /
+>   `border_color`、圆角 `corner_radius`、阴影 `shadow_*`、字体 `font_face` /
+>   `font_point`、文字色 `candidate_text_color`、内边距 `margin_x/y` 均取自
+>   `weasel.yaml` / 配色方案（`weasel.custom.yaml` 修改并部署后随之生效）。
+>   仍不抢焦点、可点击穿透。
+> - 载荷变化：WeaselServer `9a805d4a`（2,337,792 B）、weaselx64 `d9a9b981` /
+>   weasel32 `5c00833f`（UI 重编，x64+Win32 双 TSF）、其余 11 件同 12.16-4
+>   （rime.dll 仍 `bab2121b`）；setup 15,999,354 B sha1 `dd6bf5a5`。
+> - 插件版同步（`rime_llm.dll` `a1953692` 6,179,840 B + `llm_filter.lua`
+>   `dac9c016`）：读取 `build/weasel.yaml`（或 `RIME_LLM_WEASEL_STYLE_YAML`）
+>   同款样式；`smoke_cloud` 14/14 通过。
+>
 > **2026-12-16 已发版 v2026.12.16-4（首键冷启动修复 + 卡死排障日志）**——
 > - 「部署后第一个进程打字卡死」修复：词典读音表换表（本机 rime_ice 实测
 >   1083–1240ms）不再放在首键 Collect 同步路径——模型加载完成后后台线程

@@ -2,11 +2,88 @@
 #include <WeaselUI.h>
 #include "WeaselPanel.h"
 #include <ShellScalingApi.h>
+#include <cmath>
+#include <cwctype>
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
 
 using namespace weasel;
 
-// 自动精算提示条（2026-12-15）：独立顶层小窗，不占常规候选框。只显示
-// 「计算中」/「键 精算：句」两类状态；不抢焦点、不可点击（WS_EX_TRANSPARENT）。
+// 自动精算提示条（2026-12-15；2026-12-16 样式统一）：独立顶层小窗，不占
+// 常规候选框。绘制复用候选窗 UIStyle（weasel.yaml style/ 与配色方案：
+// 背景/边框圆角/阴影/字体字号/文字色/内边距），与候选框同一套样式配置；
+// 不抢焦点、不可点击（分层窗 + WS_EX_TRANSPARENT）。
+static inline bool CloudHintColorTransparent(int c) {
+  return (c & 0xff000000) == 0;
+}
+static inline Gdiplus::Color CloudHintColor(int c) {
+  return Gdiplus::Color::MakeARGB((BYTE)((c >> 24) & 0xff), (BYTE)GetRValue(c),
+                                  (BYTE)GetGValue(c), (BYTE)GetBValue(c));
+}
+static std::wstring CloudHintTrim(const std::wstring& s) {
+  size_t a = 0, b = s.size();
+  while (a < b && iswspace(s[a])) ++a;
+  while (b > a && iswspace(s[b - 1])) --b;
+  return s.substr(a, b - a);
+}
+static std::wstring CloudHintLower(std::wstring s) {
+  for (auto& ch : s) ch = (wchar_t)towlower(ch);
+  return s;
+}
+// 按 style/font_face（可逗号分隔候选、带 :weight/:italic 后缀）建 GDI+ 字体；
+// 字号与候选框同口径：font_point * dpi / 72 像素。
+static Gdiplus::Font* CloudHintBuildFont(const std::wstring& spec,
+                                         int font_point,
+                                         int dpi) {
+  int px = (int)std::ceil((double)(font_point > 0 ? font_point : 12) * dpi /
+                          72.0);
+  if (px < 8) px = 8;
+  size_t pos = 0;
+  while (pos <= spec.size()) {
+    size_t comma = spec.find(L',', pos);
+    std::wstring item = spec.substr(
+        pos, comma == std::wstring::npos ? std::wstring::npos : comma - pos);
+    pos = (comma == std::wstring::npos) ? spec.size() + 1 : comma + 1;
+    size_t colon = item.find(L':');
+    std::wstring name = CloudHintTrim(item.substr(0, colon));
+    bool bold = false, italic = false;
+    if (colon != std::wstring::npos) {
+      std::wstring suffix = CloudHintLower(item.substr(colon + 1));
+      size_t p2 = 0;
+      while (p2 <= suffix.size()) {
+        size_t c2 = suffix.find(L':', p2);
+        std::wstring tok = CloudHintLower(CloudHintTrim(suffix.substr(
+            p2, c2 == std::wstring::npos ? std::wstring::npos : c2 - p2)));
+        p2 = (c2 == std::wstring::npos) ? suffix.size() + 1 : c2 + 1;
+        if (tok == L"bold" || tok == L"heavy" || tok == L"black" ||
+            tok == L"demi_bold" || tok == L"semi_bold" ||
+            tok == L"extra_bold" || tok == L"ultra_bold" ||
+            tok == L"medium")
+          bold = true;
+        if (tok == L"italic" || tok == L"oblique") italic = true;
+      }
+    }
+    if (name.empty()) continue;
+    Gdiplus::FontFamily ff(name.c_str());
+    if (ff.GetLastStatus() != Gdiplus::Ok) continue;
+    INT style = (bold ? Gdiplus::FontStyleBold : 0) |
+                (italic ? Gdiplus::FontStyleItalic : 0);
+    Gdiplus::Font* f = new Gdiplus::Font(
+        &ff, (Gdiplus::REAL)px, style, Gdiplus::UnitPixel);
+    if (f && f->GetLastStatus() == Gdiplus::Ok) return f;
+    delete f;
+  }
+  const Gdiplus::FontFamily* generic = Gdiplus::FontFamily::GenericSansSerif();
+  Gdiplus::Font* f = new Gdiplus::Font(
+      generic, (Gdiplus::REAL)px, Gdiplus::FontStyleRegular,
+      Gdiplus::UnitPixel);
+  return f;
+}
+
 class CloudHintWindow {
  public:
   CloudHintWindow() = default;
@@ -24,7 +101,7 @@ class CloudHintWindow {
     RegisterClassExW(&wc);  // 已注册失败无害
     hwnd_ = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE |
-            WS_EX_TRANSPARENT,
+            WS_EX_TRANSPARENT | WS_EX_LAYERED,
         L"WeaselCloudHintBar", L"", WS_POPUP, 0, 0, 0, 0, parent, nullptr,
         GetModuleHandleW(nullptr), this);
     return hwnd_ != nullptr;
@@ -36,7 +113,7 @@ class CloudHintWindow {
       hwnd_ = nullptr;
     }
     if (font_) {
-      DeleteObject(font_);
+      delete font_;
       font_ = nullptr;
     }
   }
@@ -47,6 +124,7 @@ class CloudHintWindow {
   }
 
   void ShowText(const std::wstring& text,
+                const weasel::UIStyle& style,
                 const RECT& panel_rc,
                 bool panel_visible,
                 const RECT& input_rc) {
@@ -54,10 +132,6 @@ class CloudHintWindow {
     if (text.empty()) {
       Hide();
       return;
-    }
-    if (text != text_) {
-      text_ = text;
-      font_ = EnsureFont();
     }
     int dpi = 96;
     HMONITOR monw = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
@@ -67,25 +141,58 @@ class CloudHintWindow {
           dx > 0)
         dpi = (int)dx;
     }
-    const double scale = dpi / 96.0;
+    if (dpi_ != dpi || !has_style_ || !font_ || style_ != style) {
+      dpi_ = dpi;
+      style_ = style;
+      has_style_ = true;
+      if (font_) {
+        delete font_;
+        font_ = nullptr;
+      }
+      font_ = CloudHintBuildFont(style_.font_face, style_.font_point, dpi_);
+    }
+    text_ = text;
+    const double scale = dpi_ / 96.0;
+    auto S = [&](int v) { return (int)std::lround((double)v * scale); };
+    const int margin_x = std::max(1, std::abs(S(style_.margin_x)));
+    const int margin_y = std::max(1, std::abs(S(style_.margin_y)));
+    const int border = std::max(0, S(style_.border));
+    const int shadow_radius = std::max(0, S(style_.shadow_radius));
+    const int shadow_ox = S(style_.shadow_offset_x);
+    const int shadow_oy = S(style_.shadow_offset_y);
+    int offset_x = 0, offset_y = 0;
+    if (shadow_radius != 0) {
+      offset_x = std::abs(shadow_ox) + shadow_radius * 2;
+      offset_y = std::abs(shadow_oy) + shadow_radius * 2;
+      if (shadow_ox != 0 || shadow_oy != 0) {
+        offset_x -= shadow_radius / 2;
+        offset_y -= shadow_radius / 2;
+      }
+    }
+    offset_x += border * 2;
+    offset_y += border * 2;
+    offset_x_ = offset_x;
+    offset_y_ = offset_y;
 
-    const int pad_x = (int)(10 * scale);
-    const int pad_y = (int)(5 * scale);
-    const int max_w = (int)(520 * scale);
-    HDC hdc = GetDC(hwnd_);
-    HFONT old = (HFONT)SelectObject(hdc, font_);
-    RECT calc{0, 0, 0, 0};
-    DrawTextW(hdc, text_.c_str(), (int)text_.size(), &calc,
-              DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    TEXTMETRICW tm{};
-    GetTextMetricsW(hdc, &tm);
-    SelectObject(hdc, old);
-    ReleaseDC(hwnd_, hdc);
-    int content_w = (int)(calc.right - calc.left);
-    int height = tm.tmHeight + pad_y * 2;
-    int width = content_w + pad_x * 2;
-    if (width > max_w) width = max_w;
-    if (width < (int)(60 * scale)) width = (int)(60 * scale);
+    int tw = 0, th = 0;
+    if (font_ && !text_.empty()) CloudHintMeasure(font_, text_, &tw, &th);
+    const int max_w = (int)std::lround(520.0 * scale);
+    if (tw + margin_x * 2 > max_w) tw = std::max(0, max_w - margin_x * 2);
+    if (th <= 0)
+      th = (int)std::ceil(
+          (double)(style_.font_point > 0 ? style_.font_point : 12) * dpi_ /
+          72.0);
+    int inner_w = tw + margin_x * 2;
+    const int min_w = std::abs(S(style_.min_width));
+    if (min_w > 0 && inner_w < min_w) inner_w = min_w;
+    int inner_h = th + margin_y * 2;
+    const int min_h = std::abs(S(style_.min_height));
+    if (min_h > 0 && inner_h < min_h) inner_h = min_h;
+    const int box_w = inner_w + offset_x * 2;
+    const int box_h = inner_h + offset_y * 2;
+    content_rc_ = CRect(offset_x, offset_y, box_w - offset_x, box_h - offset_y);
+    win_w_ = box_w;
+    win_h_ = box_h;
 
     // 锚定：候选窗可见 → 紧贴候选窗下/上沿；否则退到光标矩形下方。
     RECT work{};
@@ -95,27 +202,27 @@ class CloudHintWindow {
       MONITORINFO mi = {sizeof(MONITORINFO)};
       if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
     }
-    int x = panel_visible ? panel_rc.left : input_rc.left;
-    int y = panel_visible ? panel_rc.bottom + (int)(4 * scale)
-                          : input_rc.bottom + (int)(4 * scale);
-    if (y + height > work.bottom && work.bottom > work.top) {
-      y = (panel_visible ? panel_rc.top : input_rc.top) - height -
-          (int)(4 * scale);
-    }
-    if (x < work.left) x = work.left;
-    if (work.right > work.left && x + width > work.right)
-      x = work.right - width;
-    if (y < work.top) y = work.top;
     if (work.right <= work.left || work.bottom <= work.top) {
-      // 无有效工作区（远程/异常）：退化为不显示，避免乱飞。
       Hide();
       return;
     }
-    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width, height,
+    const int gap = (int)std::lround(4 * scale);
+    const int cw = box_w - offset_x * 2;
+    const int ch = win_h_ - offset_y * 2;
+    int cx = panel_visible ? panel_rc.left : input_rc.left;
+    int cy = panel_visible ? panel_rc.bottom + gap : input_rc.bottom + gap;
+    if (cy + ch > work.bottom) {
+      cy = (panel_visible ? panel_rc.top : input_rc.top) - gap - ch;
+    }
+    if (cx + cw > work.right) cx = work.right - cw;
+    if (cx < work.left) cx = work.left;
+    if (cy < work.top) cy = work.top;
+    const int wx = cx - offset_x;
+    const int wy = cy - offset_y;
+    SetWindowPos(hwnd_, HWND_TOPMOST, wx, wy, box_w, win_h_,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     visible_ = true;
-    InvalidateRect(hwnd_, nullptr, TRUE);
-    UpdateWindow(hwnd_);
+    Render();
   }
 
  private:
@@ -141,8 +248,7 @@ class CloudHintWindow {
         return MA_NOACTIVATE;
       case WM_PAINT: {
         PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
-        self->Paint(hdc);
+        BeginPaint(hwnd, &ps);
         EndPaint(hwnd, &ps);
         return 0;
       }
@@ -151,49 +257,167 @@ class CloudHintWindow {
     }
   }
 
-  HFONT EnsureFont() {
-    if (font_) return font_;
-    NONCLIENTMETRICSW ncm{sizeof(NONCLIENTMETRICSW)};
-    int pt = 9;
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
-      pt = ncm.lfMessageFont.lfHeight;
-    else
-      pt = -12;
-    font_ = CreateFontW(pt, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                        DEFAULT_PITCH | FF_DONTCARE, nullptr);
-    return font_;
+  static void CloudHintMeasure(Gdiplus::Font* font,
+                               const std::wstring& text,
+                               int* w,
+                               int* h) {
+    Gdiplus::Bitmap bmp(1, 1, PixelFormat32bppPARGB);
+    Gdiplus::Graphics g(&bmp);
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap |
+                       Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    Gdiplus::RectF box;
+    g.MeasureString(text.c_str(), (INT)text.size(), font, Gdiplus::PointF(0, 0),
+                    &fmt, &box);
+    *w = (int)std::ceil(box.Width);
+    *h = (int)std::ceil(box.Height);
   }
 
-  void Paint(HDC hdc) {
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    HBRUSH bg = CreateSolidBrush(GetSysColor(COLOR_INFOBK));
-    FillRect(hdc, &rc, bg);
-    DeleteObject(bg);
-    HPEN pen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_3DSHADOW));
-    HPEN old_pen = (HPEN)SelectObject(hdc, pen);
-    HBRUSH old_brush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(pen);
-    HFONT old = (HFONT)SelectObject(hdc, font_ ? font_ : EnsureFont());
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, GetSysColor(COLOR_INFOTEXT));
-    RECT tr = rc;
-    tr.left += 10;
-    tr.right -= 10;
-    DrawTextW(hdc, text_.c_str(), (int)text_.size(), &tr,
-              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    SelectObject(hdc, old);
+  void DrawBack(Gdiplus::Graphics& g) {
+    CRect rc = content_rc_;
+    const double scale = dpi_ / 96.0;
+    const int radius = std::max(
+        0, (int)std::lround((double)std::max(0, style_.round_corner_ex) * scale));
+    const int border = std::max(
+        0, (int)std::lround((double)std::max(0, style_.border) * scale));
+    const int blur_rad = std::max(
+        0, (int)std::lround((double)std::max(0, style_.shadow_radius) * scale));
+    if (blur_rad > 0 && !CloudHintColorTransparent(style_.shadow_color)) {
+      const int ox =
+          (int)std::lround((double)style_.shadow_offset_x * scale);
+      const int oy =
+          (int)std::lround((double)style_.shadow_offset_y * scale);
+      CRect srect(offset_x_ + ox, offset_y_ + oy,
+                  rc.Width() + offset_x_ + ox,
+                  rc.Height() + offset_y_ + oy);
+      const int bw = rc.Width() + offset_x_ * 2;
+      const int bh = rc.Height() + offset_y_ * 2;
+      Gdiplus::Bitmap* shadow_bmp =
+          new Gdiplus::Bitmap(bw, bh, PixelFormat32bppPARGB);
+      {
+        Gdiplus::Graphics gs(shadow_bmp);
+        gs.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        const int alpha = (int)((style_.shadow_color >> 24) & 0xff);
+        const BYTE r = (BYTE)GetRValue(style_.shadow_color);
+        const BYTE gg = (BYTE)GetGValue(style_.shadow_color);
+        const BYTE b = (BYTE)GetBValue(style_.shadow_color);
+        Gdiplus::Color shadow_color =
+            Gdiplus::Color::MakeARGB((BYTE)alpha, r, gg, b);
+        if (ox != 0 || oy != 0) {
+          GraphicsRoundRectPath shadow_path(srect, radius);
+          Gdiplus::SolidBrush shadow_brush(shadow_color);
+          gs.FillPath(&shadow_brush, &shadow_path);
+        } else {
+          const int step = alpha / blur_rad / 2;
+          Gdiplus::Pen pen_shadow(shadow_color, 1.0f);
+          CRect rr = srect;
+          for (int i = 0; i < blur_rad; ++i) {
+            GraphicsRoundRectPath round_path(rr, radius + 1 + i);
+            gs.DrawPath(&pen_shadow, &round_path);
+            const int a2 = alpha - i * step;
+            shadow_color =
+                Gdiplus::Color::MakeARGB((BYTE)(a2 < 0 ? 0 : a2), r, gg, b);
+            pen_shadow.SetColor(shadow_color);
+            rr.InflateRect(1, 1);
+          }
+        }
+      }
+      DoGaussianBlur(shadow_bmp, (float)blur_rad, (float)blur_rad);
+      g.DrawImage(shadow_bmp, rc.left - offset_x_, rc.top - offset_y_);
+      delete shadow_bmp;
+    }
+    GraphicsRoundRectPath bg_path(rc, radius);
+    if (!CloudHintColorTransparent(style_.back_color)) {
+      Gdiplus::SolidBrush bg(CloudHintColor(style_.back_color));
+      g.FillPath(&bg, &bg_path);
+    }
+    if (border > 0 && !CloudHintColorTransparent(style_.border_color)) {
+      Gdiplus::Pen pen(CloudHintColor(style_.border_color),
+                       (Gdiplus::REAL)border);
+      g.DrawPath(&pen, &bg_path);
+    }
+  }
+
+  void DrawTextContent(Gdiplus::Graphics& g) {
+    if (!font_) return;
+    const double scale = dpi_ / 96.0;
+    const int margin_x = std::max(
+        0, (int)std::lround((double)std::abs(style_.margin_x) * scale));
+    const int margin_y = std::max(
+        0, (int)std::lround((double)std::abs(style_.margin_y) * scale));
+    Gdiplus::RectF tr((Gdiplus::REAL)(content_rc_.left + margin_x),
+                      (Gdiplus::REAL)(content_rc_.top + margin_y),
+                      (Gdiplus::REAL)std::max(0, content_rc_.Width() -
+                                                     margin_x * 2),
+                      (Gdiplus::REAL)std::max(0, content_rc_.Height() -
+                                                     margin_y * 2));
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap |
+                       Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    fmt.SetAlignment(Gdiplus::StringAlignmentNear);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    int tc = style_.candidate_text_color;
+    if (CloudHintColorTransparent(tc)) tc = style_.text_color;
+    Gdiplus::SolidBrush brush(CloudHintColor(tc));
+    g.DrawString(text_.c_str(), (INT)text_.size(), font_, tr, &fmt, &brush);
+  }
+
+  void Render() {
+    if (!hwnd_ || win_w_ <= 0 || win_h_ <= 0) return;
+    HDC screen = ::GetDC(nullptr);
+    if (!screen) return;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = win_w_;
+    bmi.bmiHeader.biHeight = -win_h_;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hbmp =
+        CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hbmp || !bits) {
+      if (hbmp) DeleteObject(hbmp);
+      ::ReleaseDC(nullptr, screen);
+      return;
+    }
+    memset(bits, 0, (size_t)win_w_ * win_h_ * 4);
+    HDC memdc = CreateCompatibleDC(screen);
+    HGDIOBJ old = SelectObject(memdc, hbmp);
+    {
+      Gdiplus::Bitmap bmp(win_w_, win_h_, win_w_ * 4, PixelFormat32bppPARGB,
+                          (BYTE*)bits);
+      Gdiplus::Graphics g(&bmp);
+      g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+      g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+      g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+      g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+      DrawBack(g);
+      DrawTextContent(g);
+    }
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, 0xFF, AC_SRC_ALPHA};
+    POINT src{0, 0};
+    UpdateLayeredWindow(hwnd_, screen, nullptr, nullptr, memdc, &src, 0, &bf,
+                        ULW_ALPHA);
+    SelectObject(memdc, old);
+    DeleteDC(memdc);
+    DeleteObject(hbmp);
+    ::ReleaseDC(nullptr, screen);
   }
 
   HWND hwnd_ = nullptr;
-  HFONT font_ = nullptr;
+  Gdiplus::Font* font_ = nullptr;
+  weasel::UIStyle style_{};
+  bool has_style_ = false;
+  int dpi_ = 96;
   std::wstring text_;
   bool visible_ = false;
+  int win_w_ = 0;
+  int win_h_ = 0;
+  int offset_x_ = 0;
+  int offset_y_ = 0;
+  CRect content_rc_{};
 };
 
 class weasel::UIImpl {
@@ -202,12 +426,14 @@ class weasel::UIImpl {
   CloudHintWindow cloud;
   Context& ctx;
   Status& status;
+  weasel::UIStyle& style;
   RECT input_rc{};
 
   UIImpl(weasel::UI& ui)
       : panel(ui),
         ctx(ui.ctx()),
         status(ui.status()),
+        style(ui.style()),
         shown(false) {}
   ~UIImpl() {}
   void Refresh() {
@@ -251,7 +477,7 @@ class weasel::UIImpl {
       cloud.Hide();
       return;
     }
-    cloud.ShowText(text, prc, pvis, input_rc);
+    cloud.ShowText(text, style, prc, pvis, input_rc);
   }
   void Show();
   void Hide();
