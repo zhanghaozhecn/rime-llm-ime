@@ -8176,10 +8176,12 @@ void LlmRerankTranslation::Collect() {
                            double c3, double sdelta, int ntok) {
         const long long s = (long long)c->start();
         const long long e2 = (long long)c->end();
+        // 候选坐标是整串 input 绝对坐标；input_ 是活动段切片，须先减段起点
+        const long long e2r = e2 - (long long)seg_start_;
         const long long sp =
-            (s >= (long long)seg_start_ && e2 > s &&
-             (size_t)e2 <= input_.size() + 1)
-                ? e2 - (long long)seg_start_
+            (s >= (long long)seg_start_ && e2 > s && e2r > 0 &&
+             (size_t)e2r <= input_.size() + 1)
+                ? e2r
                 : (long long)utf8_len(c->text());
         fprintf(stderr,
                 "wdump\t%s\t%d\t%d\t%s\t%d\t%d\t%lld\t%s\t%d\t%d\t%d\t%d\t"
@@ -8342,11 +8344,12 @@ void LlmRerankTranslation::Collect() {
         comp[i] = cand_is_completion(seq[i]) ? 1 : 0;
         const long long s = (long long)seq[i]->start();
         const long long e = (long long)seq[i]->end();
-        const long long sp = e - (long long)seg_start_;
+        // 候选坐标是整串 input 绝对坐标；input_ 是活动段切片，须先减段起点
+        const long long e0 = e - (long long)seg_start_;
         // span 不可用（无 start/_end 的候选）→ 退回字数
-        span[i] = (s >= (long long)seg_start_ && e > s &&
-                   (size_t)e <= input_.size() + 1)
-                      ? sp
+        span[i] = (s >= (long long)seg_start_ && e > s && e0 > 0 &&
+                   (size_t)e0 <= input_.size() + 1)
+                      ? e0
                       : (long long)utf8_len(seq[i]->text());
       }
       std::vector<size_t> di(seq.size());
@@ -8387,11 +8390,12 @@ void LlmRerankTranslation::Collect() {
       sent_wrank.reserve(beam_res.rank_words.size() * 2);
       for (size_t i = 0; i < beam_res.rank_words.size(); i++) {
         const auto &w = beam_res.rank_words[i];
+        // beam 词坐标相对 input_（活动段切片）→ 加上段起点对齐候选绝对坐标
         std::string k = w.text;
         k += '\x1f';
-        k += std::to_string(w.start);
+        k += std::to_string((long long)seg_start_ + w.start);
         k += '\x1f';
-        k += std::to_string(w.end);
+        k += std::to_string((long long)seg_start_ + w.end);
         sent_wrank.emplace(std::move(k), (int)i);
       }
       // 免费 / 低价 CE（2026-12-10 方案 A + 同日晚扩面，用户令「OOV 同台
@@ -8530,10 +8534,12 @@ void LlmRerankTranslation::Collect() {
           if (!top_text.empty() && c->text() == top_text) istop[i] = 1;
           const long long s = (long long)c->start();
           const long long e = (long long)c->end();
+          // 候选坐标是整串 input 绝对坐标；input_ 是活动段切片，须先减段起点
+          const long long e0 = e - (long long)seg_start_;
           // span 不可用（无 start/_end 的候选）→ 退回字数（同 11-27 显示序）
-          span[i] = (s >= (long long)seg_start_ && e > s &&
-                     (size_t)e <= input_.size() + 1)
-                        ? e - (long long)seg_start_
+          span[i] = (s >= (long long)seg_start_ && e > s && e0 > 0 &&
+                     (size_t)e0 <= input_.size() + 1)
+                        ? e0
                         : (long long)utf8_len(c->text());
           std::string k = c->text();
           k += '\x1f';
