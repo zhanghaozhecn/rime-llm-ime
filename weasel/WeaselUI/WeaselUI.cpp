@@ -398,7 +398,13 @@ class CloudHintWindow {
     }
     BLENDFUNCTION bf{AC_SRC_OVER, 0, 0xFF, AC_SRC_ALPHA};
     POINT src{0, 0};
-    UpdateLayeredWindow(hwnd_, screen, nullptr, nullptr, memdc, &src, 0, &bf,
+    // 必须显式传 dst/size：分层窗创建时表面 0x0，SetWindowPos 不改变分层表面，
+    // 传 NULL 会返回 TRUE 但什么也不显示（2026-12-16 实测）。
+    RECT wr{};
+    GetWindowRect(hwnd_, &wr);
+    POINT dst{wr.left, wr.top};
+    SIZE sz{win_w_, win_h_};
+    UpdateLayeredWindow(hwnd_, screen, &dst, &sz, memdc, &src, 0, &bf,
                         ULW_ALPHA);
     SelectObject(memdc, old);
     DeleteDC(memdc);

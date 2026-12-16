@@ -1,5 +1,17 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-16 已发版 v2026.12.16-6（修复提示条不可见）**——
+> - v2026.12.16-5 的 `UpdateLayeredWindow` 调用传了 `pptDst/psize = NULL`：
+>   分层窗创建时表面 0x0，`SetWindowPos` 不改变分层表面 → ULW 返回 TRUE 却
+>   不写入像素，提示条整个不可见（后台精算与精算选重键照常工作）。现改为
+>   显式传 `GetWindowRect` 位置与 `(win_w, win_h)`，与候选窗 `_LayerUpdate`
+>   同口径。
+> - 载荷变化：WeaselServer `10bcf6f7`（2,337,792 B）、weaselx64 `10ddaa60` /
+>   weasel32 `5dccc61b`（UI 重编，x64+Win32 双 TSF）、其余 11 件同 12.16-5
+>   （rime.dll 仍 `bab2121b`）；setup 16,001,459 B sha1 `24081d3c`。
+> - 插件版同步：`rime_llm.dll` `489f93b2`（6,179,840 B）；`smoke_cloud`
+>   14/14 通过；lua 未变。
+>
 > **2026-12-16 已发版 v2026.12.16-5（异步重算提示条样式与候选框统一）**——
 > - 异步重算提示条不再用系统 infobk 配色/消息字体：分层小窗改用与候选框
 >   同一套 `UIStyle` 绘制——背景 `back_color`、边框宽度/颜色 `border` /
