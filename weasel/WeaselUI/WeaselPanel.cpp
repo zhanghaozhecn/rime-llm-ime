@@ -1230,6 +1230,14 @@ void WeaselPanel::MoveTo(RECT const& rc) {
   }
 }
 
+bool WeaselPanel::GetContentRect(RECT* out) const {
+  if (!out || !m_layout || !IsWindow()) return false;
+  CRect rc = m_layout->GetContentRect();
+  ::MapWindowPoints(m_hWnd, nullptr, (LPPOINT)&rc, 2);
+  *out = rc;
+  return rc.right > rc.left && rc.bottom > rc.top;
+}
+
 void WeaselPanel::_RepositionWindow(const bool& adj) {
   RECT rcWorkArea;
   memset(&rcWorkArea, 0, sizeof(rcWorkArea));

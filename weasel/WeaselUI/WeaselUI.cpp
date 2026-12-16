@@ -476,8 +476,16 @@ class weasel::UIImpl {
       return;
     }
     RECT prc{};
-    bool pvis = panel.IsWindow() && panel.IsWindowVisible();
-    if (pvis) GetWindowRect(panel.m_hWnd, &prc);
+    bool pvis = false;
+    if (panel.IsWindow() && panel.IsWindowVisible()) {
+      // 锚定到候选框可见区域（布局 content rect），不能用窗口矩形——分层窗
+      // 四周带阴影/边框外边距（offsetX/offsetY），直接贴窗口矩形会左/上偏。
+      pvis = panel.GetContentRect(&prc);
+      if (!pvis) {
+        GetWindowRect(panel.m_hWnd, &prc);
+        pvis = prc.right > prc.left && prc.bottom > prc.top;
+      }
+    }
     if (!pvis && (input_rc.right <= input_rc.left ||
                   input_rc.bottom <= input_rc.top)) {
       cloud.Hide();

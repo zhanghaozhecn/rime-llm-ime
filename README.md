@@ -1,5 +1,17 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-16 已发版 v2026.12.16-7（提示条与候选窗对齐）**——
+> - v2026.12.16-6 提示条显示后左偏且上下间距偏大：锚定用的是候选窗**窗口
+>   矩形**，分层窗窗口矩形四周含阴影/边框外边距（布局 `offsetX/offsetY`），
+>   可见候选框是 content rect。现 `WeaselPanel` 新增 `GetContentRect(RECT*)`
+>   （content rect 转屏幕坐标），提示条改锚定可见候选框（左对齐、紧贴）。
+> - 插件版同修（按同一公式扣掉候选窗窗口矩形四周边距）。
+> - 载荷变化：WeaselServer `d3a9f863`（2,338,816 B）、weaselx64 `92895a91` /
+>   weasel32 `70b3f58d`（WeaselPanel/WeaselUI 重编，x64+Win32 双 TSF）、其余
+>   11 件同 12.16-6（rime.dll 仍 `bab2121b`）；setup 16,001,701 B sha1
+>   `1b8fa48e`。插件版：`rime_llm.dll` `bad3f465`（6,179,840 B）；`smoke_cloud`
+>   14/14 通过。
+>
 > **2026-12-16 已发版 v2026.12.16-6（修复提示条不可见）**——
 > - v2026.12.16-5 的 `UpdateLayeredWindow` 调用传了 `pptDst/psize = NULL`：
 >   分层窗创建时表面 0x0，`SetWindowPos` 不改变分层表面 → ULW 返回 TRUE 却

@@ -64,6 +64,8 @@ class WeaselPanel
   void Refresh();
   void DoPaint(CDCHandle dc);
   bool GetIsReposition() { return m_istorepos; }
+  // 屏幕坐标下的候选框可见区域（不含分层窗四周的阴影/边框外边距）
+  bool GetContentRect(RECT* out) const;
   void RedrawWindow();
 
   static VOID CALLBACK OnTimer(_In_ HWND hwnd,
