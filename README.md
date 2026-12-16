@@ -1,5 +1,20 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-16 已发版 v2026.12.16-4（首键冷启动修复 + 卡死排障日志）**——
+> - 「部署后第一个进程打字卡死」修复：词典读音表换表（本机 rime_ice 实测
+>   1083–1240ms）不再放在首键 Collect 同步路径——模型加载完成后后台线程
+>   立即预热（`lex: prewarm start`）；首键路径命中 sig 直接返回，撞上预热
+>   则经 `g_lex_serial` 等剩余部分。部署/配置进程（WeaselDeployer /
+>   WeaselLLMSetup / WeaselLLMStudio）跳过模型加载，避免与刚重启的
+>   WeaselServer 并发读模型；`model ready` 日志追加耗时 ms。
+> - 排障日志：`log_msg`/`log_error` 的 ops/error 行尾追加 `|ts=<毫秒时间戳>`；
+>   新增 `log_mark` 立即落盘（不随 DbgBatchGuard 缓冲丢失）——Collect 关键
+>   节点 `collect: enter` / `lex done <ms>` / `beam done <ms>` / `done <ms>`。
+> - 无头沙箱探针通过（rime_ice `jintiantianqizhenbucuo`）：`model ready
+>   214ms` → prewarm 1135ms → 首键 `lex done 0ms`，结果与基线一致。
+> - 载荷仅 rime.dll 变化（`bab2121b`，9,374,720 B）；其余 12 件同 12.16-3；
+>   setup 15,992,794 B sha1 `e9f0402b`。插件版无对应改动，无需同步。
+>
 > **2026-12-16 已发版 v2026.12.16-3（纠错编辑边：合法窗口放开 + 先验惩罚）**——
 > - `RIME_LLM_CORR_VALIDWIN` 默认 **0**（放开合法窗口，替换/换位/漏键/多键
 >   均可在合法音节或可切分窗口上生成纠错边）；新增 `RIME_LLM_CORR_VALID_PEN`

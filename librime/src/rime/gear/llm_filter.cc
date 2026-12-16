@@ -1520,6 +1520,17 @@ static std::string g_lex_done_sig;
 // 共享一个 Beam 单例：wugniu/terra 换表后切回 luna 类无调方案（判据不过
 // = kept），必须还原编译期表，否则 luna 的 beam 用着方言读音表整句不可用。
 static std::string g_lex_applied_dict;
+// 换表流程串行锁（2026-12-16，首键冷启动拆分）：整个 apply_dict_lex
+// （含 Derive / ApplyLex / ApplyPriors）要么由模型加载完成后的预热线程做，
+// 要么由首键路径兜底做；两者不能并发（g_lex_done_sig 占位会让后到者误以为
+// 已应用而直接返回）。给整段流程加锁后，首键若撞上预热在跑就等它收尾，
+// 不会再出现「表没换完但 sig 已占位」的半成品状态。
+static std::mutex g_lex_serial;
+// 预热目标：LlmFilter 构造时记录当前方案的 translator/dictionary，模型加载
+// 完成后后台线程直接按名预热词典读音表，不让首键同步等 1s+。
+static std::mutex g_lex_prewarm_mu;
+static std::string g_lex_prewarm_dict;
+static std::string g_lex_prewarm_schema;
 
 // 由 SnapshotForLex 的基准读音构造还原条目（Init 建表即每读音一条 trie
 // 路径，还原逐条重建）。
@@ -1539,23 +1550,18 @@ static bool restore_builtin_lex() {
   return rime_llm_beam::Beam::Instance().ApplyLex(entries);
 }
 
-static void apply_dict_lex(Engine *engine) {
+// 2026-12-16：按词典名执行换表（engine 只用于取 translator/dictionary）。
+// 串行锁覆盖整段流程；预热线程与首键路径都走这里。
+static void apply_dict_lex_named(std::string dict_name) {
   static const int k_mode = []() {
     const char *e = getenv("RIME_LLM_DICT_LEX");
     if (!e || !*e) return -1;  // -1 = 自动
     return e[0] == '0' ? 0 : (e[0] == '1' ? 1 : -1);
   }();
   if (k_mode == 0) return;
-  if (!g_loaded.load() || !engine || !engine->schema()) {
-    log_msg("lex: gate loaded=%d engine=%d", (int)g_loaded.load(),
-            engine ? 1 : 0);
-    return;
-  }
-  Config *config = engine->schema()->config();
-  std::string dict_name;
-  if (!config || !config->GetString("translator/dictionary", &dict_name) ||
-      dict_name.empty()) {
-    log_msg("lex: no translator/dictionary in schema config");
+  if (!g_loaded.load() || dict_name.empty()) {
+    log_msg("lex: gate loaded=%d dict=%d", (int)g_loaded.load(),
+            (int)!dict_name.empty());
     return;
   }
   // 实验旋钮（2026-12-07）：**只换 beam 词表源**、不动引擎词典。用于隔离
@@ -1566,6 +1572,9 @@ static void apply_dict_lex(Engine *engine) {
     log_msg("lex: dict source overridden by RIME_LLM_LEX_DICT -> %s",
             dict_name.c_str());
   }
+  // 整段换表串行：首键与模型加载完成后的预热线程二选一，后到者等前一个
+  // 完整结束，避免 sig 占位后另一方直接返回（表还没换上）。
+  std::lock_guard<std::mutex> lex_serial(g_lex_serial);
   const std::string sig =
       llm_schema_dir_name() + "\x1f" + dict_name;
   {
@@ -1754,6 +1763,28 @@ static void apply_dict_lex(Engine *engine) {
   } else {
     log_msg("lex: apply rejected (%s) -> keep builtin lex", dict_name.c_str());
   }
+}
+
+static void apply_dict_lex(Engine *engine) {
+  static const int k_mode = []() {
+    const char *e = getenv("RIME_LLM_DICT_LEX");
+    if (!e || !*e) return -1;
+    return e[0] == '0' ? 0 : (e[0] == '1' ? 1 : -1);
+  }();
+  if (k_mode == 0) return;
+  if (!g_loaded.load() || !engine || !engine->schema()) {
+    log_msg("lex: gate loaded=%d engine=%d", (int)g_loaded.load(),
+            engine ? 1 : 0);
+    return;
+  }
+  Config *config = engine->schema()->config();
+  std::string dict_name;
+  if (!config || !config->GetString("translator/dictionary", &dict_name) ||
+      dict_name.empty()) {
+    log_msg("lex: no translator/dictionary in schema config");
+    return;
+  }
+  apply_dict_lex_named(std::move(dict_name));
 }
 
 // user_ledger.tsv 路径 (RIME 用户目录 llm_rerank 子目录; 与日志同目录解析)。
@@ -2757,7 +2788,38 @@ static void log_msg(const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  debug_write_raw(std::string("-|X|scope=ops|msg=") + pipe_escape(buf), false);
+  // ts= 尾字段（2026-12-16）：ops/error 行补齐毫秒时间戳，排障时与
+  // corpus/debug 事件 ID 对齐；追加在最后，不改动既有字段位置。
+  debug_write_raw(std::string("-|X|scope=ops|msg=") + pipe_escape(buf) +
+                      "|ts=" + now_stamp(),
+                  false);
+}
+
+// 立即落盘诊断标记（2026-12-16，卡死排障用）：Collect 的普通 ops 行走
+// DbgBatchGuard 缓冲（事件尾才落盘）——若事件中途卡死，缓冲里的行会全部
+// 丢失，正好看不到「卡在哪一步」。关键节点用 log_mark：先 flush 当前批
+// 再写本行，保证卡死现场留下最后一条带时间戳的痕迹。
+static void log_mark(const char *fmt, ...) {
+  if (!g_debug_fusion)
+    return;
+  char buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  std::string line =
+      std::string("-|X|scope=ops|msg=") + pipe_escape(buf) + "|ts=" +
+      now_stamp();
+  {
+    std::lock_guard<std::mutex> lk(g_log_mu);
+    if (g_dbg_batch_depth > 0) {
+      g_dbg_batch += line;
+      g_dbg_batch.push_back('\n');
+      debug_batch_flush_locked();
+      return;
+    }
+  }
+  debug_write_raw(line, true);
 }
 
 static void log_error(const char *fmt, ...) {
@@ -2766,7 +2828,9 @@ static void log_error(const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  debug_write_raw(std::string("-|X|scope=error|msg=") + pipe_escape(buf), true);
+  debug_write_raw(std::string("-|X|scope=error|msg=") + pipe_escape(buf) +
+                      "|ts=" + now_stamp(),
+                  true);
 }
 
 static std::string write_w(const std::string &id, const std::string &src,
@@ -3115,6 +3179,25 @@ static std::string live_num(double v) {
 // ============================================================
 // async model loading (non-blocking for the IME)
 // ============================================================
+#ifdef _WIN32
+// 2026-12-16：部署/配置进程不需要模型——WeaselDeployer 运行 /deploy 时
+// 会重构各方案组件（LlmFilter 构造触发 load_model_async），与随后重启的
+// WeaselServer 同时各读一遍 144MB 模型 + warmup + 建 trie，正是部署后
+// 「第一个进程打字卡顿」的并发源头之一。这些工具进程只做配置/词表校验，
+// 跳过模型加载（沙箱探针 exe 名不在名单内，行为不变）。
+static bool model_load_skipped_process() {
+  wchar_t path[MAX_PATH] = {0};
+  DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return false;
+  const wchar_t *base = path;
+  for (const wchar_t *p = path; *p; ++p)
+    if (*p == L'\\' || *p == L'/') base = p + 1;
+  return _wcsicmp(base, L"WeaselDeployer.exe") == 0 ||
+         _wcsicmp(base, L"WeaselLLMSetup.exe") == 0 ||
+         _wcsicmp(base, L"WeaselLLMStudio.exe") == 0;
+}
+#endif
+
 static void load_model_async() {
   // 路径变更自动重载（2026-09-01）：GUI/schema 改 model_path 而模型已
   // 加载时，旧模型驻留内存、新路径被无视——此处检测变更即卸载，随后
@@ -3126,6 +3209,14 @@ static void load_model_async() {
   }
   if (g_loaded.load() || g_loading.load())
     return;
+#ifdef _WIN32
+  if (model_load_skipped_process()) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+      log_msg("model load skipped: non-IME config/deploy process");
+    return;
+  }
+#endif
   // 失败冷却（2026-12-03）：模型缺失/路径错时每键都会走到这里重试（llama
   // 每次都要开文件/建 backend），5s 内只保留失败状态、不再重试。
   if (g_load_failed.load() && steady_ms() - g_load_fail_ms.load() < 5000)
@@ -3134,6 +3225,7 @@ static void load_model_async() {
   g_loading.store(true);
 
   std::thread([]() {
+    const auto t_load0 = std::chrono::steady_clock::now();
 #ifdef _WIN32
     // 加载期 (2GB 模型读取 + 反量化 + warmup 全线程 decode) 会吃满
     // CPU/IO, 期间新进程启动 (QQ 音乐等 CEF 应用) 会被拖到秒级挂起;
@@ -3288,8 +3380,30 @@ static void load_model_async() {
     g_loaded.store(true);
     g_loading.store(false);
     reset_prefix_state();
-    log_msg("model ready (n_ctx=%d threads=%d)",
-            g_n_ctx, g_n_threads);
+    log_msg("model ready (n_ctx=%d threads=%d) %.0fms", g_n_ctx, g_n_threads,
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_load0).count());
+    // 词典读音表预热（2026-12-16，首键冷启动拆分）：此前换表在首个
+    // 按键的 Collect 里同步做（本机实测 1083ms），期间 server 请求线程
+    // 持 g_api_mutex，前台应用 UI 线程的同步 IPC 被卡住 =「部署后第一个
+    // 进程打字卡死」的主要来源。模型就绪后立刻在后台线程做掉；首键路径
+    // 的 apply_dict_lex 命中 g_lex_done_sig 直接返回（撞上预热在跑则等
+    // g_lex_serial，至多等剩余部分）。
+    {
+      std::string pd, ps;
+      {
+        std::lock_guard<std::mutex> lk(g_lex_prewarm_mu);
+        pd = g_lex_prewarm_dict;
+        ps = g_lex_prewarm_schema;
+      }
+      if (!pd.empty() && g_loaded.load() && llm_schema_dir_name() == ps) {
+        log_msg("lex: prewarm start (%s)", pd.c_str());
+        std::thread([pd, ps]() {
+          if (llm_schema_dir_name() != ps) return;
+          apply_dict_lex_named(pd);
+        }).detach();
+      }
+    }
   }).detach();
 }
 
@@ -6441,6 +6555,11 @@ void LlmRerankTranslation::Collect() {
                     .count());
     }
   } coll_dbg;
+  // 卡死排障标记（2026-12-16）：立即落盘的首尾/阶段时间戳，事件中途卡死
+  // 也能看到最后停在哪一步（普通 ops 行会被 DbgBatchGuard 缓冲到事件尾）。
+  const auto t_collect0 = std::chrono::steady_clock::now();
+  log_mark("collect: enter code='%s' loaded=%d", input_.c_str(),
+           (int)g_loaded.load());
   // v3 两层重排 (2026-11-07 用户定案): 层1 = 全体候选 eff+累计Unigram 打分稳定
   // 降序（同分保引擎序）→ 前 max_candidates 进 LLM 评分（层2 三项融合重排,
   // 在下方融合块）, 其余按层1 序透传。目标在层1 前 k 外 → 必然不在首位
@@ -6551,8 +6670,14 @@ void LlmRerankTranslation::Collect() {
     async_cancel();
   // 词典读音表（2026-12-04）：带调/方言/形码方案首键自动换表（内部
   // 每方案至多一次；luna 类无调词典内部直接返回，零开销）。
-  if (g_sentence_mode)
+  if (g_sentence_mode) {
+    const auto t_lex0 = std::chrono::steady_clock::now();
     apply_dict_lex(engine_);
+    log_mark("collect: lex done %.0fms",
+             std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - t_lex0)
+                 .count());
+  }
   if (g_sentence_mode && !input_.empty()) {
     // 用户词频 token 先验（2026-12-09）：整句模式不走层1 查询，账本原先
     // 只靠 commit 懒加载——这里显式 ensure（首键一次文件读；切方案自动
@@ -6755,6 +6880,10 @@ void LlmRerankTranslation::Collect() {
       rime_llm_beam::Beam::Instance().SetBeam(g_sent_beam);
     if (w_corr_on)   // 编辑边只作用于本次运行；按键路径保持零编辑边
       rime_llm_beam::Beam::Instance().SetCorrection(false);
+    log_mark("collect: beam done %.0fms",
+             std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - t_collect0)
+                 .count());
     if (ok && !beam_ids.empty() && !beam_root.empty()) {
       // 免费 CE1 源快照（36,864 floats ≈ 144KB/键，一次性拷贝；仅 unified
       // ctx 路径有根 logits，legacy 路径跳过 → 层内排序退回纯 hit/rank）。
@@ -9246,6 +9375,10 @@ void LlmRerankTranslation::Collect() {
     cloud_schedule(full_input, input_, ctx_, conf_, clat, has_clat, base_top,
                    cloud_corr_on && !g_xingma);
   }
+  log_mark("collect: done %.0fms",
+           std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t_collect0)
+               .count());
 }
 
 // ============================================================
@@ -9357,6 +9490,20 @@ LlmFilter::LlmFilter(const Ticket &ticket) : Filter(ticket) {
   const RimeApi *api2 = rime_get_api();
   if (api2 && api2->set_context_changed_callback)
     api2->set_context_changed_callback(&on_context_changed);
+  // 预热目标（2026-12-16）：记录当前方案词典名，模型加载完成后后台换表
+  //（见 load_model_async 尾部）；真正换表仍走 apply_dict_lex_named。
+  {
+    std::lock_guard<std::mutex> lk(g_lex_prewarm_mu);
+    g_lex_prewarm_dict.clear();
+    g_lex_prewarm_schema = llm_schema_dir_name();
+    if (engine_ && engine_->schema()) {
+      if (Config *lc = engine_->schema()->config()) {
+        std::string dn;
+        if (lc->GetString("translator/dictionary", &dn) && !dn.empty())
+          g_lex_prewarm_dict = dn;
+      }
+    }
+  }
   if (g_enabled)
     load_model_async();
   else {
