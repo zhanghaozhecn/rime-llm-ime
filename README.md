@@ -1,5 +1,17 @@
 # rime-llm-ime — 会用 AI 重排候选的小狼毫
 
+> **2026-12-17 已发版 v2026.12.17-1（GUI 词表校验补齐带调类别表换源）**——
+> - 控制台词表校验（`RimeLlmLexEnsure`）此前对带调普通话方案（如地球拼音
+>   `terra_pinyin`）直接从方案词典推导、提示「整句将换表」；现补齐与运行期
+>   `apply_dict_lex_named` 同口径的 `design_toned.dict.yaml` 类别表换源与
+>   `sentence_bias.tsv` 资产路径（`<user>/llm_rerank/<sid>/` →
+>   `<user>/rime_llm/` → `<shared>/rime_llm/`），缓存键与运行期一致。
+> - 另：`pdsp_zj.schema.yaml` algebra 末行 `erase/\|/` 不生效（`erase` 是整条
+>   拼写匹配才清空）导致 prism 键带 `|`、完整 2 码零候选；用户目录与拼读
+>   双拼源同步改为 `xform/\|//` 并重建 prism（不入本仓）。
+> - 载荷变化：仅 rime.dll `d3c22374`（9,377,792 B）；其余 13 件同 12.16-7；
+>   setup 16,003,906 B sha1 `3d04d483`。
+>
 > **2026-12-16 已发版 v2026.12.16-7（提示条与候选窗对齐）**——
 > - v2026.12.16-6 提示条显示后左偏且上下间距偏大：锚定用的是候选窗**窗口
 >   矩形**，分层窗窗口矩形四周含阴影/边框外边距（布局 `offsetX/offsetY`），
