@@ -4336,6 +4336,89 @@ static bool ngram_syll_dp(const std::string &code, const SyllLookup &syl,
 //   ② 引擎 syllabary / syll_chars.tsv + 字数约束 DP（无 lattice 时兜底；
 //      全拼类方案在这里本来就正确）。
 //   ③ 都缺 → 仅词边界（Tab 按词跳，仍好于整段）。
+//
+// 单词语内逐字码偏移（67890 长度键快照用，2026-12-18）：返回本词内部
+// （不含 prev/e）的逐字边界。优先引擎音节格边（lat_edges，输入坐标）做
+// 「边数 == 词字数」的连续路径 DP（两层：先只用全拼边、再放开简拼/模糊），
+// 回退 syllabary 字数约束 DP。背景：2 码音节方案（拼读双拼 pdsp_zj，词典
+// terra_pinyin）输入码形与 prism 元数据 syllabary（原始带调拼音 jin1）不同，
+// syllabary DP 一个音节都认不出 → 只剩词边界 → off 数 ≠ 字数 → 67890
+// 整体失活；格边是引擎实际切分，与方案拼写规则无关。
+static bool word_char_code_offsets(
+    const std::string &code, size_t prev, size_t e, int n_ch,
+    const std::vector<rime_llm_beam::LatEdge> *lat, const SyllLookup &syl,
+    std::vector<size_t> *bounds) {
+  bounds->clear();
+  if (e <= prev || e > code.size() || n_ch <= 0)
+    return false;
+  const size_t span = e - prev;
+  if (lat && !lat->empty()) {
+    for (int tier = 0; tier < 2; tier++) {
+      std::vector<std::vector<size_t>> nxt(span + 1);
+      for (const auto &le : *lat) {
+        if (le.start < (int)prev || le.end > (int)e || le.end <= le.start)
+          continue;
+        if (tier == 0 && le.type != 0) continue;
+        nxt[(size_t)le.start - prev].push_back((size_t)le.end - prev);
+      }
+      std::vector<std::vector<char>> ok((size_t)n_ch + 1,
+                                        std::vector<char>(span + 1, 0));
+      ok[0][0] = 1;
+      for (int k = 0; k < n_ch; k++)
+        for (size_t p = 0; p <= span; p++) {
+          if (!ok[(size_t)k][p]) continue;
+          for (size_t t : nxt[p]) ok[(size_t)k + 1][t] = 1;
+        }
+      if (!ok[(size_t)n_ch][span]) continue;
+      std::vector<size_t> path;
+      size_t t = span;
+      bool bad = false;
+      for (int k = n_ch; k > 0; k--) {
+        path.push_back(t);
+        size_t best = span + 1;
+        for (size_t p = 0; p < t; p++) {
+          if (!ok[(size_t)k - 1][p]) continue;
+          bool edge = false;
+          for (size_t tt : nxt[p])
+            if (tt == t) {
+              edge = true;
+              break;
+            }
+          if (edge) {
+            best = p;
+            break;
+          }
+        }
+        if (best > span) {
+          bad = true;
+          break;
+        }
+        t = best;
+      }
+      if (bad) continue;
+      // path 降序（末位→首位），正向取内部边界。
+      for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        const size_t p = *it;
+        if (p > 0 && p < span) bounds->push_back(prev + p);
+      }
+      return true;
+    }
+  }
+  if (syl.ok()) {
+    std::vector<size_t> lens;
+    if (ngram_syll_dp(code.substr(prev, span), syl, n_ch, &lens) &&
+        (int)lens.size() == n_ch) {
+      size_t p = prev;
+      for (size_t l : lens) {
+        p += l;
+        if (p > prev && p < e) bounds->push_back(p);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 static void ngram_syll_vertices(
     const std::string &code,
     const std::vector<rime_llm_ngram::Sentence::Word> &words,
@@ -7267,10 +7350,10 @@ void LlmRerankTranslation::Collect() {
             x.code_end = w.code_end;
             ws.push_back(std::move(x));
           }
-          // 每字码偏移（2026-12-13 二版）：词终点精确（beam pend），多字词
-          // 内部用 ngram_syll_dp 的**字数约束**切分——不用
-          // ngram_syll_vertices：其 lattice 路径枚举在长句上会爆出数千个
-          // 非单调边界（首测 off=3586，按 8 提交出乱码文本/码错配）。
+          // 每字码偏移（2026-12-18）：词终点精确（beam pend），多字词
+          // 内部优先引擎音节格边（word_char_code_offsets，2 码/带调/双拼
+          // 都能切），词内按字数约束 DP 取一条路径——不枚举全部路径，避免
+          // 长句 off 爆炸（旧 ngram_syll_vertices 曾 off=3586）。
           g_pkeys_off.clear();
           g_pkeys_off.push_back(0);
           SyllLookup syl;
@@ -7288,20 +7371,14 @@ void LlmRerankTranslation::Collect() {
             if (e <= prev || e > input_.size())
               continue;   // 跳过异常词（词终点必为可用边界）
             const int n_ch = (int)utf8_len(w.word);
-            if (n_ch > 1 && syl.ok()) {
-              std::vector<size_t> lens;
-              if (ngram_syll_dp(input_.substr(prev, e - prev), syl, n_ch,
-                                &lens) &&
-                  (int)lens.size() == n_ch) {
-                size_t p2 = prev;
-                for (size_t l : lens) {
-                  p2 += l;
-                  if (p2 > prev && p2 < e)
-                    g_pkeys_off.push_back((int)p2);
-                }
+            if (n_ch > 1) {
+              std::vector<size_t> b;
+              if (word_char_code_offsets(input_, prev, e, n_ch, &lat_edges,
+                                         syl, &b)) {
+                for (size_t p2 : b) g_pkeys_off.push_back((int)p2);
               }
-              // DP 失败（纠错型词）→ 只有词终点可用：数字切进该词时钳到
-              // 词起点，安全降级。
+              // 切不开（纠错型词）→ 只有词终点可用；off 数 ≠ 字数时
+              // llm_pkeys_query 侧的整句校验会安全放行（不劫持数字键）。
             }
             g_pkeys_off.push_back((int)e);
             prev = e;
