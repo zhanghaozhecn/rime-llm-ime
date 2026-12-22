@@ -56,14 +56,33 @@ inline bool transient_empty(const std::string &hist,
   return age_ms < 1500 && !hist.empty();
 }
 
+// ── 应用身份 (2026-12-22): 与 llm_filter.cc 的 ctx_logic 完全一致 ──
+inline bool same_app(const std::string &marked, const std::string &now) {
+  return marked.empty() || now.empty() || marked == now;
+}
+enum class Vendor { MS, WPS, UNKNOWN };
+inline Vendor vendor_of_image(const std::string &image_lower) {
+  size_t slash = image_lower.find_last_of("/\\");
+  std::string name = slash == std::string::npos ? image_lower
+                                                 : image_lower.substr(slash + 1);
+  if (name == "winword.exe" || name == "powerpnt.exe")
+    return Vendor::MS;
+  if (name == "wps.exe" || name == "wpp.exe")
+    return Vendor::WPS;
+  return Vendor::UNKNOWN;
+}
+
 }  // namespace ctx_logic
 
 using ctx_logic::ends_with;
 using ctx_logic::hist_tail;
 using ctx_logic::lagging;
+using ctx_logic::same_app;
 using ctx_logic::stale;
 using ctx_logic::tail_consistent;
 using ctx_logic::transient_empty;
+using ctx_logic::vendor_of_image;
+using ctx_logic::Vendor;
 
 static int g_fail = 0;
 
@@ -129,6 +148,33 @@ int main() {
   check(!tail_consistent("第一第二第三", "前面内容"), "C3 鼠标移位: 互不为尾部 → 不连贯");
   check(!tail_consistent("第一第二第三", "第二"), "C4 鼠标移回中部: 前缀非尾部 → 不连贯");
   check(tail_consistent("", "任意文本"), "C5 历史空 → 连贯 (无需清)");
+
+  // ── 应用身份 (受限标记留存, 2026-12-22) ──
+  // OpusApp 同属 WPS 文字与微软 Word: WPS 打出受限后切到 Word 不得带过去
+  check(same_app("c:/wps/office6/wps.exe", "c:/wps/office6/wps.exe"),
+        "A1 同一 WPS 进程 (WPS 内格/标签移动) → 同应用, 受限保留");
+  check(!same_app("c:/wps/office6/wps.exe", "d:/wps/office6/wps.exe"),
+        "A2 映像全路径不同 (另一安装/自更新换目录) → 不同应用, 受限清除 (保守)");
+  check(!same_app("c:/wps/office6/wps.exe",
+                  "c:/program files/microsoft office/root/office16/winword.exe"),
+        "A3 WPS→微软 Word → 不同应用, 受限清除");
+  check(!same_app("c:/office16/winword.exe", "c:/wps/office6/wps.exe"),
+        "A4 微软 Word→WPS 反向同样清除");
+  check(same_app("", "c:/wps/office6/wps.exe"), "A5 标记时身份取不到 → 回落旧规则 (保留)");
+  check(same_app("c:/wps/office6/wps.exe", ""), "A6 当前身份取不到 → 回落旧规则 (保留)");
+  check(vendor_of_image("C:\\Program Files\\Microsoft Office\\Root\\Office16\\WINWORD.EXE") ==
+            Vendor::UNKNOWN,
+        "V1 未小写的映像不认 (调用方须先转小写) → 未知");
+  check(vendor_of_image("c:/program files/microsoft office/root/office16/winword.exe") ==
+            Vendor::MS, "V2 winword.exe → 微软");
+  check(vendor_of_image("c:/program files/microsoft office/root/office16/powerpnt.exe") ==
+            Vendor::MS, "V3 powerpnt.exe → 微软");
+  check(vendor_of_image("c:/users/x/appdata/local/kingsoft/wps office/12.1.0.30321/office6/wps.exe") ==
+            Vendor::WPS, "V4 wps.exe → WPS");
+  check(vendor_of_image("c:/wps/wpp.exe") == Vendor::WPS, "V5 wpp.exe → WPS");
+  check(vendor_of_image("c:/windows/notepad.exe") == Vendor::UNKNOWN, "V6 记事本 → 未知");
+  check(vendor_of_image("") == Vendor::UNKNOWN, "V7 空 → 未知");
+  check(vendor_of_image("winword.exe") == Vendor::MS, "V8 纯文件名 (无目录) → 微软");
 
   std::printf("\n%s (%d failures)\n", g_fail ? "SOME TESTS FAILED" : "ALL TESTS PASSED",
               g_fail);

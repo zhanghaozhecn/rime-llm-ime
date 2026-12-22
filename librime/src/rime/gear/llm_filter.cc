@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cwctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -61,8 +62,13 @@
 #include <windows.h>
 #include <objbase.h>
 #include <oleauto.h>  // COM 光标上文旁路: GetActiveObject/VARIANT
+// UIA 客户端接口 (IUIAutomationTextPattern 等) 在 Client.h, TextUnit 枚举在 Core.h
+// (TSF 空读的一次性旁证, 2026-12-22)
+#include <UIAutomationClient.h>
+#include <UIAutomationCore.h>
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "UIAutomationCore.lib")
 #endif
 
 namespace rime {
@@ -498,13 +504,44 @@ static int g_fallback_gen_seen = 0;    // consumed reset generation
 // lagging 命中一次即标记本窗口"受限" (WPS 类应用 TSF 只暴露最近
 // composition), 之后整窗只用历史上文——受限 store 快照不跟光标走
 //（格内鼠标移位后首词拿到旧光标尾巴, 真机定局实验）, TSF 永不直接
-// 消费。标记留存: reset 后仍处 Office 前台（WPS 内部 DocumentMgr 切换
-// ——格/标签移动、编辑键）仅清历史、保留受限; 离开 Office 前台（真切
-// 窗）才清除重评。鼠标移动 = reset 语义: focus:switch（WPS 格/标签）+
-// 新鲜送达非历史尾部（同窗内无 DocumentMgr 切换的移动, 仅作事件信号）。
+// 消费。标记留存: reset 后仍处**同一应用**的 Office 前台（WPS 内部
+// DocumentMgr 切换——格/标签移动、编辑键）仅清历史、保留受限; 离开 Office
+// 前台（真切窗）或换到另一家同类名应用（WPS↔微软 Word, 2026-12-22 起
+// 绑前台进程映像身份）才清除重评。鼠标移动 = reset 语义: focus:switch
+//（WPS 格/标签）+ 新鲜送达非历史尾部（同窗内无 DocumentMgr 切换的移动,
+// 仅作事件信号）。
 // engine thread only (同上)。
 static bool g_ctx_limited = false;
 static int g_limited_gen_seen = 0;
+// 受限标记所属应用 (2026-12-22): 前台进程映像全路径小写, 空 = 取不到 →
+// 回落旧规则 (仍处 Office 前台即保留)。OpusApp 同属 WPS 文字与微软 Word,
+// 旧规则下 WPS→Word 切换受限会带过去 (Word 落历史直到下次真切换)。
+static std::string g_limited_image;
+
+// ── 应用身份判定 (纯逻辑, 不依赖引擎; scripts/test_llm_context.cpp 同步断言) ──
+namespace ctx_logic {
+
+// 两个身份是否同一应用: 任一侧取不到 (空串) → 视为同一 (回落旧规则)
+inline bool same_app(const std::string &marked, const std::string &now) {
+  return marked.empty() || now.empty() || marked == now;
+}
+
+// 两家身份 (前台进程映像全路径小写): WINWORD/POWERPNT = 微软 (TSF store
+// 完整, 不走 COM 旁路——其 ProgID 回落 2026-09-11 已撤, 且 WPS 兼容模式可把
+// Word CLSID 注册成自家服务器), wps/wpp = WPS (COM 旁路服务对象), 其余未知。
+enum class Vendor { MS, WPS, UNKNOWN };
+inline Vendor vendor_of_image(const std::string &image_lower) {
+  size_t slash = image_lower.find_last_of("/\\");
+  std::string name = slash == std::string::npos ? image_lower
+                                                 : image_lower.substr(slash + 1);
+  if (name == "winword.exe" || name == "powerpnt.exe")
+    return Vendor::MS;
+  if (name == "wps.exe" || name == "wpp.exe")
+    return Vendor::WPS;
+  return Vendor::UNKNOWN;
+}
+
+}  // namespace ctx_logic
 
 // ============================================================
 // COM 文档模型光标上文旁路 (2026-09-10 WPS 实验移植; 探针源码 =
@@ -560,6 +597,63 @@ static OfficeKind foreground_office() {
   return OfficeKind::NONE;
 }
 
+// 前台进程映像全路径 (ASCII 小写; 非 ASCII 字节记 '?'; 取不到返回空)。
+// 引擎线程每键调用 → 按前台窗口句柄做线程本地缓存。身份判据见
+// ctx_logic::vendor_of_image。本门在本版只服务 WPS COM 旁路: 微软 Office
+// 的 TSF store 完整, 不进 COM 消费 (PowerPoint 2016+ 主窗类名 PPTFrameClass
+// 也刻意不收——收了就得让只认 WPS 的读链对微软 PowerPoint 做身份排除)。
+static std::string foreground_image() {
+  HWND fg = GetForegroundWindow();
+  if (!fg)
+    return std::string();
+  thread_local HWND cached_hwnd = nullptr;
+  thread_local std::string cached_img;
+  if (fg == cached_hwnd)
+    return cached_img;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  std::string img;
+  HANDLE h = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)
+                 : nullptr;
+  if (h) {
+    wchar_t buf[1024];
+    DWORD n = 1024;
+    if (QueryFullProcessImageNameW(h, 0, buf, &n) && n < 1024) {
+      img.reserve(n);
+      for (DWORD i = 0; i < n; ++i)
+        img.push_back(buf[i] < 128 ? static_cast<char>(std::tolower(buf[i]))
+                                   : '?');
+    }
+    CloseHandle(h);
+  }
+  cached_hwnd = fg;
+  cached_img = img;
+  return img;
+}
+static ctx_logic::Vendor foreground_vendor() {
+  return ctx_logic::vendor_of_image(foreground_image());
+}
+
+// ---- UIA 一次性旁证 (2026-12-22) ----
+// TSF 采集为空/不可用的应用 (store 只含组合串的 Chromium 系、CUAS 幻影后的
+// 真空读) 此前只剩历史兜底; 焦点元素若支持 UIA TextPattern, 由它在 kick 后
+// 做一次性读取补上真文。"一次性" = 引擎线程发现 TSF 空时请求一次, 旁路线程
+// 本轮读一次 (不做周期轮询——动态内容应用的周期刷新会让快照抖动, 插件版
+// 2026-09-11 实测拖慢推理); 消费仍过证据门 (快照须含历史上屏尾词) + 进程/
+// 标题指纹。焦点元素无 TextPattern 的进程按 pid 负缓存 30s (WPS 等每键都空
+// 读的应用不反复探测)。总开关 RIME_LLM_UIA_CTX=0。
+// 读链与插件版 ctxlink::uia_read 同源 (6 个跨进程往返的瘦身版)。
+static std::mutex g_uia_mu;                  // guards g_uia_*
+static std::string g_uia_text;               // UTF-8 caret-preceding text
+static unsigned long long g_uia_stamp = 0;   // GetTickCount64() of last good read
+static DWORD g_uia_pid = 0;                  // 快照来源焦点元素进程
+static std::wstring g_uia_title;             // 发布时的前台标题 (消费端指纹)
+static std::atomic<bool> g_uia_req{false};   // 引擎线程 → 旁路线程的一次性请求
+static bool g_uia_enabled = [] {
+  const char *e = getenv("RIME_LLM_UIA_CTX");
+  return !(e && e[0] == '0');
+}();
+
 // ---- IDispatch 精简封装 (与探针同款; 错误只返回 hr, 调用方决策) ----
 static HRESULT disp_invoke(IDispatch *obj, const wchar_t *name, WORD flags,
                            DISPPARAMS *pdp, VARIANT *ret) {
@@ -589,6 +683,51 @@ static bool bstr_to_utf8(BSTR s, std::string &out) {
   if (n > 1)
     WideCharToMultiByte(CP_UTF8, 0, s, -1, &out[0], n, nullptr, nullptr);
   return true;
+}
+
+// UIA TextPattern 焦点元素前文 (插件版 ctxlink::uia_read 同源):
+// GetFocusedElement → TextPattern → GetSelection → Clone → Start 端点前移 64 字
+// → GetText。只读"当时焦点元素", 消费时校验前台进程一致。
+static bool uia_read(IUIAutomation *uia, std::string &out, DWORD &pid) {
+  IUIAutomationElement *el = nullptr;
+  if (FAILED(uia->GetFocusedElement(&el)) || !el)
+    return false;
+  bool ret = false;
+  int elpid = 0;
+  el->get_CurrentProcessId(&elpid);
+  IUIAutomationTextPattern *tp = nullptr;
+  if (SUCCEEDED(el->GetCurrentPattern(UIA_TextPatternId, (IUnknown **)&tp)) &&
+      tp) {
+    IUIAutomationTextRangeArray *sel = nullptr;
+    if (SUCCEEDED(tp->GetSelection(&sel)) && sel) {
+      IUIAutomationTextRange *s0 = nullptr;
+      int nsel = 0;
+      sel->get_Length(&nsel);
+      if (nsel > 0)
+        sel->GetElement(0, &s0);
+      sel->Release();
+      if (s0) {
+        IUIAutomationTextRange *r = nullptr;
+        if (SUCCEEDED(s0->Clone(&r))) {
+          int moved = 0;
+          r->MoveEndpointByUnit(TextPatternRangeEndpoint_Start,
+                                TextUnit_Character, -64, &moved);
+          BSTR txt = nullptr;
+          if (SUCCEEDED(r->GetText(-1, &txt)) && txt) {
+            ret = bstr_to_utf8(txt, out);
+            SysFreeString(txt);
+          }
+          r->Release();
+        }
+        s0->Release();
+      }
+    }
+    tp->Release();
+  }
+  if (ret && elpid)
+    pid = (DWORD)elpid;
+  el->Release();
+  return ret;
 }
 
 static void wlower(wchar_t *s) {
@@ -880,13 +1019,20 @@ static void thread_proc() {
   // 是演示 → 读出文字文档冒充上文——组件消解改由读链标题校验（见
   // caption_matches_fg_title）+ 双附着探读（见下方循环）完成；前台是
   // 微软 Word 而后台 WPS 同开的场景同理由标题校验拦截。
+  // 2026-12-22：前台为微软 Office（进程映像 WINWORD/POWERPNT）时整段跳过——
+  // TSF 才是其真源，只认 WPS 的读链对它无事可做（见下方 com_eligible）。
   CLSID clsid_kwps, clsid_kwpp;
   bool has_kwps = SUCCEEDED(CLSIDFromProgID(L"Kwps.Application", &clsid_kwps));
   bool has_kwpp = SUCCEEDED(CLSIDFromProgID(L"KWPP.Application", &clsid_kwpp));
-  if (!has_kwps && !has_kwpp) {
-    CoUninitialize();  // 与 CoInitializeEx 配对（未装 WPS，旁路停用）
+  if (!has_kwps && !has_kwpp && !g_uia_enabled) {
+    CoUninitialize();  // 与 CoInitializeEx 配对（未装 WPS 且 UIA 旁证关闭）
     return;
   }
+  // UIA 一次性旁证的线程侧状态（见 g_uia_req 注释）
+  IUIAutomation *uia = nullptr;  // 懒创建：首次 UIA 请求时才建
+  bool uia_tried = false;
+  DWORD uia_nopid = 0;  // 焦点元素无 TextPattern 的进程（负缓存，防每键空探）
+  unsigned long long uia_nopid_until = 0;
   // 双组件持久附着 + 探读（2026-09-11 串档修复）：WPS 统一标签页的框架
   // 类名不随活动标签组件变（真机实测演示标签激活仍 OpusApp），旧"前台
   // 类名选单附着"设计失效——文字附着会一直读出文字文档全文冒充演示上
@@ -900,6 +1046,49 @@ static void thread_proc() {
   bool com_pending = true;  // 前台 Office 且未附着 → 500ms 快速重试（文档
                             // 打开瞬间 WPS 才注册 ROT，缩短发现间隙；附着
                             // 成功回 2s 周期，开销仅微秒级 ROT 查询）
+  // UIA 一次性旁证：引擎线程请求一轮读一轮（见 g_uia_req 注释）。先作废
+  // 旧快照再读——请求本身意味着引擎侧手里没有可用文本
+  auto uia_step = [&]() {
+    if (!g_uia_enabled || !g_uia_req.exchange(false))
+      return;
+    HWND fh = GetForegroundWindow();
+    DWORD fgpid = 0;
+    if (fh)
+      GetWindowThreadProcessId(fh, &fgpid);
+    unsigned long long now = GetTickCount64();
+    std::unique_lock<std::mutex> lk(g_uia_mu);
+    g_uia_text.clear();
+    g_uia_stamp = 0;
+    g_uia_pid = 0;
+    g_uia_title.clear();
+    if (!fgpid || (fgpid == uia_nopid && now < uia_nopid_until))
+      return;
+    lk.unlock();
+    if (!uia && !uia_tried) {
+      uia_tried = true;
+      CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                       IID_IUIAutomation, (void **)&uia);
+    }
+    if (!uia)
+      return;
+    std::string txt;
+    DWORD pid = 0;
+    bool ok = uia_read(uia, txt, pid);
+    lk.lock();
+    if (ok && !txt.empty()) {
+      wchar_t wt[256] = {0};
+      if (fh)
+        GetWindowTextW(fh, wt, 256);
+      g_uia_text = txt;
+      g_uia_stamp = GetTickCount64();
+      g_uia_pid = pid;
+      g_uia_title = wt;  // 消费端指纹: 标题变 = 切窗/切标签
+    } else if (!ok) {
+      // 焦点元素无 TextPattern（或读取失败）：该进程 30s 内不再探测
+      uia_nopid = fgpid;
+      uia_nopid_until = GetTickCount64() + 30000;
+    }
+  };
   for (;;) {
     // 周期 2s 兜底 (任何时刻缓存 age ≤ ~2s) + kick 即时唤醒 (OnCommit)
     {
@@ -923,8 +1112,16 @@ static void thread_proc() {
     //（消费端已有前台门控，旧缓存不会被误用——不清也安全；跳过读省
     // Office 后台挂机时的 0.3% CPU）
     OfficeKind fg = foreground_office();
+    // 2026-12-22：前台是微软 Office → 视同非 Office。TSF 才是其真源；只认
+    // WPS 的读链不对它读（PowerPoint 2016+ 主窗 PPTFrameClass 虽不在门内，
+    // 这里按进程身份一刀切，微软 PowerPoint 与 WPS 演示「演示文稿1」同名
+    // 串档的路也一并堵死）
+    if (fg != OfficeKind::NONE &&
+        foreground_vendor() == ctx_logic::Vendor::MS)
+      fg = OfficeKind::NONE;
     if (fg == OfficeKind::NONE) {
-      continue;  // 回到 wait（正常周期），本轮不做 COM 读
+      uia_step();  // 非 Office：只处理 UIA 一次性请求
+      continue;    // 回到 wait（正常周期），本轮不做 COM 读
     }
     // 文字附着先行：ActiveWindow.Hwnd 的视图窗口判定是活动标签主信号
     //（无文字文档时 UNKNOWN 回落名字校验）
@@ -1015,6 +1212,7 @@ static void thread_proc() {
       g_title.clear();
     }
     com_pending = (app_w == nullptr && app_p == nullptr);  // 全未附着才快试
+    uia_step();  // Office 前台也可能有 UIA 一次性请求（TSF 空读时）
   }
 }
 
@@ -1039,16 +1237,56 @@ static void ensure_started() {  // 首次粘性降级命中时调用 (引擎线�
   }
 }
 static void kick() { g_kick.store(true); g_cv.notify_all(); }  // OnCommit 后
+
+// UIA 一次性旁证——引擎线程请求一次读取（TSF 空/不可用时调用；每键一次,
+// 旁路线程的 kick 合并后每轮至多读一次）
+static void request_uia() {
+  if (!g_uia_enabled)
+    return;
+  ensure_started();
+  g_uia_req.store(true);
+  kick();
+}
+// 引擎线程消费: 新鲜窗口内的 UIA 快照 (空串 = 不可用 → 调用方回落历史)。
+// 指纹: 前台进程 == 快照来源进程 (防切窗残留) + 标题 (同进程多窗/多标签切换
+// 即变); 任一侧标题取不到 → 保守放行。证据门 (含历史上屏尾词) 由调用方做。
+static std::string uia_snapshot(unsigned max_age_ms) {
+  std::lock_guard<std::mutex> lk(g_uia_mu);
+  if (!g_uia_stamp || !g_uia_pid || g_uia_text.empty())
+    return std::string();
+  if (GetTickCount64() - g_uia_stamp > max_age_ms)
+    return std::string();
+  HWND fh = GetForegroundWindow();
+  DWORD fgpid = 0;
+  if (fh)
+    GetWindowThreadProcessId(fh, &fgpid);
+  if (g_uia_pid != fgpid)
+    return std::string();
+  wchar_t t[256] = {0};
+  bool title_ok = (!fh || GetWindowTextW(fh, t, 256) <= 0);
+  if (!(title_ok || g_uia_title.empty() || g_uia_title == t))
+    return std::string();
+  return g_uia_text;
+}
 // 任何"光标前文本可能变了"的已知信号（编辑键/点击，2026-09-12 信号层
 // 统一）：成对失效快照 + kick 延迟重读（~50ms）。失效保证读回窗口内
 // 旧快照不冒充（消费端落 TSF/历史），kick 保证应用处理完编辑后读到新
 // 真文。TSF 推送制本身事件自愈无需此信号——受益者是 COM 快照（原本
 // 对非 commit 编辑事件是盲区，旧快照 2.5s 新鲜窗内冒充真文）。
 static void invalidate() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  g_text.clear();
-  g_stamp = 0;
-  g_title.clear();
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_text.clear();
+    g_stamp = 0;
+    g_title.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_uia_mu);  // UIA 快照同样是旧时刻真文
+    g_uia_text.clear();
+    g_uia_stamp = 0;
+    g_uia_pid = 0;
+    g_uia_title.clear();
+  }
 }
 #ifdef _WIN32
 static void llm_context_reset_hook(void*, const char* reason) {
@@ -1074,6 +1312,8 @@ static std::string snapshot(unsigned max_age_ms) {
   }
   return std::string();
 }
+
+static bool uia_enabled() { return g_uia_enabled; }
 
 }  // namespace comctx
 #endif  // _WIN32
@@ -9931,12 +10171,17 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
 
   std::thread([this, tsf_valid, fallback]() {
 #ifdef _WIN32
-    // 前台 writer（WPS/Word）：COM 是该场景的上文真源 —— kick 后短等
+    // 前台 WPS writer/演示：COM 是该场景的上文真源 —— kick 后短等
     // (~50ms 覆盖 5.5ms 读链) 取快照做 prepare，与 score 的 COM 同源命中。
     // COM 不可用 → fallback (hist)：WPS 场景 TSF 文本 lagging，poll 它做
     // prepare 只会与 score 不同源 → prep 恒 miss、每词全量 S1（既有缺陷，
-    // 2026-09-10 修复）；Word 场景 COM 失败（失焦注册坑）时 hist 亦同源。
-    if (g_com_ctx_enabled && comctx::foreground_office() != comctx::OfficeKind::NONE) {
+    // 2026-09-10 修复）。
+    // 2026-12-22：前台是微软 Office 不进本分支——它的 score 用的是 TSF 文本
+    //（不受限、COM 恒空），拿 hist 做 prepare 与 score 不同源，每词白预热；
+    // 改走下方 TSF 轮询分支。
+    if (g_com_ctx_enabled &&
+        comctx::foreground_office() != comctx::OfficeKind::NONE &&
+        comctx::foreground_vendor() != ctx_logic::Vendor::MS) {
       comctx::kick();
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       std::string com = comctx::snapshot(800);
@@ -9970,6 +10215,24 @@ void LlmFilter::OnCommit(const std::string &commit_text) {
     request_prepare(cur_ctx);
   }).detach();
 }
+
+#ifdef _WIN32
+// UIA 一次性旁证的消费端（2026-12-22，机制见 comctx::g_uia_req 注释）：
+// TSF 空/不可用时查快照。证据门 = 快照须含历史上屏尾词（与 TSF 残留检测
+// 同判据 ctx_logic::stale，宁短不错）；快照不可用/不过门 → 请求一次重读，
+// 本键回落历史（历史上屏词在光标后时历史为空 → 不推理）。
+static bool uia_corroborate(const std::string &hist, std::string &out) {
+  if (!comctx::uia_enabled())
+    return false;
+  std::string uia = comctx::uia_snapshot(5000);
+  if (!uia.empty() && (hist.empty() || !ctx_logic::stale(uia, hist))) {
+    out = uia;
+    return true;
+  }
+  comctx::request_uia();
+  return false;
+}
+#endif
 
 std::pair<std::string, std::string> LlmFilter::GetContextTextPair() const {
   const RimeApi *api = rime_get_api();
@@ -10025,14 +10288,18 @@ std::pair<std::string, std::string> LlmFilter::GetContextTextPair() const {
   if (api && api->context_reset_generation) {
     int gen = api->context_reset_generation();
     if (gen != g_limited_gen_seen) {
-      // 受限标记留存（2026-09-11 简化定案）：reset 后仍处 Office 前台
-      //（WPS 内部 DocumentMgr 切换：格/标签移动、编辑键）→ 保留受限
-      // 判定，历史由 g_fallback_gen_seen 同步清空；离开 Office 前台
-      //（真切窗）→ 清除重新评估。残余：WPS→微软 Word 同类名切换时
-      // 受限会带过去，Word 落历史直到下次真切换（可接受）。
+      // 受限标记留存（2026-09-11 简化定案）：reset 后仍处同一 Office 应用
+      // 前台（WPS 内部 DocumentMgr 切换：格/标签移动、编辑键）→ 保留受限
+      // 判定，历史由 g_fallback_gen_seen 同步清空；离开 Office 前台（真切
+      // 窗）→ 清除重新评估。2026-12-22：标记绑应用身份——OpusApp 同属 WPS
+      // 与微软 Word，受限是应用实现的属性，WPS→Word（或反向）不得带过去
+      //（旧残余「Word 落历史直到下次真切换」由此消除）；身份取不到时回落
+      // 旧规则（仍处 Office 前台即保留）。
 #ifdef _WIN32
       if (g_ctx_limited &&
-          comctx::foreground_office() == comctx::OfficeKind::NONE)
+          (comctx::foreground_office() == comctx::OfficeKind::NONE ||
+           !ctx_logic::same_app(g_limited_image,
+                                comctx::foreground_image())))
         g_ctx_limited = false;
 #else
       g_ctx_limited = false;
@@ -10058,8 +10325,12 @@ std::pair<std::string, std::string> LlmFilter::GetContextTextPair() const {
   // 附着中/Word 冷启动失焦注册坑 KB238610）→ 落下面既有链。
   // 下方 lagging 粘性机制保留但与 COM 解耦：无 COM 的 lagging 应用仍由
   // 它兜底历史。
+  // 2026-12-22：前台是微软 Office 时不消费 COM（TSF 才是其真源；读链只认
+  // WPS，后台 WPS 演示「演示文稿1」与前台 PowerPoint 同名时不再有串档机会）。
 #ifdef _WIN32
-  if (g_com_ctx_enabled && comctx::foreground_office() != comctx::OfficeKind::NONE) {
+  if (g_com_ctx_enabled &&
+      comctx::foreground_office() != comctx::OfficeKind::NONE &&
+      comctx::foreground_vendor() != ctx_logic::Vendor::MS) {
     comctx::ensure_started();
     std::string com = comctx::snapshot(2500);
     if (!com.empty())
@@ -10090,6 +10361,7 @@ std::pair<std::string, std::string> LlmFilter::GetContextTextPair() const {
         // 最终决策, 取代此前"标 tsf"的过渡方案)
         if (ctx_logic::lagging(text, hist)) {
           g_ctx_limited = true;
+          g_limited_image = comctx::foreground_image();  // 标记绑应用身份
           return {hist, "rime"};
         }
         // 新鲜度判定: 5s 内送达的 TSF 文本直接可信——"fallback 尾部须在
@@ -10121,12 +10393,24 @@ std::pair<std::string, std::string> LlmFilter::GetContextTextPair() const {
       std::string hist = CommitHistoryText();
       if (ctx_logic::transient_empty(hist, age))
         return {hist, "rime"};
+      {
+        // 真空读且非瞬态：UIA 一次性旁证（焦点元素 TextPattern 可能读得到）
+        std::string uia;
+        if (uia_corroborate(hist, uia))
+          return {uia, "uia"};
+      }
       return {"", "tsf"};
     }
   }
   // TSF never collected (app does not support TSF text access):
-  // fall back to this session's commit history.
-  return {CommitHistoryText(), "rime"};
+  // UIA 一次性旁证 → fall back to this session's commit history.
+  std::string hist = CommitHistoryText();
+  {
+    std::string uia;
+    if (uia_corroborate(hist, uia))
+      return {uia, "uia"};
+  }
+  return {hist, "rime"};
 }
 
 std::string LlmFilter::CommitHistoryText() const {
