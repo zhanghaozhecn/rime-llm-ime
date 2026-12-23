@@ -598,7 +598,7 @@ static void refresh_model_status() {
       set_status(GetDlgItem(g_hwnd, IDC_MSTATUS_HINT),
                  is_default_model_name(p)
                      ? L"应为 145 MB（疑似未下完）——点“下载模型”续传/重下"
-                     : L"疑似未下完或损坏——点“下载模型”重下，或点“浏览…”换一个");
+                     : L"疑似未下完或损坏——点“下载模型”重下，或改方案 yaml 换模型");
     } else {
       set_status(GetDlgItem(g_hwnd, IDC_MSTATUS), L"模型已就绪：%llu MB", mb_of(sz));
       set_status(GetDlgItem(g_hwnd, IDC_MSTATUS_HINT), L"");
@@ -608,7 +608,7 @@ static void refresh_model_status() {
     // B3（2026-11-21）：缺失态提示补"下一步"链（与插件版同款指引）
     set_status(GetDlgItem(g_hwnd, IDC_MSTATUS), L"模型文件不存在");
     set_status(GetDlgItem(g_hwnd, IDC_MSTATUS_HINT),
-               L"点“下载模型”或“浏览…”选模型，再点“保存并生效”启用重排");
+               L"点“下载模型”，或方案 yaml 配 model_path，再点“保存并生效”");
   }
 }
 
@@ -1294,7 +1294,7 @@ static void save_schema_params() {
       swprintf_s(q, L"%s\n\n启用重排将不会生效（打字保持引擎原序）。仍要保存吗？", why2);
       if (MessageBoxW(g_hwnd, q, L"模型未就绪", MB_YESNO | MB_ICONWARNING) != IDYES) {
         set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-                   L"已取消保存——先点“下载模型”或“浏览…”就位模型，再保存");
+                   L"已取消保存——先点“下载模型”，或在方案 yaml 配 model_path，再保存");
         return;
       }
     }
@@ -1673,7 +1673,9 @@ static void tip_init();                                 // tooltips_class32 窗�
 static int  tw(const wchar_t* s, HFONT f);   // 文字像素宽
 static int  ts(int v);                        // DPI 缩放
 
-// ---- 参数说明文案（与插件版 install_plugin.ps1 的 $tip* 逐字对齐）----
+// ---- 参数说明文案（结构与键名同插件版 install_plugin.ps1 的 $tip* 对齐）----
+// 2026-12-23 起线程实测一段两版口径不同、文案各按自家工具写：源码 =
+// beam_bench.exe（beam4 全拼整句冷跑），插件 = bench_threads.exe（CE 候选段）。
 // \n 手工断行：tooltips_class32 未设最大宽度时单行会长到出屏（另有
 // TTM_SETMAXTIPWIDTH 兜底自动折行）。注意路径里的 \ 要写成 \\。
 static const wchar_t* const TIP_ENABLED =
@@ -1709,13 +1711,16 @@ static const wchar_t* const TIP_MAX_TOK =
     L"（已隐藏：上文 token 上限代码内固定 20，2026-12-03 退出 GUI。）";
 static const wchar_t* const TIP_CORES =
     L"推理用的 CPU 线程数（默认 4，范围 1..本机逻辑核；超范围自动钳制）。\n"
-    L"不要超过本机物理核；点右边的『实测线程数』可实测本机 4~8 线程的最优值。";
+    L"不要超过本机物理核；点右边的『实测线程数』可实测本机最优值\n"
+    L"（扫描 4~8 线程逐档 + 10 起步进 2 到逻辑核数）。";
 // 线程数实测（2026-10-01 起点 4 / 终点 8；2026-12-12 改为整句冷跑口径；
-// 2026-12-14 随生产默认束宽 4 同步）
+// 2026-12-14 随生产默认束宽 4 同步；2026-12-23 文案补两段扫描范围——
+// 该扫描口径 2026-11-28 起就是 4-8 步进 1 + 10 起步进 2，旧文案只写了前段）
 static const wchar_t* const TIP_BENCH =
-    L"线程数实测：加载本机模型，实测 4~8 线程下生产整句路径的 beam4 延迟\n"
+    L"线程数实测：加载本机模型，实测生产整句路径的 beam4 延迟\n"
     L"（全拼整句冷跑：固定全拼句、4 路 beam、每次不走增量缓存；\n"
     L"不是字词 CE 候选段——字词模式已足够快，不再作为线程标定口径）。\n"
+    L"扫描 4~8 线程逐档 + 10 起步进 2 到逻辑核数；\n"
     L"取最优 × 1.05 以内最快的线程数，且不超过物理核。\n"
     L"本机不足 5 线程时不做实测，直接取最大线程数。\n"
     L"约 1 分钟；实测期间请勿打字（后台负载会让延迟失真）。";
@@ -1762,8 +1767,8 @@ static const wchar_t* const TIP_CLOUD_HINT =
 static const wchar_t* const TIP_DEBUG =
     L"诊断日志：开启后向实时调试窗口推送数据（候选排序/CE/整句槽位），\n"
     L"并把事件/错误写入用户文件夹 llm_rerank\\<方案>\\rime_llm_debug.txt\n"
-    L"（字词模式另写逐候选 P/D 行；整句模式逐候选信息在实时窗口，\n"
-    L"不写 D 行；语料/账本/CE 偏置表同目录按方案隔离）。排障用，平时关闭。\n"
+    L"（逐候选 P/D 行字词/整句模式都写；语料/账本/CE 偏置表同目录按方案\n"
+    L"隔离）。排障用，平时关闭。\n"
     L"实时调试窗口在托盘「LLM 控制台」右列（也可单独运行 WeaselLLMDebug.exe）。";
 static const wchar_t* const TIP_SAVE =
     L"把上面的参数写进选中方案文件的 llm_rerank 配置节（键名与该节里相同），\n"
@@ -2611,6 +2616,15 @@ static void bench_finish(DWORD code) {
   }
 }
 
+// 实测进度文案的扫描范围段（2026-12-23：两段扫描如实显示，不再写死 4~8——
+// beam_bench 实际扫 4..min(8,逻辑核) + 10 起步进 2 到逻辑核，推荐值可出自第二段）
+static void bench_range_wtext(wchar_t* buf, size_t cch, int cores) {
+  if (cores >= 10)
+    swprintf_s(buf, cch, L"4~8 + 10~%d", cores);
+  else
+    swprintf_s(buf, cch, L"4~%d", cores < 8 ? cores : 8);
+}
+
 static void on_bench_threads() {
   if (g_bench_proc) {
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"已有实测在进行中…");
@@ -2685,9 +2699,11 @@ static void on_bench_threads() {
   write_bench_pid(pi.dwProcessId);
   SetTimer(g_hwnd, BENCH_TIMER_ID, 700, NULL);
   EnableWindow(GetDlgItem(g_hwnd, IDC_BENCH), FALSE);
+  wchar_t range[32];
+  bench_range_wtext(range, 32, cores);
   set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-             L"实测中…（4~%d 线程 × %d 次，beam4 全拼整句冷跑，约 1 分钟，期间请勿打字）",
-             cores < 8 ? cores : 8, kBenchTrials);
+             L"实测中…（%s 线程 × %d 次，beam4 整句冷跑，约 1 分钟，期间请勿打字）",
+             range, kBenchTrials);
 }
 
 static void on_bench_tick() {
@@ -2705,9 +2721,11 @@ static void on_bench_tick() {
     std::string line = text.substr(p, e == std::string::npos ? std::string::npos : e - p);
     set_status(GetDlgItem(g_hwnd, IDC_STATUS), L"实测中… %s", utf8_to_wide(line).c_str());
   } else {
+    wchar_t range[32];
+    bench_range_wtext(range, 32, logical_cores());
     set_status(GetDlgItem(g_hwnd, IDC_STATUS),
-               L"实测中…（4~8 线程 × %d 次，beam4 全拼整句冷跑，约 1 分钟，期间请勿打字）",
-               kBenchTrials);
+               L"实测中…（%s 线程 × %d 次，beam4 整句冷跑，约 1 分钟，期间请勿打字）",
+               range, kBenchTrials);
   }
 }
 
